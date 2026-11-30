@@ -2817,6 +2817,31 @@ async fn compaction_summarises_and_later_turns_start_from_the_summary() {
 }
 
 #[tokio::test]
+async fn compaction_keeps_a_long_fresh_instruction_in_the_first_work_request() {
+    let f = fixture();
+    let session = long_session(&f, 100);
+    let provider = ScriptedProvider::new(vec![reply("The previous questions were answered."), reply("done")]);
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.set_window_for_test(12_000);
+    let prompt = format!("CURRENT_INSTRUCTION\n{}\nEND_INSTRUCTION", "x".repeat(18_000));
+    agent.interjections.say("FRESH_GUIDANCE");
+    let result = agent.run(&prompt).await.unwrap();
+    assert_eq!(result.compactions, 1);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let work = &requests[1];
+    assert_eq!(work.messages[0].role, Role::System);
+    assert!(!work.messages[0].content.is_empty());
+    assert!(
+        work.messages.iter().any(|message| message.role == Role::User && message.content.contains(&prompt))
+    );
+    assert!(work.messages.iter().any(|message| message.content.contains("FRESH_GUIDANCE")));
+    assert!(work.messages.iter().any(|message| message.content.contains("previous questions were answered")));
+    assert!(!work.tools.is_empty());
+}
+
+#[tokio::test]
 async fn context_progress_falls_after_compaction_while_spend_keeps_growing() {
     use rook_core::agent::Progress;
     let f = fixture();
@@ -7637,22 +7662,21 @@ async fn a_turn_that_ends_on_the_output_limit_names_the_setting() {
     assert!(said.contains(&f.rook.config.agent.max_output_tokens.to_string()), "and the number: {said}");
 }
 
-/// What that cap is: by default, the room left in the window, which is the
-/// most that could arrive anyway. It was a constant of 4096 in the library
-/// that no config file could reach, on a window many times that size.
+/// A large context does not imply the same generation ceiling.
 #[tokio::test]
-async fn the_reply_may_use_what_is_left_of_the_window() {
+async fn automatic_output_budget_is_bounded_even_on_a_large_window() {
     let f = fixture();
     let session = f.rook.start_session("cap").unwrap();
     assert_eq!(f.rook.config.agent.max_output_tokens, 0, "the precondition: nobody set a number");
     let provider = ScriptedProvider::new(vec![reply("done")]);
     let seen = provider.share();
 
-    AgentLoop::new(&f.rook, Arc::new(provider), session).run("say something").await.unwrap();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.set_window_for_test(131_072);
+    agent.run("say something").await.unwrap();
 
     let asked = seen.lock().unwrap()[0].max_output_tokens as usize;
-    assert!(asked > 4096, "more than the constant it replaced: {asked}");
-    assert!(asked <= f.rook.config.agent.context_window.unwrap_or(usize::MAX), "and inside the window");
+    assert_eq!(asked, 16_384);
 }
 
 /// A provider that refuses the length once, then answers. What it refuses is

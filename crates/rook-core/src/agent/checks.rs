@@ -343,6 +343,14 @@ impl<'a> AgentLoop<'a> {
             return Err(self.time_note());
         }
         let mut request = crate::completion::request(task, latest, reply);
+        if self.provider.live_context_window() {
+            request.max_output_tokens = super::budget::cap_output(
+                self.budget.window,
+                super::budget::measure(&request.messages),
+                request.max_output_tokens,
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if self.max_turn_tokens > 0 {
             request.max_output_tokens =
                 u64::from(request.max_output_tokens).min(self.left_to_spend(outcome)) as u32;

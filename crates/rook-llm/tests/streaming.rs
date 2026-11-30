@@ -79,6 +79,49 @@ fn request() -> Request {
 }
 
 #[tokio::test]
+async fn named_sse_error_preserves_multiline_provider_details_and_ends_the_stream() {
+    let url = serve(
+        vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\r\n\r\n",
+            "event: error\r",
+            "\ndata: {\"error\": {\"code\":\"context_length_exceeded\",\r\n",
+            "data: \"message\":\"the model only has 8192 tokens\"}}\r\n\r\ndata: [DONE]\r\n\r\n",
+        ],
+        Duration::from_millis(5),
+        false,
+    )
+    .await;
+    let mut stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
+    assert!(matches!(stream.next().await, Some(Ok(Delta::Text(text))) if text == "partial"));
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(rook_llm::retry::names_the_context(&error));
+    assert!(error.to_string().contains("only has 8192 tokens"));
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn unnamed_sse_error_envelope_uses_the_provider_status() {
+    let url =
+        serve(vec!["data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n"], Duration::ZERO, false)
+            .await;
+    let mut stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
+    assert!(
+        matches!(stream.next().await, Some(Err(LlmError::Status { status: 429, body, .. })) if body.contains("slow down"))
+    );
+}
+
+#[tokio::test]
+async fn an_http_success_with_a_json_error_and_no_sse_separator_preserves_the_error() {
+    let url =
+        serve(vec!["{\"status\":502,\"error\":\"upstream SSE stream failed\"}"], Duration::ZERO, false).await;
+    let mut stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
+    assert!(
+        matches!(stream.next().await, Some(Err(LlmError::Status { status: 502, body, .. })) if body.contains("upstream SSE stream failed"))
+    );
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn text_deltas_arrive_in_order_across_split_frames() {
     let url = serve(
         vec![

@@ -108,6 +108,8 @@ pub struct RequestCatalog {
     /// Stub schemas retain argument shapes; full schemas include descriptions.
     pub detail: String,
     pub used_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<RequestMessages>,
     pub tool_count: usize,
     pub tools: Vec<RequestTool>,
     pub omitted_tools: usize,
@@ -116,6 +118,31 @@ pub struct RequestCatalog {
     pub mcp: rook_tools::mcp::CatalogSummary,
     #[serde(default)]
     pub sources: SourceManifest,
+}
+
+/// Counts from the assembled request, without storing any prompt text.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RequestMessages {
+    pub system: usize,
+    pub user: usize,
+    pub assistant: usize,
+    pub tool: usize,
+}
+
+impl RequestMessages {
+    pub(crate) fn count(messages: &[rook_llm::Message]) -> Self {
+        use rook_llm::Role;
+        let mut counts = Self::default();
+        for message in messages {
+            match message.role {
+                Role::System => counts.system += 1,
+                Role::User => counts.user += 1,
+                Role::Assistant => counts.assistant += 1,
+                Role::Tool => counts.tool += 1,
+            }
+        }
+        counts
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,7 +161,7 @@ fn prefix(text: &str, max_bytes: usize) -> String {
 
 /// Count serialized bytes without making another copy of a potentially large
 /// external tool schema. The result is an estimate, not a provider token bill.
-fn json_bytes(value: &impl Serialize) -> usize {
+pub(crate) fn json_bytes(value: &impl Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -174,6 +201,7 @@ impl RequestCatalog {
             delivery: if native { "native" } else { "prompt" }.into(),
             detail: if lazy { "stub" } else { "full" }.into(),
             used_tokens,
+            messages: None,
             tool_count: specs.len(),
             omitted_tools: specs.len().saturating_sub(tools.len()),
             tools,

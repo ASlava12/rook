@@ -62,6 +62,23 @@ effort_levels = ["low", "medium", "high"]
 
 Other implemented controls are `responses-effort`, `anthropic-effort`, `google-level`, `google-budget`, each restricted to its matching API. `supported = false` disables reasoning parameters and cannot be combined with enabling controls. An empty `effort_levels` suppresses effort; omitted levels inherit observations. Google budget controls accept `budget_min`/`budget_max` (1..131072, defaults 512/32768) and leave 128 tokens of visible output room. A request too small for the declared minimum fails before generation. Accepted request status reports the actual clamped budget, including the configured-source metadata wrapper and retry output-limit changes; an HTTP regression compares that status with the captured Google request. Doctor, model metadata and generic config surfaces show the declaration/provenance. `config set` accepts TOML arrays for these lists; the editor exposes optional nested reasoning fields and distinguishes unset/inherited lists from explicitly empty lists. Capability-only edits refresh observations without requiring the saved model choice to be selected again; physical route/credential changes retain the existing source-binding check. A declaration does not guarantee endpoint support: the existing named-parameter rejection retry still applies.
 
+For a compatible endpoint that accepts `chat_template_kwargs.enable_thinking`,
+map Rook's effort levels to the provider's JSON values in the model's TOML:
+
+```toml
+[models.local.reasoning]
+control = "custom"
+parameter = "chat_template_kwargs.enable_thinking"
+values = { low = false, high = true }
+```
+
+The mapping accepts booleans, numbers and short strings. With the example above,
+`medium` uses `low` and higher settings use `high`. The request status reports
+the mapped parameter and value. Custom paths can target `reasoning` or
+`chat_template_kwargs` fields on Chat Completions, `reasoning` fields on Responses,
+`thinking` or `output_config.effort` on Anthropic, and fields below
+`generationConfig.thinkingConfig` on Gemini. Choose a field your endpoint accepts.
+
 Delegate with a common schema or individual task contracts:
 
 ```json

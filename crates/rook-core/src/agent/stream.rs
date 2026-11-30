@@ -71,7 +71,11 @@ impl AgentLoop<'_> {
                             }
                         }
                         Err(e) => {
-                            broke = Some(CoreError::Other(e.to_string()));
+                            broke = Some(if nothing_yet && rook_llm::retry::names_the_context(&e) {
+                                CoreError::Llm(e)
+                            } else {
+                                CoreError::Other(self.vault.redact(&e.to_string()))
+                            });
                             break;
                         }
                     }
@@ -144,7 +148,7 @@ impl AgentLoop<'_> {
             }
             // Why it stops here, in the session rather than only on the
             // screen of whoever was watching.
-            self.rook.log(self.session, EventKind::Note, "failed", &e.to_string()).ok();
+            self.rook.log(self.session, EventKind::Note, "failed", &self.vault.redact(&e.to_string())).ok();
             return Err(e);
         }
         Ok(assembler)

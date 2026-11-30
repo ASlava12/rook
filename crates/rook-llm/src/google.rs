@@ -246,6 +246,9 @@ impl Provider for Google {
 
         let wire: WireResponse = serde_json::from_str(&text)
             .map_err(|e| LlmError::Decode(format!("{e}: {}", truncate(&text, 500))))?;
+        if wire.error.is_some() {
+            return Err(crate::provider_error_payload(&text));
+        }
         let candidate = wire.candidates.into_iter().next();
         let finish = candidate.as_ref().and_then(|c| c.finish_reason.clone());
         let called = candidate
@@ -355,60 +358,63 @@ impl Provider for Google {
                 }
 
                 for frame in frames.ready() {
-                    for line in frame.lines() {
-                        let Some(data) = line.strip_prefix("data:") else { continue };
-                        let Ok(wire) = serde_json::from_str::<WireResponse>(data.trim()) else { continue };
-                        if let Some(m) = wire.model_version {
-                            model = m;
+                    let (event, data) = crate::sse_event(&frame);
+                    if event == "error" { Err(crate::provider_error_payload(&data))?; }
+                    let Ok(wire) = serde_json::from_str::<WireResponse>(&data) else { continue };
+                    if wire.error.is_some() {
+                        Err(crate::provider_error_payload(&data))?;
+                    }
+                    if let Some(m) = wire.model_version {
+                        model = m;
+                    }
+                    if let Some(input) = wire.usage.prompt_token_count {
+                        input_reported = true;
+                        usage.input_tokens = input;
+                    }
+                    if let Some(output) = wire.usage.candidates_token_count {
+                        output_reported = true;
+                        usage.output_tokens = output;
+                    }
+                    if let Some(cached) = wire.usage.cached_content_token_count {
+                        usage.cache_read_tokens = cached;
+                    }
+                    for candidate in wire.candidates {
+                        // Reject the whole failed frame before exposing any
+                        // tool call it contains. Earlier deltas, if any,
+                        // prevent the common retry wrapper from replaying it.
+                        let called = calls > 0 || candidate.content.parts.iter().any(|part| part.function_call.is_some());
+                        if let Some((reason, retryable)) = invalid_finish(candidate.finish_reason.as_deref(), called) {
+                            Err(LlmError::IncompleteResponse {
+                                provider: "google",
+                                reason,
+                                retryable,
+                                usage: (input_reported && output_reported).then(|| usage.clone()),
+                            })?;
                         }
-                        if let Some(input) = wire.usage.prompt_token_count {
-                            input_reported = true;
-                            usage.input_tokens = input;
+                        if candidate.finish_reason.is_some() {
+                            finish = candidate.finish_reason;
                         }
-                        if let Some(output) = wire.usage.candidates_token_count {
-                            output_reported = true;
-                            usage.output_tokens = output;
-                        }
-                        if let Some(cached) = wire.usage.cached_content_token_count {
-                            usage.cache_read_tokens = cached;
-                        }
-                        for candidate in wire.candidates {
-                            // Reject the whole failed frame before exposing any
-                            // tool call it contains. Earlier deltas, if any,
-                            // prevent the common retry wrapper from replaying it.
-                            let called = calls > 0 || candidate.content.parts.iter().any(|part| part.function_call.is_some());
-                            if let Some((reason, retryable)) = invalid_finish(candidate.finish_reason.as_deref(), called) {
-                                Err(LlmError::IncompleteResponse {
-                                    provider: "google",
-                                    reason,
-                                    retryable,
-                                    usage: (input_reported && output_reported).then(|| usage.clone()),
-                                })?;
-                            }
-                            if candidate.finish_reason.is_some() {
-                                finish = candidate.finish_reason;
-                            }
-                            // A function call arrives whole in one part rather
-                            // than as text spread over deltas, so there is
-                            // nothing to accumulate.
-                            for part in candidate.content.parts {
-                                match part.into_piece(calls) {
-                                    Piece::Text(text) if !text.is_empty() => yield Delta::Text(text),
-                                    Piece::Thought(text) if !text.is_empty() => {
-                                        yield Delta::Reasoning(text)
-                                    }
-                                    Piece::Call(call) => {
-                                        calls += 1;
-                                        yield Delta::ToolCall(call)
-                                    }
-                                    _ => {}
+                        // A function call arrives whole in one part rather
+                        // than as text spread over deltas, so there is
+                        // nothing to accumulate.
+                        for part in candidate.content.parts {
+                            match part.into_piece(calls) {
+                                Piece::Text(text) if !text.is_empty() => yield Delta::Text(text),
+                                Piece::Thought(text) if !text.is_empty() => {
+                                    yield Delta::Reasoning(text)
                                 }
+                                Piece::Call(call) => {
+                                    calls += 1;
+                                    yield Delta::ToolCall(call)
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
             }
 
+            if finish.is_none() && let Some(error) = frames.trailing_error() { Err(error)?; }
             yield Delta::ResponseMetadata { usage_reported: input_reported && output_reported, completion_confirmed: finish.is_some() };
             yield Delta::Done {
                 stop_reason: stop_reason(finish.as_deref(), calls > 0),
@@ -561,6 +567,9 @@ fn wire_request(model: &str, request: &Request) -> Value {
         let name = name.rsplit('.').next().unwrap_or(name);
         body["generationConfig"]["thinkingConfig"] = json!({name:value});
     }
+    if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::Google) {
+        crate::reasoning::set_custom(&mut body, path, value);
+    }
     body
 }
 
@@ -619,6 +628,7 @@ fn thinking_budget(model: &str, effort: crate::Effort) -> i32 {
 
 #[derive(Deserialize)]
 struct WireResponse {
+    error: Option<Value>,
     #[serde(default)]
     candidates: Vec<Candidate>,
     #[serde(default, rename = "usageMetadata")]

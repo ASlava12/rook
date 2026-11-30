@@ -14,6 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::stream::{Delta, ResponseStream};
 use crate::{
@@ -271,6 +272,9 @@ impl Provider for Anthropic {
 
         let wire: WireResponse = serde_json::from_str(&text)
             .map_err(|e| LlmError::Decode(format!("{e}: {}", truncate(&text, 500))))?;
+        if wire.error.is_some() {
+            return Err(crate::provider_error_payload(&text));
+        }
 
         let mut content = String::new();
         let mut tool_calls = Vec::new();
@@ -398,77 +402,76 @@ impl Provider for Anthropic {
                 }
 
                 for frame in frames.ready() {
-                    for line in frame.lines() {
-                        let Some(data) = line.strip_prefix("data:") else { continue };
-                        let Ok(event) = serde_json::from_str::<Event>(data.trim()) else { continue };
-                        match event {
-                            Event::MessageStart { message } => {
-                                if let Some(m) = message.model {
-                                    model = m;
-                                }
-                                input_reported = message.usage.input_tokens.is_some();
-                                usage.input_tokens = message.usage.input_tokens.unwrap_or(0);
-                                usage.cache_read_tokens = message.usage.cache_read_input_tokens;
-                                usage.cache_write_tokens = message.usage.cache_creation_input_tokens;
+                    let (event, data) = crate::sse_event(&frame);
+                    if event == "error" { Err(crate::provider_error_payload(&data))?; }
+                    let Ok(event) = serde_json::from_str::<Event>(&data) else { continue };
+                    match event {
+                        Event::MessageStart { message } => {
+                            if let Some(m) = message.model {
+                                model = m;
                             }
-                            Event::ContentBlockStart { index, content_block } => match content_block {
-                                Block::ToolUse { id, name } => {
-                                    building.insert(index, (id, name, String::new()));
-                                }
-                                Block::Thinking => {
-                                    thinking.insert(index, RetainedThinking::Signed(String::new(), String::new()));
-                                }
-                                // Opaque by design: it arrives whole and goes
-                                // back whole.
-                                Block::RedactedThinking { data } => {
-                                    // Emitting this immediately puts it before
-                                    // earlier signed blocks retained until EOF.
-                                    thinking.insert(index, RetainedThinking::Redacted(data));
-                                }
-                                Block::Other => {}
-                            },
-                            Event::ContentBlockDelta { index, delta } => match delta {
-                                BlockDelta::TextDelta { text } if !text.is_empty() => {
-                                    yield Delta::Text(text)
-                                }
-                                BlockDelta::ThinkingDelta { thinking: said } => {
-                                    if let Some(RetainedThinking::Signed(text, _)) = thinking.get_mut(&index) {
-                                        text.push_str(&said);
-                                    }
-                                    if !said.is_empty() {
-                                        yield Delta::Reasoning(said);
-                                    }
-                                }
-                                // Last, and what makes the block acceptable
-                                // back: a thinking block without it is refused.
-                                BlockDelta::SignatureDelta { signature } => {
-                                    if let Some(RetainedThinking::Signed(_, retained)) = thinking.get_mut(&index) {
-                                        *retained = signature;
-                                    }
-                                }
-                                BlockDelta::InputJsonDelta { partial_json } => {
-                                    if let Some(slot) = building.get_mut(&index) {
-                                        slot.2.push_str(&partial_json);
-                                    }
-                                }
-                                _ => {}
-                            },
-                            Event::MessageDelta { delta, usage: reported } => {
-                                if let Some(reason) = delta.stop_reason {
-                                    stop = Some(stop_reason(Some(&reason)));
-                                }
-                                output_reported = reported.output_tokens.is_some();
-                                usage.output_tokens = reported.output_tokens.unwrap_or(0);
-                            }
-                            Event::MessageStop => {
-                                completion_confirmed = true;
-                                break 'outer;
-                            }
-                            Event::Error { error } => {
-                                Err(LlmError::Other(error.message))?;
-                            }
-                            Event::Other => {}
+                            input_reported = message.usage.input_tokens.is_some();
+                            usage.input_tokens = message.usage.input_tokens.unwrap_or(0);
+                            usage.cache_read_tokens = message.usage.cache_read_input_tokens;
+                            usage.cache_write_tokens = message.usage.cache_creation_input_tokens;
                         }
+                        Event::ContentBlockStart { index, content_block } => match content_block {
+                            Block::ToolUse { id, name } => {
+                                building.insert(index, (id, name, String::new()));
+                            }
+                            Block::Thinking => {
+                                thinking.insert(index, RetainedThinking::Signed(String::new(), String::new()));
+                            }
+                            // Opaque by design: it arrives whole and goes
+                            // back whole.
+                            Block::RedactedThinking { data } => {
+                                // Emitting this immediately puts it before
+                                // earlier signed blocks retained until EOF.
+                                thinking.insert(index, RetainedThinking::Redacted(data));
+                            }
+                            Block::Other => {}
+                        },
+                        Event::ContentBlockDelta { index, delta } => match delta {
+                            BlockDelta::TextDelta { text } if !text.is_empty() => {
+                                yield Delta::Text(text)
+                            }
+                            BlockDelta::ThinkingDelta { thinking: said } => {
+                                if let Some(RetainedThinking::Signed(text, _)) = thinking.get_mut(&index) {
+                                    text.push_str(&said);
+                                }
+                                if !said.is_empty() {
+                                    yield Delta::Reasoning(said);
+                                }
+                            }
+                            // Last, and what makes the block acceptable
+                            // back: a thinking block without it is refused.
+                            BlockDelta::SignatureDelta { signature } => {
+                                if let Some(RetainedThinking::Signed(_, retained)) = thinking.get_mut(&index) {
+                                    *retained = signature;
+                                }
+                            }
+                            BlockDelta::InputJsonDelta { partial_json } => {
+                                if let Some(slot) = building.get_mut(&index) {
+                                    slot.2.push_str(&partial_json);
+                                }
+                            }
+                            _ => {}
+                        },
+                        Event::MessageDelta { delta, usage: reported } => {
+                            if let Some(reason) = delta.stop_reason {
+                                stop = Some(stop_reason(Some(&reason)));
+                            }
+                            output_reported = reported.output_tokens.is_some();
+                            usage.output_tokens = reported.output_tokens.unwrap_or(0);
+                        }
+                        Event::MessageStop => {
+                            completion_confirmed = true;
+                            break 'outer;
+                        }
+                        Event::Error { error } => {
+                            Err(crate::provider_error(&error))?;
+                        }
+                        Event::Other => {}
                     }
                 }
             }
@@ -491,6 +494,7 @@ impl Provider for Anthropic {
                 }
             }
 
+            if !completion_confirmed && let Some(error) = frames.trailing_error() { Err(error)?; }
             let had_tools = !building.is_empty();
             for (_, (id, name, arguments)) in building {
                 yield Delta::ToolCall(ToolCall {
@@ -699,6 +703,9 @@ fn wire_request(model: &str, request: &Request, stream: bool) -> serde_json::Val
     {
         body["output_config"] = serde_json::json!({"effort":value});
     }
+    if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::Anthropic) {
+        crate::reasoning::set_custom(&mut body, path, value);
+    }
     if !request.tools.is_empty() {
         body["tools"] = request
             .tools
@@ -735,6 +742,7 @@ fn ephemeral(ttl: crate::CacheTtl) -> serde_json::Value {
 
 #[derive(Deserialize)]
 struct WireResponse {
+    error: Option<Value>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -797,7 +805,7 @@ enum Event {
     },
     MessageStop,
     Error {
-        error: WireError,
+        error: Value,
     },
     #[serde(other)]
     Other,
@@ -835,10 +843,4 @@ enum BlockDelta {
 struct StopDelta {
     #[serde(default)]
     stop_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WireError {
-    #[serde(default)]
-    message: String,
 }

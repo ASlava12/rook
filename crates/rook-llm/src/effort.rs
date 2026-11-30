@@ -7,6 +7,10 @@ pub enum EffortUse {
         name: &'static str,
         value: String,
     },
+    CustomParameter {
+        name: String,
+        value: String,
+    },
     Omitted {
         reason: &'static str,
     },
@@ -22,6 +26,7 @@ impl EffortUse {
     pub fn describe(&self) -> String {
         match self {
             Self::Parameter { name, value } => format!("sent {name}={value}"),
+            Self::CustomParameter { name, value } => format!("sent {name}={value}"),
             Self::Omitted { reason } => format!("not sent: {reason}"),
             Self::Unknown => "wire mapping unknown".into(),
         }

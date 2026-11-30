@@ -56,7 +56,7 @@ mod tool_catalog;
 mod tool_cycles;
 mod tools;
 
-use budget::{cacheable, images_in, measure, measured};
+use budget::{cacheable, images_in, input_tokens, measure};
 use compaction::TOO_MUCH_COMPACTION;
 use delegation::{Nursery, drain_uncollected};
 use effects::CHANGES_FILES;
@@ -912,6 +912,17 @@ impl<'a> AgentLoop<'a> {
 
         let mut request = Request::new(messages);
         request.max_output_tokens = 1024;
+        if self.provider.live_context_window() {
+            let window = self
+                .provider
+                .discover_context_window(self.rook.config.model_catalog.limits)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(self.budget.window);
+            request.max_output_tokens =
+                budget::cap_output(window, measure(&request.messages), request.max_output_tokens)?;
+        }
         // An aside is a question about work already done, not the work.
         request.effort = Some(rook_llm::Effort::Low);
 
@@ -1247,6 +1258,7 @@ impl<'a> AgentLoop<'a> {
         // refusing an assumption, and summarising again would spend a call to
         // meet the same wall.
         let mut shrunk = false;
+        let mut checked_live_window = false;
         // What the provider last said the request cost, and how many messages
         // that covered. See `measured`.
         let mut anchor: Option<(usize, usize)> = None;
@@ -1326,9 +1338,23 @@ impl<'a> AgentLoop<'a> {
             if self.apply_phase_route(&messages, &mut on_progress)? {
                 anchor = None;
                 worth_compacting = true;
+                checked_live_window = false;
                 // Tool mode, context sources and cache marks belong to the
                 // selected physical model, so rebuild before budgeting it.
                 (messages, source_manifest) = self.request_messages(prompt)?;
+            }
+
+            let native_tools = self.native_tools();
+            let mut advertised = self.tool_specs();
+            let live_window = self.provider.live_context_window();
+            let tool_tokens = if live_window && native_tools && !advertised.is_empty() {
+                crate::context::json_bytes(&advertised).div_ceil(4)
+            } else {
+                0
+            };
+            if live_window && !checked_live_window {
+                self.ask_the_window().await;
+                checked_live_window = true;
             }
 
             // Once per turn that it achieves something. A span too small to
@@ -1336,7 +1362,8 @@ impl<'a> AgentLoop<'a> {
             // ask again, and the step after that — spending a summarisation
             // call each time to stay exactly as full as it already is.
             if worth_compacting
-                && (self.budget.needs_compaction(measured(&messages, anchor))
+                && !checked_live_window
+                && (self.budget.needs_compaction(input_tokens(&messages, anchor, tool_tokens))
                     || images_in(&messages) > crate::attachments::MAX_ATTACHMENTS)
             {
                 // Before summarising anything: the window is a guess for
@@ -1348,10 +1375,10 @@ impl<'a> AgentLoop<'a> {
                 self.ask_the_window().await;
             }
             if worth_compacting
-                && (self.budget.needs_compaction(measured(&messages, anchor))
+                && (self.budget.needs_compaction(input_tokens(&messages, anchor, tool_tokens))
                     || images_in(&messages) > crate::attachments::MAX_ATTACHMENTS)
             {
-                let before = measured(&messages, anchor);
+                let before = input_tokens(&messages, anchor, tool_tokens);
                 outcome.compactions += 1;
                 self.compact().await;
                 // Rebuilt the same way it was built, not a shorter way: this
@@ -1362,7 +1389,7 @@ impl<'a> AgentLoop<'a> {
                 (messages, source_manifest) = self.request_messages(prompt)?;
                 // The anchor counted messages that are no longer there.
                 anchor = None;
-                worth_compacting = measured(&messages, anchor) < before;
+                worth_compacting = input_tokens(&messages, anchor, tool_tokens) < before;
                 // Said once, when it stops being incidental. Each compaction is
                 // a summarisation call, so a turn compacting every few steps is
                 // spending most of itself on bookkeeping — which is visible as
@@ -1399,7 +1426,7 @@ impl<'a> AgentLoop<'a> {
                     anchor = None;
                 }
             }
-            let used = measured(&messages, anchor);
+            let used = input_tokens(&messages, anchor, tool_tokens);
             on_progress(Progress::Context { used, size: self.budget.window });
             if used > self.budget.usable() {
                 return Err(CoreError::Llm(rook_llm::LlmError::ContextOverflow {
@@ -1412,18 +1439,27 @@ impl<'a> AgentLoop<'a> {
                 return Err(CoreError::Other("too many images remain in context after compaction; start a new session or compact older turns".into()));
             }
             let sent = messages.len();
-            let native_tools = self.native_tools();
             let mut request = Request::new(if native_tools {
                 messages.clone()
             } else {
                 rook_llm::prompted::history(&messages)
             });
-            let mut advertised = self.tool_specs();
+            let message_counts = crate::context::RequestMessages::count(&request.messages);
+            if message_counts.user == 0
+                || !request
+                    .messages
+                    .iter()
+                    .any(|message| message.role == Role::System && !message.content.is_empty())
+            {
+                return Err(CoreError::Other(
+                    "model request is missing its system prompt or user context".into(),
+                ));
+            }
             if native_tools {
                 request.tools = std::mem::take(&mut advertised);
             }
             request.effort = Some(self.effort);
-            request.max_output_tokens = self.room_for_output(used);
+            request.max_output_tokens = self.room_for_output(used)?;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             // How long this endpoint may be silent before it is given up on —
             // the configured patience plus what reading this prompt should
@@ -1451,6 +1487,7 @@ impl<'a> AgentLoop<'a> {
                 self.tools.mcp_catalog_summary(),
                 source_manifest.clone(),
             );
+            catalog.messages = Some(message_counts);
             let mut body = serde_json::to_string(&catalog)?;
             while body.len() > crate::context::REQUEST_CATALOG_MAX_BYTES {
                 if catalog.tools.pop().is_some() {
@@ -1497,17 +1534,38 @@ impl<'a> AgentLoop<'a> {
                     }
                 }
             };
-            let asked = match asked {
-                Ok(stream) => Ok(stream),
+            let assembled = match asked {
+                Ok(stream) => {
+                    self.receive(
+                        stream,
+                        &mut nursery,
+                        &mut nursery_steps,
+                        &mut carrying,
+                        patience,
+                        &mut on_progress,
+                    )
+                    .await
+                }
+                Err(error) => Err(CoreError::Llm(error)),
+            };
+            timing.finish(
+                if assembled.is_ok() {
+                    crate::diagnostics::Status::Completed
+                } else {
+                    crate::diagnostics::Status::Failed
+                },
+                None,
+            );
+            let assembler = match assembled {
+                Ok(assembler) => assembler,
                 // The window was an assumption and the endpoint has just
                 // disagreed with it. Believing the refusal costs a
                 // summarisation; not believing it ends the turn on a number
                 // nobody chose, which is what a wrong guess used to do.
-                Err(e) if rook_llm::retry::names_the_context(&e) && !shrunk => {
-                    timing.finish(crate::diagnostics::Status::Failed, None);
+                Err(CoreError::Llm(e)) if rook_llm::retry::names_the_context(&e) && !shrunk => {
                     shrunk = true;
                     let assumed = self.budget.window;
-                    let smaller = (used * 3 / 4).max(4096);
+                    let smaller = (used.saturating_mul(3) / 4).max(4096).min(assumed);
                     let smaller = self.rook.learn_window(self.provider.as_ref(), smaller);
                     self.budget = crate::compaction_policy::budget(
                         &self.rook.config,
@@ -1527,32 +1585,17 @@ impl<'a> AgentLoop<'a> {
                     anchor = None;
                     continue;
                 }
-                Err(e @ rook_llm::LlmError::Status { status: 400 | 422, .. }) if images_in(&messages) > 0 => {
-                    Err(CoreError::Other(format!(
-                        "The model rejected a request containing images. Check that the selected model supports image input and these file formats. Images were not removed: {e}"
-                    )))
+                Err(CoreError::Llm(e @ rook_llm::LlmError::Status { status: 400 | 422, .. }))
+                    if images_in(&messages) > 0 =>
+                {
+                    return Err(CoreError::Other(format!(
+                        "The model rejected a request containing images. Check that the selected model supports image input and these file formats. Images were not removed: {}",
+                        self.vault.redact(&e.to_string()),
+                    )));
                 }
-                Err(e) => Err(CoreError::Other(e.to_string())),
+                Err(CoreError::Llm(e)) => return Err(CoreError::Other(self.vault.redact(&e.to_string()))),
+                Err(e) => return Err(e),
             };
-            let stream = match asked {
-                Ok(stream) => stream,
-                Err(error) => {
-                    timing.finish(crate::diagnostics::Status::Failed, None);
-                    return Err(error);
-                }
-            };
-            let assembler = self
-                .receive(stream, &mut nursery, &mut nursery_steps, &mut carrying, patience, &mut on_progress)
-                .await;
-            timing.finish(
-                if assembler.is_ok() {
-                    crate::diagnostics::Status::Completed
-                } else {
-                    crate::diagnostics::Status::Failed
-                },
-                None,
-            );
-            let assembler = assembler?;
             let thinking = assembler.reasoning().to_string();
             if !thinking.is_empty() {
                 self.rook
@@ -1597,12 +1640,12 @@ impl<'a> AgentLoop<'a> {
             // several local servers report a constant — and under-counting is
             // the direction that ends a turn with a limit error.
             let reported = response.usage.input_tokens as usize;
-            if reported >= measure(&messages[..sent.min(messages.len())]) {
+            if reported >= measure(&messages[..sent.min(messages.len())]).saturating_add(tool_tokens) {
                 anchor = Some((sent, reported));
             }
 
             on_progress(Progress::Context {
-                used: measured(&messages, anchor)
+                used: input_tokens(&messages, anchor, tool_tokens)
                     .saturating_add(measure(std::slice::from_ref(&response.message))),
                 size: self.budget.window,
             });
@@ -2156,10 +2199,10 @@ impl<'a> AgentLoop<'a> {
             messages.push(Message::user(told));
             let why = if stuck { "looping" } else { "out of steps" };
             self.rook.log(self.session, EventKind::Note, why, told).ok();
-            let used = measured(&messages, anchor);
+            let used = measure(&messages);
             let mut request = Request::new(messages);
             request.effort = Some(self.effort);
-            request.max_output_tokens = self.room_for_output(used);
+            request.max_output_tokens = self.room_for_output(used)?;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             let started = std::time::Instant::now();
             let stream = self

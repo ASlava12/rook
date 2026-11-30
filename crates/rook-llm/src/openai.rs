@@ -109,8 +109,12 @@ impl Provider for OpenAiCompatible {
         self.config.context_window_explicit
     }
 
+    fn live_context_window(&self) -> bool {
+        self.config.metadata_api == crate::MetadataApi::LmStudio
+    }
+
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
-        if self.context_is_explicit() {
+        if self.context_is_explicit() && !self.live_context_window() {
             return Ok(Some(self.context_window()));
         }
         Ok(self
@@ -119,7 +123,10 @@ impl Provider for OpenAiCompatible {
             .into_iter()
             .find(|entry| native::matches(self.config.metadata_api, &entry.id, &self.model))
             .and_then(|entry| entry.context_window)
-            .filter(|window| *window > 0))
+            .filter(|window| *window > 0)
+            .map(
+                |window| if self.context_is_explicit() { window.min(self.context_window()) } else { window },
+            ))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -154,6 +161,9 @@ impl Provider for OpenAiCompatible {
 
         let wire: WireResponse = serde_json::from_str(&text)
             .map_err(|e| LlmError::Decode(format!("{e}: {}", truncate(&text, 500))))?;
+        if wire.error.is_some() {
+            return Err(crate::provider_error_payload(&text));
+        }
         let choice = wire
             .choices
             .into_iter()
@@ -220,9 +230,9 @@ impl Provider for OpenAiCompatible {
             id: String,
             #[serde(default)]
             owned_by: Option<String>,
-            /// Not in the OpenAI shape, but several compatible servers add it.
-            #[serde(default, alias = "max_model_len", alias = "context_length")]
             context_window: Option<usize>,
+            context_length: Option<usize>,
+            max_model_len: Option<usize>,
             #[serde(default)]
             supported_parameters: Option<Vec<String>>,
             #[serde(default)]
@@ -250,7 +260,11 @@ impl Provider for OpenAiCompatible {
             .map(|e| crate::ModelInfo {
                 id: e.id,
                 owned_by: e.owned_by,
-                context_window: e.context_window,
+                context_window: [e.context_window, e.context_length, e.max_model_len]
+                    .into_iter()
+                    .flatten()
+                    .filter(|window| *window > 0)
+                    .min(),
                 // The compatible listing says neither; LM Studio's own does,
                 // and is asked below.
                 max_context_window: None,
@@ -336,50 +350,52 @@ impl Provider for OpenAiCompatible {
                 // SSE frames are separated by a blank line; a frame can span
                 // several transport chunks, and a chunk can hold several frames.
                 for frame in frames.ready() {
-                    for line in frame.lines() {
-                        let Some(data) = line.strip_prefix("data:") else { continue };
-                        let data = data.trim();
-                        if data == "[DONE]" {
-                            completion_confirmed = true;
-                            break 'outer;
+                    let (event, data) = crate::sse_event(&frame);
+                    if event == "error" { Err(crate::provider_error_payload(&data))?; }
+                    if data.trim() == "[DONE]" {
+                        completion_confirmed = true;
+                        break 'outer;
+                    }
+                    let Ok(parsed) = serde_json::from_str::<WireChunk>(&data) else { continue };
+                    if parsed.error.is_some() {
+                        Err(crate::provider_error_payload(&data))?;
+                    }
+                    if let Some(m) = parsed.model {
+                        model = m;
+                    }
+                    if let Some(u) = parsed.usage {
+                        usage_reported = u.prompt_tokens.is_some() && u.completion_tokens.is_some();
+                        usage = Usage {
+                            input_tokens: u.prompt_tokens.unwrap_or(0),
+                            output_tokens: u.completion_tokens.unwrap_or(0),
+                            cache_read_tokens: u.cached(),
+                            ..Default::default()
+                        };
+                    }
+                    for choice in parsed.choices {
+                        if let Some(text) = choice.delta.content.map(Text::into_string).filter(|t| !t.is_empty()) {
+                            yield Delta::Text(text);
                         }
-                        let Ok(parsed) = serde_json::from_str::<WireChunk>(data) else { continue };
-                        if let Some(m) = parsed.model {
-                            model = m;
+                        if let Some(text) = choice.delta.reasoning_content.map(Text::into_string).filter(|t| !t.is_empty()) {
+                            yield Delta::Reasoning(text);
                         }
-                        if let Some(u) = parsed.usage {
-                            usage_reported = u.prompt_tokens.is_some() && u.completion_tokens.is_some();
-                            usage = Usage {
-                                input_tokens: u.prompt_tokens.unwrap_or(0),
-                                output_tokens: u.completion_tokens.unwrap_or(0),
-                                cache_read_tokens: u.cached(),
-                                ..Default::default()
-                            };
+                        for call in choice.delta.tool_calls.unwrap_or_default() {
+                            let function = call.function.unwrap_or_default();
+                            tools.push(
+                                call.index,
+                                call.id.as_deref(),
+                                function.name.as_deref(),
+                                function.arguments.as_deref().unwrap_or_default(),
+                            )?;
                         }
-                        for choice in parsed.choices {
-                            if let Some(text) = choice.delta.content.map(Text::into_string).filter(|t| !t.is_empty()) {
-                                yield Delta::Text(text);
-                            }
-                            if let Some(text) = choice.delta.reasoning_content.map(Text::into_string).filter(|t| !t.is_empty()) {
-                                yield Delta::Reasoning(text);
-                            }
-                            for call in choice.delta.tool_calls.unwrap_or_default() {
-                                let function = call.function.unwrap_or_default();
-                                tools.push(
-                                    call.index,
-                                    call.id.as_deref(),
-                                    function.name.as_deref(),
-                                    function.arguments.as_deref().unwrap_or_default(),
-                                )?;
-                            }
-                            if let Some(reason) = choice.finish_reason {
-                                stop = Some(finish_reason(&reason));
-                            }
+                        if let Some(reason) = choice.finish_reason {
+                            stop = Some(finish_reason(&reason));
                         }
                     }
                 }
             }
 
+            if !completion_confirmed && let Some(error) = frames.trailing_error() { Err(error)?; }
             let had_tools = !tools.is_empty();
             for call in tools.drain()? {
                 yield Delta::ToolCall(call);
@@ -453,10 +469,15 @@ impl OpenAiCompatible {
                 .or_else(|| crate::reasoning::effort(request).and_then(|e| reasoning_effort(&self.model, e))),
         };
 
-        let mut req = self
-            .http
-            .post(format!("{}/chat/completions", self.config.base_url.trim_end_matches('/')))
-            .json(&body);
+        let mut req =
+            self.http.post(format!("{}/chat/completions", self.config.base_url.trim_end_matches('/')));
+        req = if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::OpenAi) {
+            let mut body = serde_json::to_value(body).map_err(|error| LlmError::Other(error.to_string()))?;
+            crate::reasoning::set_custom(&mut body, path, value);
+            req.json(&body)
+        } else {
+            req.json(&body)
+        };
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
         }
@@ -641,7 +662,9 @@ struct WireFunction<'a> {
 struct WireResponse {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
     choices: Vec<WireChoice>,
+    error: Option<serde_json::Value>,
     #[serde(default)]
     usage: Option<WireUsage>,
 }
@@ -680,6 +703,7 @@ struct WireChunk {
     model: Option<String>,
     #[serde(default)]
     choices: Vec<WireChunkChoice>,
+    error: Option<serde_json::Value>,
     #[serde(default)]
     usage: Option<WireUsage>,
 }

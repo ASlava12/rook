@@ -59,6 +59,7 @@ fn worth_asking_again(error: &LlmError) -> bool {
         return *retryable;
     }
     matches!(error, LlmError::Status { status, .. } if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529))
+        && !names_the_context(error)
         && !names_a_wrong_request(error)
         && !out_of_credit(error)
 }
@@ -159,10 +160,17 @@ pub fn names_the_context(error: &LlmError) -> bool {
     // The canonical code decides on its own, whatever status carried it: a
     // gateway wrapping its upstream's 400 in a 500 was answered here by four
     // retries and then a failed turn, when what it needed was a compaction.
-    (*status == 400 || *status == 413 || said.contains("context_length_exceeded"))
-        && ["context length", "context_length", "too long", "input length", "maximum context"]
-            .iter()
-            .any(|word| said.contains(word))
+    *status == 413
+        || said.contains("context_length_exceeded")
+        || (*status == 400
+            && (["context length", "context_length", "too long", "input length", "maximum context"]
+                .iter()
+                .any(|word| said.contains(word))
+                || said.split_once("decoded body exceeds ").is_some_and(|(_, tail)| {
+                    tail.split_once(" bytes").is_some_and(|(count, _)| {
+                        !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })))
 }
 
 /// Never asked for less than this, whatever an endpoint says: a reply with no
@@ -224,6 +232,7 @@ fn names_the_output(error: &LlmError) -> bool {
     let LlmError::Status { status, body, .. } = error else { return false };
     let said = body.to_ascii_lowercase();
     *status == 400
+        && !names_the_context(error)
         && [
             "max_tokens",
             "max_completion_tokens",
@@ -299,7 +308,17 @@ impl Retrying {
     /// again. Having an effort to drop is half the test, so a 400 that says
     /// "reasoning" for its own reasons cannot loop here.
     fn drop_the_effort(&self, error: &LlmError, request: &mut Request) -> bool {
-        if request.effort.is_none() || !names_the_effort(error) {
+        let names_custom = match error {
+            LlmError::Status { status: 400 | 422, body, .. } => request
+                .model_capabilities
+                .reasoning_override
+                .as_ref()
+                .and_then(|settings| settings.parameter.as_deref())
+                .is_some_and(|path| body.contains(path)),
+            _ => false,
+        };
+        if request.effort.is_none() || names_the_context(error) || !(names_the_effort(error) || names_custom)
+        {
             return false;
         }
         tracing::info!(
@@ -371,6 +390,10 @@ impl Provider for Retrying {
 
     fn context_is_explicit(&self) -> bool {
         self.inner.context_is_explicit()
+    }
+
+    fn live_context_window(&self) -> bool {
+        self.inner.live_context_window()
     }
 
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
@@ -502,6 +525,11 @@ impl Retrying {
                             yield delta;
                         }
                         Err(error) => {
+                            if !delivered && (owner.drop_the_effort(&error, &mut request)
+                                || owner.ask_for_less_output(&error, &mut request)) {
+                                refused = Some((error, false));
+                                break;
+                            }
                             if !delivered && use_credit_limit(&error, &mut request, &mut credit_retried) {
                                 refused = Some((error, false));
                                 break;

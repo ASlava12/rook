@@ -13,12 +13,6 @@ pub(super) fn cacheable(message: Message) -> Message {
 
 /// What the request costs, anchored on what the provider last said it cost.
 ///
-/// Estimation is `len / 4` and it is wrong in the direction that hurts: it counts
-/// the messages and not the tool schemas, which are ~750 tokens of every request
-/// by default and more when they are sent in full. Both the compaction threshold
-/// and the overflow check turn on this number, so under-counting means a request
-/// that comes back as a limit error the user never saw coming.
-///
 /// The provider counted what it received exactly. Everything up to that point
 /// therefore needs no estimating, and the error shrinks to whatever has been
 /// appended since.
@@ -27,6 +21,23 @@ pub(super) fn measured(messages: &[Message], anchor: Option<(usize, usize)>) -> 
         Some((counted, reported)) if counted <= messages.len() => reported + measure(&messages[counted..]),
         _ => measure(messages),
     }
+}
+
+pub(super) fn input_tokens(messages: &[Message], anchor: Option<(usize, usize)>, tools: usize) -> usize {
+    if tools == 0 {
+        return measured(messages, anchor);
+    }
+    // The reported prompt count already includes its schemas. Estimate the
+    // full current input as a floor without adding schemas to that count twice.
+    measured(messages, anchor).max(measure(messages).saturating_add(tools))
+}
+
+pub(super) fn cap_output(window: usize, used: usize, cap: u32) -> crate::Result<u32> {
+    let remaining = window.saturating_sub(used);
+    if remaining == 0 {
+        return Err(rook_llm::LlmError::ContextOverflow { used, window }.into());
+    }
+    Ok(remaining.min(cap as usize) as u32)
 }
 
 pub(super) fn images_in(messages: &[Message]) -> usize {
@@ -128,13 +139,15 @@ impl<'a> AgentLoop<'a> {
     /// no models, or lists no window, leaves the assumption where it was, and
     /// an assumption that turns out too large is answered by the refusal.
     pub(super) async fn ask_the_window(&mut self) {
-        if self.rook.config.agent.context_window.is_some()
-            || self.provider.context_is_explicit()
-            || self.depth > 0
+        let live = self.provider.live_context_window();
+        if !live
+            && (self.rook.config.agent.context_window.is_some()
+                || self.provider.context_is_explicit()
+                || self.depth > 0)
         {
             return;
         }
-        if let Some(window) = self.rook.learned_window(self.provider.as_ref()) {
+        if !live && let Some(window) = self.rook.learned_window(self.provider.as_ref()) {
             self.budget = crate::compaction_policy::budget(
                 &self.rook.config,
                 self.provider.configured_source(),
@@ -150,25 +163,17 @@ impl<'a> AgentLoop<'a> {
         if window == 0 {
             return;
         }
-        let window = self.rook.learn_window(self.provider.as_ref(), window);
+        let window = if live { window } else { self.rook.learn_window(self.provider.as_ref(), window) };
         tracing::info!("the endpoint holds {window} tokens, not the {} assumed", self.budget.window);
         self.budget =
             crate::compaction_policy::budget(&self.rook.config, self.provider.configured_source(), window);
     }
 
-    /// How much the reply may be, when nobody has set a number.
-    ///
-    /// What is left of the window after this prompt, which is the most that
-    /// could arrive anyway: no API says what a model's own ceiling is, and an
-    /// endpoint with a lower one refuses and is asked for less. Never below
-    /// what the budget reserves — that is the room the rest of the loop plans
-    /// around, and a reply with less than it has nowhere to write a call.
-    pub(super) fn room_for_output(&self, used: usize) -> u32 {
+    /// Limit both automatic and configured generation to the remaining window.
+    pub(super) fn room_for_output(&self, used: usize) -> crate::Result<u32> {
+        const AUTOMATIC_OUTPUT_LIMIT: u32 = 16_384;
         let asked = self.rook.config.agent.max_output_tokens;
-        if asked > 0 {
-            return asked;
-        }
-        let left = self.budget.usable().saturating_sub(used).max(self.budget.reserve_output);
-        left.min(u32::MAX as usize) as u32
+        let cap = if asked == 0 { AUTOMATIC_OUTPUT_LIMIT } else { asked };
+        cap_output(self.budget.window, used, cap)
     }
 }

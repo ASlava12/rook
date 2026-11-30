@@ -132,6 +132,10 @@ impl Provider for Limited {
         self.inner.context_is_explicit()
     }
 
+    fn live_context_window(&self) -> bool {
+        self.inner.live_context_window()
+    }
+
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
         self.inner.discover_context_window(limits).await
     }

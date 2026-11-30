@@ -128,6 +128,7 @@ impl Observed {
                     let applied = Effort::parse(&value).unwrap_or(effort);
                     allowed.contains(&applied).then_some((effort, applied))
                 }
+                EffortUse::CustomParameter { .. } => allowed.contains(&effort).then_some((effort, effort)),
                 _ => None,
             })
             .collect();
@@ -196,6 +197,10 @@ impl Provider for Observed {
     }
     fn context_is_explicit(&self) -> bool {
         self.inner.context_is_explicit()
+    }
+
+    fn live_context_window(&self) -> bool {
+        self.inner.live_context_window()
     }
     fn supports_tools(&self) -> bool {
         self.inner.supports_tools()
@@ -281,6 +286,9 @@ impl Provider for Observed {
         Ok(models)
     }
     async fn discover_context_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
+        if self.live_context_window() {
+            return self.inner.discover_context_window(limits).await;
+        }
         if self.context_is_explicit() {
             return Ok(Some(self.context_window()));
         }

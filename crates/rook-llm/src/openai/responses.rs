@@ -86,6 +86,10 @@ impl Provider for Responses {
     fn context_is_explicit(&self) -> bool {
         self.inner.context_is_explicit()
     }
+
+    fn live_context_window(&self) -> bool {
+        self.inner.live_context_window()
+    }
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
         self.inner.discover_context_window(limits).await
     }
@@ -163,10 +167,8 @@ impl Provider for Responses {
                 }
                 frames.feed(&chunk);
                 for frame in frames.ready() {
-                    // SSE permits several data lines and CRLF. Joining only
-                    // data fields also excludes comment/keepalive frames.
-                    let data = frame.lines().filter_map(|line| line.strip_prefix("data:"))
-                        .map(|line| line.strip_prefix(' ').unwrap_or(line)).collect::<Vec<_>>().join("\n");
+                    let (name, data) = crate::sse_event(&frame);
+                    if name == "error" { Err(crate::provider_error_payload(&data))?; }
                     if data.is_empty() { continue; }
                     if data.trim() == "[DONE]" { break 'read; }
                     let event: Value = serde_json::from_str(&data)
@@ -183,7 +185,7 @@ impl Provider for Responses {
                             thought.push_str(text);
                             yield Delta::Reasoning(text.into());
                         }
-                        "error" => Err(response_error(&event))?,
+                        "error" => Err(crate::provider_error(&event))?,
                         "response.failed" | "response.completed" | "response.incomplete" => {
                             let value = event.get("response").ok_or_else(|| LlmError::Decode("Responses terminal event has no response".into()))?;
                             if value.get("status").and_then(Value::as_str) != kind.strip_prefix("response.") {
@@ -216,6 +218,7 @@ impl Provider for Responses {
                     }
                 }
             }
+            if !finished && let Some(error) = frames.trailing_error() { Err(error)?; }
             if !finished {
                 Err(LlmError::Decode("Responses stream ended before a terminal response".into()))?;
             }
@@ -273,6 +276,9 @@ fn wire_request(model: &str, scope: &[u8; 32], request: &Request, stream: bool) 
         .and_then(|effort| request.model_capabilities.reasoning_override.as_ref()?.parameter(effort))
     {
         body["reasoning"] = json!({"effort":value, "summary":"auto"});
+    }
+    if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::Responses) {
+        crate::reasoning::set_custom(&mut body, path, value);
     }
     if super::reasons(model) {
         // Accepted by older Responses implementations too. Current OpenAI
@@ -411,38 +417,10 @@ fn summaries(value: &Value) -> Result<String> {
     Ok(summary)
 }
 
-fn response_error(value: &Value) -> LlmError {
-    let error = value.get("error").filter(|v| v.is_object()).unwrap_or(value);
-    let code = error.get("code").and_then(Value::as_str).unwrap_or_default();
-    let status = match code {
-        "rate_limit_exceeded" | "slow_down" => 429,
-        "server_error" | "server_is_overloaded" => 503,
-        _ => 400,
-    };
-    let retry_after = error.get("headers").and_then(Value::as_object).and_then(|headers| {
-        let mut matching = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("retry-after"));
-        let (_, value) = matching.next()?;
-        // Differently cased duplicate fields are ambiguous. Admit only the
-        // tiny scalar we need, never copy the provider's entire header map.
-        if matching.next().is_some() {
-            return None;
-        }
-        let said = value.as_str()?;
-        if said.len() > 32 {
-            return None;
-        }
-        let header = reqwest::header::HeaderValue::from_str(said).ok()?;
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::RETRY_AFTER, header);
-        crate::retry_after(&headers)
-    });
-    LlmError::Status { status, retry_after, body: crate::truncate(&error.to_string(), 2000) }
-}
-
 fn decode(value: &Value, model: &str, scope: &[u8; 32]) -> Result<Response> {
     let status = string(value, "status")?;
     if status == "failed" || value.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(response_error(value));
+        return Err(crate::provider_error(value));
     }
     let items = output(value)?;
     let (content, tool_calls, refusal) = project(items)?;

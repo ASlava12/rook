@@ -215,6 +215,110 @@ impl Frames {
         self.scanned = self.text.len().saturating_sub(1);
         done
     }
+
+    /// Some gateways return an ordinary JSON error or close before the final
+    /// SSE separator. At EOF accept their error without admitting a reply.
+    pub(crate) fn trailing_error(&self) -> Option<LlmError> {
+        let body = self.text.trim();
+        if body.starts_with('{') {
+            let value: serde_json::Value = serde_json::from_str(body).ok()?;
+            return value.get("error").filter(|error| !error.is_null()).map(|_| provider_error(&value));
+        }
+        let (event, data) = sse_event(body);
+        (event == "error").then(|| provider_error_payload(&data))
+    }
+}
+
+/// Interpret SSE fields after reassembly. The last event name wins and data
+/// fields form a single payload, including when a JSON error spans lines.
+pub(crate) fn sse_event(frame: &str) -> (&str, std::borrow::Cow<'_, str>) {
+    use std::borrow::Cow;
+    let mut name = "";
+    let mut data = None;
+    for (field, value) in frame.lines().map(|line| line.split_once(':').unwrap_or((line, ""))) {
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => name = value,
+            "data" => match &mut data {
+                None => data = Some(Cow::Borrowed(value)),
+                Some(data) => {
+                    data.to_mut().push('\n');
+                    data.to_mut().push_str(value);
+                }
+            },
+            _ => {}
+        }
+    }
+    (name, data.unwrap_or_default())
+}
+
+pub(crate) fn provider_error_payload(data: &str) -> LlmError {
+    match serde_json::from_str(data) {
+        Ok(value) => provider_error(&value),
+        Err(_) => provider_error(&serde_json::Value::String(data.trim().into())),
+    }
+}
+
+/// Error payloads in otherwise successful HTTP responses use provider codes
+/// instead of HTTP status. Map known codes to the usual retry/overflow path.
+pub(crate) fn provider_error(value: &serde_json::Value) -> LlmError {
+    use serde_json::Value;
+    let error = value.get("error").filter(|v| !v.is_null()).unwrap_or(value);
+    let status_number = |value: &Value| {
+        value.as_u64().or_else(|| value.as_str()?.parse().ok()).filter(|n| (400..=599).contains(n))
+    };
+    let status = ["status", "status_code", "code"]
+        .into_iter()
+        .find_map(|key| error.get(key).and_then(status_number))
+        .or_else(|| {
+            ["status", "status_code"].into_iter().find_map(|key| value.get(key).and_then(status_number))
+        })
+        .map_or_else(
+            || {
+                ["code", "type", "status"]
+                    .into_iter()
+                    .filter_map(|key| error.get(key).and_then(Value::as_str))
+                    .find_map(|code| match code {
+                        "rate_limit_exceeded" | "rate_limit_error" | "slow_down" | "RESOURCE_EXHAUSTED" => {
+                            Some(429)
+                        }
+                        "overloaded_error" => Some(529),
+                        "server_error" | "server_is_overloaded" | "api_error" | "UNAVAILABLE" => Some(503),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        let message = error.as_str().or_else(|| error.get("message").and_then(Value::as_str));
+                        if message.is_some_and(|text| {
+                            text.to_ascii_lowercase().contains("upstream sse stream failed")
+                        }) {
+                            502
+                        } else {
+                            400
+                        }
+                    })
+            },
+            |number| number as u16,
+        );
+    let retry_after = error.get("headers").and_then(Value::as_object).and_then(|headers| {
+        let mut matching = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("retry-after"));
+        let (_, value) = matching.next()?;
+        let said = value.as_str()?;
+        if matching.next().is_some() || said.len() > 32 {
+            return None;
+        }
+        let header = reqwest::header::HeaderValue::from_str(said).ok()?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, header);
+        crate::retry_after(&headers)
+    });
+    let serialized;
+    let body = if let Some(text) = value.as_str() {
+        if text.is_empty() { "provider sent an empty error event" } else { text }
+    } else {
+        serialized = value.to_string();
+        &serialized
+    };
+    LlmError::Status { status, retry_after, body: truncate(body, 2000) }
 }
 
 pub mod anthropic;
@@ -616,6 +720,11 @@ pub trait Provider: Send + Sync {
 
     /// Explicit limits are decisions, not assumptions to replace by discovery.
     fn context_is_explicit(&self) -> bool {
+        false
+    }
+
+    /// The serving instance can be reloaded with a different context window.
+    fn live_context_window(&self) -> bool {
         false
     }
 

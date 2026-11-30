@@ -96,6 +96,7 @@ impl<'a> AgentLoop<'a> {
             None,
             self.provider.id(),
             self.provider.dispatch_identity().as_ref(),
+            None,
         )
     }
 
@@ -109,6 +110,7 @@ impl<'a> AgentLoop<'a> {
             Some(sources),
             self.provider.id(),
             self.provider.dispatch_identity().as_ref(),
+            Some(self.began_at_seq),
         )
     }
 }
@@ -124,7 +126,7 @@ pub(crate) fn replay(rook: &crate::Rook, session: u128) -> Result<Vec<Message>> 
             .map(|endpoint| endpoint.model)
     });
     let dispatch = model.as_ref().and_then(|model| rook_llm::Dispatch::bounded(selected, model, false));
-    replay_inner(rook, session, None, selected, dispatch.as_ref())
+    replay_inner(rook, session, None, selected, dispatch.as_ref(), None)
 }
 
 fn replay_inner(
@@ -133,9 +135,11 @@ fn replay_inner(
     mut sources: Option<&mut crate::context::SourceManifest>,
     selected: &str,
     dispatch: Option<&rook_llm::Dispatch>,
+    required_prompt: Option<u64>,
 ) -> Result<Vec<Message>> {
     let identity = reasoning_identity(rook, selected, dispatch);
     let (from_seq, summary) = rook.last_compaction(session)?;
+    let mut required_prompt = required_prompt.filter(|seq| *seq >= from_seq);
     let events = rook.store.events(session, from_seq, usize::MAX)?;
     let mut messages = Vec::with_capacity(events.len() + 1);
     if let Some(summary) = summary {
@@ -302,6 +306,9 @@ fn replay_inner(
                 messages.push(Message::user(crate::branches::replay_summary(&body)?));
             }
             EventKind::UserMessage => {
+                if required_prompt == Some(event.seq) && body_readable {
+                    required_prompt = None;
+                }
                 close_open_call(&mut messages, &mut open_call);
                 messages.push(if event.record.label == crate::attachments::LABEL {
                     crate::attachments::decode(&body)?
@@ -397,6 +404,9 @@ fn replay_inner(
     close_open_call(&mut messages, &mut open_call);
     if let Some(old) = batch {
         old.finish(&mut messages);
+    }
+    if required_prompt.is_some() {
+        return Err(crate::CoreError::Other("the current user instruction could not be replayed".into()));
     }
     Ok(messages)
 }

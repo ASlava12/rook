@@ -92,6 +92,65 @@ async fn every_implemented_control_has_an_actual_wire_field_and_disable_removes_
     }
 }
 
+#[tokio::test]
+async fn custom_controls_carry_typed_values_without_touching_context_in_any_dialect() {
+    for (api, parameter, pointer, value) in [
+        (
+            Api::OpenAi,
+            "chat_template_kwargs.enable_thinking",
+            "/chat_template_kwargs/enable_thinking",
+            json!(true),
+        ),
+        (Api::Responses, "reasoning.effort", "/reasoning/effort", json!("high")),
+        (Api::Anthropic, "thinking.type", "/thinking/type", json!("adaptive")),
+        (
+            Api::Google,
+            "generationConfig.thinkingConfig.thinkingBudget",
+            "/generationConfig/thinkingConfig/thinkingBudget",
+            json!(256),
+        ),
+    ] {
+        let (url, seen) = server(api, 200).await;
+        let mut endpoint = rook_llm::endpoint_from_spec("openai/opaque-alias", Some(8192)).unwrap();
+        endpoint.api = api;
+        endpoint.url = url;
+        endpoint.key = Some("fixture-key".into());
+        let provider = rook_llm::from_endpoints_with(
+            vec![endpoint],
+            std::time::Duration::from_secs(3),
+            rook_llm::Prefer::AsConfigured,
+        )
+        .unwrap();
+        let settings = Override {
+            control: Some(Control::Custom),
+            parameter: Some(parameter.into()),
+            values: [("high".into(), value.clone())].into(),
+            ..Default::default()
+        };
+        settings.validate(api).unwrap();
+        let mut request = Request::new(vec![
+            Message::system("required system"),
+            Message::user("earlier task"),
+            Message::assistant("earlier answer"),
+            Message::user("current task"),
+        ]);
+        request.effort = Some(Effort::High);
+        request.tools.push(rook_llm::ToolSpec {
+            name: "inspect".into(),
+            description: "inspect".into(),
+            parameters: json!({"type":"object"}),
+        });
+        settings.apply(&mut request.model_capabilities);
+        provider.complete(request).await.unwrap();
+        let body = seen.await.unwrap();
+        assert_eq!(body.pointer(pointer), Some(&value));
+        for marker in ["required system", "earlier task", "earlier answer", "current task", "inspect"] {
+            assert!(body.to_string().contains(marker), "{api:?} lost {marker}");
+        }
+        assert!(Override { parameter: Some("messages".into()), ..settings }.validate(api).is_err());
+    }
+}
+
 #[test]
 fn incompatible_or_ambiguous_declarations_are_rejected_before_any_request() {
     assert!(

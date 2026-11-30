@@ -19,10 +19,12 @@
   "agent.max_agent_messages_per_turn": {"kind":"integer","help":"Accepted messages across a root turn and descendants, including delivered mail. Default 256; hard ceiling 4096. Mail is runtime-local; delivered source records persist."},
   "models.*.reasoning": {"kind":"section","help":"Explicit reasoning capability overrides; provenance is configuration, not an endpoint observation. Supported controls are restricted by api."},
   "models.*.reasoning.supported": {"kind":"boolean","help":"Override reasoning support; false suppresses controls. Omit to inherit observed facts."},
-  "models.*.reasoning.control": {"kind":"string","choices":["openai-effort","responses-effort","anthropic-effort","google-level","google-budget"],"help":"Implemented wire contract for an unfamiliar model alias. Must match the configured API; no arbitrary body fields."},
+  "models.*.reasoning.control": {"kind":"string","choices":["openai-effort","responses-effort","anthropic-effort","google-level","google-budget","custom"],"help":"Select a wire control for the configured API. Custom uses the parameter path and effort values set in TOML."},
   "models.*.reasoning.effort_levels": {"kind":"array","help":"Up to five unique low/medium/high/xhigh/max levels; [] suppresses effort parameters. Omit to inherit metadata."},
   "models.*.reasoning.budget_min": {"kind":"integer","help":"Minimum google-budget tokens, 1..131072; default 512. Must leave visible output room."},
   "models.*.reasoning.budget_max": {"kind":"integer","help":"Maximum google-budget tokens, at least budget_min and at most 131072; default 32768."},
+  "models.*.reasoning.parameter": {"kind":"string","help":"Dotted custom reasoning path, such as chat_template_kwargs.enable_thinking for Chat Completions."},
+  "models.*.reasoning.values": {"kind":"table","help":"Map low, medium, high, xhigh or max to a boolean, number or short string in TOML."},
   "agent.fallbacks": {"kind":"table","help":"Independent model fallback chains. Omitted purpose inherits global model priorities; an explicit empty list disables its fallback."},
   "agent.fallbacks.main": {"kind":"array","help":"Up to 16 unique configured backup sources for ordinary turns, in order; the selected primary always comes first."},
   "agent.fallbacks.compaction": {"kind":"array","help":"Independent configured backups for summary requests; [] forbids falling through to the ordinary global rotation."},
@@ -169,7 +171,7 @@
   },
   "agent.max_output_tokens": {
     "kind": "integer",
-    "help": "How much the model may write in one reply, thinking included."
+    "help": "Output cap including thinking. Zero uses up to 16384 tokens. The available context may reduce either cap."
   },
   "agent.lazy_skills": {
     "kind": "boolean",

@@ -1124,6 +1124,11 @@ JSON `context_window` is the active or configured context, while
 unloaded model's maximum does not become the agent's operating budget. For an
 LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
+Rook reads the loaded window at the start of each LM Studio turn. A configured
+window can lower that limit. The input estimate includes native tool schemas,
+and the generation cap fits the remaining room. `max_output_tokens = 0`
+automatically caps generation at 16,384 tokens or the remaining room, whichever
+is smaller.
 [LM Studio metadata](https://lmstudio.ai/docs/developer/rest/list) and
 [Ollama model details](https://docs.ollama.com/api-reference/show-model-details)
 describe the native fields; [running Ollama models](https://docs.ollama.com/api/ps)

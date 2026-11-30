@@ -108,6 +108,10 @@ impl Provider for Selected {
     fn context_is_explicit(&self) -> bool {
         self.inner.context_is_explicit()
     }
+
+    fn live_context_window(&self) -> bool {
+        self.inner.live_context_window()
+    }
     async fn discover_context_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
         self.inner.discover_context_window(limits).await
     }

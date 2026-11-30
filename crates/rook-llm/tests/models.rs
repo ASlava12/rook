@@ -174,6 +174,21 @@ async fn the_several_names_for_context_length_are_all_understood() {
 }
 
 #[tokio::test]
+async fn context_metadata_fields_can_coexist_and_the_smallest_positive_limit_wins() {
+    let url = serve(
+        "200 OK",
+        r#"{"data":[
+        {"id":"m","max_model_len":131072,"context_length":8192,"context_window":32768},
+        {"id":"n","max_model_len":16384,"context_length":null,"context_window":0}
+    ]}"#,
+    )
+    .await;
+    let models = provider(url).models().await.unwrap();
+    assert_eq!(models[0].context_window, Some(8192));
+    assert_eq!(models[1].context_window, Some(16384));
+}
+
+#[tokio::test]
 async fn an_endpoint_that_lists_nothing_is_not_an_error() {
     let url = serve("200 OK", r#"{"object":"list"}"#).await;
     assert!(provider(url).models().await.unwrap().is_empty());

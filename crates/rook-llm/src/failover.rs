@@ -289,6 +289,10 @@ impl Provider for Failover {
         self.candidates.iter().all(|candidate| candidate.context_is_explicit())
     }
 
+    fn live_context_window(&self) -> bool {
+        self.candidates.iter().any(|candidate| candidate.live_context_window())
+    }
+
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
         // All fallback routes must fit the same request. Missing metadata keeps
         // that route's assumption in the minimum, never a larger route's fact.

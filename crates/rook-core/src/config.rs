@@ -558,20 +558,8 @@ pub struct AgentConfig {
     pub max_steps: u32,
     /// How much the model may write in one reply, thinking included.
     ///
-    /// Zero — the default — means what is left of the window after the prompt,
-    /// which is the most that could arrive anyway: no API says what a model's
-    /// ceiling is, and the window is the number that is actually known. An
-    /// endpoint with a lower ceiling of its own refuses with a 400 that names
-    /// it, and that refusal is answered by asking for less rather than by a
-    /// table of models to keep current.
-    ///
-    /// It was a constant of 4096 nobody could reach, and on a model that
-    /// reasons out loud the reasoning spends it: the reply is cut mid-way
-    /// through the tool call it was writing, the loop asks it once to go on,
-    /// it is cut again, and the turn ends having read a great deal and written
-    /// nothing. A cap costs only what the model produces, so the number to set
-    /// here is a ceiling somebody wants for their own reasons, not a guess at
-    /// what will fit.
+    /// Zero automatically caps output at 16,384 tokens. Both this default and
+    /// explicit caps are limited to the remaining context after the input.
     pub max_output_tokens: u32,
     /// Send skill cards rather than skill bodies, loading a body only when the
     /// model asks for it. Off means every enabled skill is always in context.

@@ -90,6 +90,98 @@ fn claude_stream() -> Reply {
 }
 
 #[tokio::test]
+async fn agent_refreshes_loaded_lm_studio_context_and_caps_the_actual_wire_request() {
+    let compatible = || reply(json!({"data":[{"id":"one","max_model_len":131072,"context_length":65536}]}));
+    let loaded = |window| {
+        reply(json!({"models":[{"key":"one","max_context_length":131072,
+        "loaded_instances":[{"id":"one","config":{"context_length":window}}]}]}))
+    };
+    let answer = || {
+        Reply { status: 200, stream: true, body: concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"LM_STUDIO_ANSWER\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    ).into() }
+    };
+    let verdict = || reply(chat(r#"{"action":"finish"}"#));
+    let (url, seen, task) = server(vec![
+        compatible(),
+        loaded(12_288),
+        answer(),
+        verdict(),
+        compatible(),
+        loaded(8192),
+        answer(),
+        verdict(),
+    ])
+    .await;
+    let config = toml::from_str(&format!(
+        r#"
+[agent]
+model = "desk"
+install_servers = false
+max_output_tokens = 60000
+[model_catalog]
+cache_enabled = false
+[models.desk]
+api = "openai"
+model = "one"
+url = "{url}"
+metadata_api = "lmstudio"
+context_window = 65536
+[models.desk.reasoning]
+control = "custom"
+parameter = "chat_template_kwargs.enable_thinking"
+values = {{ low = false, high = true }}
+"#
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("windows", "x86_64", "test"),
+        rook_skills::SkillIndex::default(),
+        workspace.path().to_owned(),
+    );
+    let session = rook.start_session("local model").unwrap();
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap().into();
+    for (index, window, prompt) in [(0, 12_288, "FIRST_USER_TASK"), (1, 8192, "SECOND_USER_TASK")] {
+        let mut first_budget = None;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            rook_core::agent::AgentLoop::new(&rook, provider.clone(), session).run_with(prompt, |event| {
+                if let rook_core::agent::Progress::Context { used, size } = event {
+                    first_budget.get_or_insert((used, size));
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.reply, "LM_STUDIO_ANSWER");
+        assert_eq!(result.stopped, "end_turn");
+        let (input, size) = first_budget.unwrap();
+        assert_eq!(size, window);
+        let requests = seen.lock().unwrap();
+        assert!(requests[index * 4 + 1]["head"].as_str().unwrap().starts_with("GET /api/v1/models "));
+        let wire = &requests[index * 4 + 2]["body"];
+        assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, window);
+        assert_eq!(wire["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(requests[index * 4 + 3]["body"]["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(wire["messages"][0]["role"], "system");
+        assert!(wire["messages"].to_string().contains(prompt));
+        if index == 1 {
+            assert!(wire["messages"].to_string().contains("FIRST_USER_TASK"));
+            assert!(wire["messages"].to_string().contains("LM_STUDIO_ANSWER"));
+        }
+        assert!(!wire["tools"].as_array().unwrap().is_empty());
+    }
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes_control() {
     // One test owns these process-wide paths and proxy variables.
     let home = tempfile::tempdir().unwrap();

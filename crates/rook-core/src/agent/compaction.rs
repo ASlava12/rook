@@ -314,13 +314,15 @@ impl<'a> AgentLoop<'a> {
             {
                 split = split.max(old + 1);
             }
-            // An unseen image cannot be replaced by a text-only summary.
-            // Once the model answered it, a long turn must be able to compact
-            // past that prompt just like a text-only turn.
-            if entries[latest].label == crate::attachments::LABEL
-                && !entries[latest + 1..].iter().any(|e| matches!(e.kind.as_str(), "assistant" | "tool-call"))
-            {
-                split = split.min(latest);
+            // Keep the unseen instructions of this turn verbatim, including
+            // the original prompt when guidance arrived before the request.
+            if seen_through.is_none_or(|seen| seen <= entries[latest].seq) {
+                let first_unseen = entries[..latest].iter().position(|entry| {
+                    entry.kind == "user"
+                        && entry.seq >= self.began_at_seq
+                        && seen_through.is_none_or(|seen| seen < entry.seq)
+                });
+                split = split.min(first_unseen.unwrap_or(latest));
             }
         }
         if images_in(&self.history()?) > crate::attachments::MAX_ATTACHMENTS
@@ -543,7 +545,20 @@ impl<'a> AgentLoop<'a> {
 
     async fn summary_within_budget(&self, material: String) -> Result<String> {
         let asked = self.summariser()?;
-        let request_window = asked.context_window();
+        let request_window = if asked.live_context_window() {
+            if std::sync::Arc::ptr_eq(&asked, &self.provider) {
+                self.budget.window
+            } else {
+                asked
+                    .discover_context_window(self.rook.config.model_catalog.limits)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| asked.context_window())
+            }
+        } else {
+            asked.context_window()
+        };
         let mut request = summary_request(
             material,
             request_window,

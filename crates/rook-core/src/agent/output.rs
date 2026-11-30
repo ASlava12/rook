@@ -63,16 +63,10 @@ impl<'a> AgentLoop<'a> {
                 trace: Default::default(),
             };
             let input = request.messages.iter().map(|m| m.content.len().div_ceil(3)).sum::<usize>();
-            request.max_output_tokens = self.room_for_output(input);
+            request.max_output_tokens = self.room_for_output(input)?;
             if self.max_turn_tokens > 0 {
                 request.max_output_tokens =
                     u64::from(request.max_output_tokens).min(self.left_to_spend(outcome)) as u32;
-            }
-            if request.messages.iter().map(|m| m.content.len() / 3).sum::<usize>()
-                + request.max_output_tokens as usize
-                > self.provider.context_window()
-            {
-                return Err(CoreError::Other("output repair would exceed the model context window".into()));
             }
             let mut patience = self.rook.config.agent.stream_idle();
             if let Some(by) = self.by {
