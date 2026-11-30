@@ -1444,7 +1444,7 @@ impl<'a> AgentLoop<'a> {
             {
                 let before = input_tokens(&messages, anchor, tool_tokens);
                 outcome.compactions += 1;
-                self.compact().await;
+                self.compact(Some(self.began_at_seq)).await;
                 // Rebuilt the same way it was built, not a shorter way: this
                 // used to assemble the prefix and the history and stop there,
                 // so what sits beside the prompt — the date, and whatever was
@@ -1644,7 +1644,7 @@ impl<'a> AgentLoop<'a> {
                     self.rook.log(self.session, EventKind::Note, "window", &said).ok();
                     self.report(Reported::Open(said));
                     outcome.compactions += 1;
-                    self.compact().await;
+                    self.compact(Some(self.began_at_seq)).await;
                     (messages, source_manifest) = self.request_messages(prompt)?;
                     anchor = None;
                     continue;

@@ -162,12 +162,12 @@ impl<'a> AgentLoop<'a> {
     /// window to make it happen, which measures the budget rather than this.
     #[doc(hidden)]
     pub async fn compact_now(&self) {
-        self.compact().await
+        self.compact(None).await
     }
 
-    pub(super) async fn compact(&self) {
+    pub(super) async fn compact(&self, current_turn: Option<u64>) {
         let mut observed = super::observe::Compaction::start(self.observer.clone(), self.session);
-        match self.summarise_span(observed.id).await {
+        match self.summarise_span(observed.id, current_turn).await {
             Ok(note) => {
                 let saved = serde_json::to_string(&note)
                     .map_err(CoreError::from)
@@ -212,7 +212,7 @@ impl<'a> AgentLoop<'a> {
         }
     }
 
-    async fn summarise_span(&self, id: u128) -> Result<Compacted> {
+    async fn summarise_span(&self, id: u128, current_turn: Option<u64>) -> Result<Compacted> {
         let (from_seq, previous_record) = self.rook.last_compaction_record(self.session)?;
         let prior_prose = previous_record
             .as_ref()
@@ -317,12 +317,18 @@ impl<'a> AgentLoop<'a> {
             // Keep the unseen instructions of this turn verbatim, including
             // the original prompt when guidance arrived before the request.
             if seen_through.is_none_or(|seen| seen <= entries[latest].seq) {
-                let first_unseen = entries[..latest].iter().position(|entry| {
-                    entry.kind == "user"
-                        && entry.seq >= self.began_at_seq
-                        && seen_through.is_none_or(|seen| seen < entry.seq)
-                });
-                split = split.min(first_unseen.unwrap_or(latest));
+                if let Some(began_at) = current_turn {
+                    let first_unseen = entries[..latest].iter().position(|entry| {
+                        entry.kind == "user"
+                            && entry.seq >= began_at
+                            && seen_through.is_none_or(|seen| seen < entry.seq)
+                    });
+                    split = split.min(first_unseen.unwrap_or(latest));
+                } else if entries[latest].label == crate::attachments::LABEL {
+                    // A manual compaction has no active turn. Keep a pending
+                    // image available for its first model request.
+                    split = split.min(latest);
+                }
             }
         }
         if images_in(&self.history()?) > crate::attachments::MAX_ATTACHMENTS
