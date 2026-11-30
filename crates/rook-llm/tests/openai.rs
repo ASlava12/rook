@@ -16,6 +16,10 @@ const DONE: &str = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"s
 
 /// Serves one request and records its body.
 async fn serve() -> (String, Arc<Mutex<Option<serde_json::Value>>>) {
+    serve_with(DONE).await
+}
+
+async fn serve_with(reply: &'static str) -> (String, Arc<Mutex<Option<serde_json::Value>>>) {
     let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
     let recorder = seen.clone();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -52,7 +56,7 @@ async fn serve() -> (String, Arc<Mutex<Option<serde_json::Value>>>) {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             )
         } else {
-            ("application/json", DONE)
+            ("application/json", reply)
         };
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -63,6 +67,18 @@ async fn serve() -> (String, Arc<Mutex<Option<serde_json::Value>>>) {
     });
 
     (format!("http://{addr}/v1"), seen)
+}
+
+#[tokio::test]
+async fn a_buffered_call_cannot_override_a_content_filter() {
+    let reply = r#"{"choices":[{"message":{"tool_calls":[{"id":"call","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+    let (url, _) = serve_with(reply).await;
+    let model = OpenAiCompatible::new("test/model", "model", Config::new(url, None, 8192)).unwrap();
+    let result = model.complete_with_metadata(Request::new(vec![Message::user("hello")])).await.unwrap();
+    assert!(result.completion_confirmed && result.usage_reported);
+    assert_eq!(result.response.stop_reason, rook_llm::StopReason::Refusal);
+    assert!(result.response.message.tool_calls.is_empty());
+    assert_eq!(result.response.usage.output_tokens, 1);
 }
 
 async fn sent(model: &str, effort: Option<Effort>) -> serde_json::Value {

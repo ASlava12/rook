@@ -311,7 +311,7 @@ fn replay<'a>(message: &'a Message, scope: &[u8; 32]) -> Option<&'a Vec<Value>> 
             continue;
         }
         let Some(items) = block.get(REPLAY).and_then(Value::as_array) else { continue };
-        let Ok((text, calls, _)) = project(items) else { continue };
+        let Ok((text, calls, _)) = project(items, true) else { continue };
         if text == message.content
             && calls.len() == message.tool_calls.len()
             && calls
@@ -343,9 +343,8 @@ fn output(value: &Value) -> Result<&Vec<Value>> {
     Ok(items)
 }
 
-fn project(items: &[Value]) -> Result<(String, Vec<ToolCall>, bool)> {
+fn project(items: &[Value], allow_tools: bool) -> Result<(String, Vec<ToolCall>, bool)> {
     let mut text = String::new();
-    let mut calls = Vec::new();
     let mut refusal = false;
     for item in items {
         match string(item, "type")? {
@@ -374,28 +373,33 @@ fn project(items: &[Value]) -> Result<(String, Vec<ToolCall>, bool)> {
                     }
                 }
             }
-            "function_call" => {
-                if calls.len() >= 256 {
-                    return Err(LlmError::Decode("Responses reply exceeds 256 tool calls".into()));
-                }
-                if item.get("status").and_then(Value::as_str).is_some_and(|status| status != "completed") {
-                    return Err(LlmError::Decode("Responses ended before a tool call completed".into()));
-                }
-                let id = string(item, "call_id")?;
-                let name = string(item, "name")?;
-                if id.is_empty() || name.is_empty() || calls.iter().any(|call: &ToolCall| call.id == id) {
-                    return Err(LlmError::Decode(
-                        "Responses tool call has an empty or duplicate identity".into(),
-                    ));
-                }
-                calls.push(ToolCall {
-                    id: id.into(),
-                    name: name.into(),
-                    arguments: crate::parse_arguments(string(item, "arguments")?),
-                });
-            }
-            "reasoning" => {}
+            "function_call" | "reasoning" => {}
             other => return Err(LlmError::Decode(format!("unsupported Responses output item: {other}"))),
+        }
+    }
+    let mut calls = Vec::new();
+    if allow_tools && !refusal {
+        for item in
+            items.iter().filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        {
+            if calls.len() >= crate::stream::MAX_TOOL_CALLS {
+                return Err(LlmError::Decode("Responses reply exceeds 256 tool calls".into()));
+            }
+            if item.get("status").and_then(Value::as_str).is_some_and(|status| status != "completed") {
+                return Err(LlmError::Decode("Responses ended before a tool call completed".into()));
+            }
+            let id = string(item, "call_id")?;
+            let name = string(item, "name")?;
+            if id.is_empty() || name.is_empty() || calls.iter().any(|call: &ToolCall| call.id == id) {
+                return Err(LlmError::Decode(
+                    "Responses tool call has an empty or duplicate identity".into(),
+                ));
+            }
+            calls.push(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: crate::parse_arguments(string(item, "arguments")?),
+            });
         }
     }
     Ok((text, calls, refusal))
@@ -422,15 +426,8 @@ fn decode(value: &Value, model: &str, scope: &[u8; 32]) -> Result<Response> {
     if status == "failed" || value.get("error").is_some_and(|error| !error.is_null()) {
         return Err(crate::provider_error(value));
     }
-    let items = output(value)?;
-    let (content, tool_calls, refusal) = project(items)?;
     let stop_reason = match status {
-        "completed" if refusal => StopReason::Refusal,
-        "completed" if !tool_calls.is_empty() => StopReason::ToolUse,
         "completed" => StopReason::EndTurn,
-        "incomplete" if !tool_calls.is_empty() => {
-            return Err(LlmError::Decode("incomplete Responses reply contained tool calls".into()));
-        }
         "incomplete" => match value.pointer("/incomplete_details/reason").and_then(Value::as_str) {
             Some("max_output_tokens") => StopReason::MaxTokens,
             Some("content_filter") => StopReason::Refusal,
@@ -438,12 +435,23 @@ fn decode(value: &Value, model: &str, scope: &[u8; 32]) -> Result<Response> {
         },
         _ => return Err(LlmError::Decode(format!("Responses reply is not terminal: {status}"))),
     };
+    let items = output(value)?;
+    let (content, tool_calls, refusal) = project(items, stop_reason.allows_tool_calls())?;
+    if status == "incomplete" && !tool_calls.is_empty() {
+        return Err(LlmError::Decode("incomplete Responses reply contained tool calls".into()));
+    }
+    let stop_reason = if refusal && stop_reason.allows_tool_calls() {
+        StopReason::Refusal
+    } else {
+        stop_reason.with_tool_calls(!tool_calls.is_empty())
+    };
     let usage = value.get("usage").unwrap_or(&Value::Null);
     let mut message = Message::assistant(content);
-    message.tool_calls = tool_calls;
-    // One provider-owned envelope preserves item IDs, order, annotations,
-    // encrypted state and future fields without inventing signed content.
-    message.reasoning.push(json!({REPLAY:items, "rook_responses_scope":scope}));
+    if stop_reason.allows_tool_calls() {
+        message.tool_calls = tool_calls;
+        // The provider-owned envelope preserves IDs, order and encrypted state.
+        message.reasoning.push(json!({REPLAY:items, "rook_responses_scope":scope}));
+    }
     Ok(Response {
         message,
         stop_reason,

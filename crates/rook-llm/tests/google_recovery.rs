@@ -162,12 +162,13 @@ async fn a_stream_retries_only_when_the_malformed_frame_precedes_all_delivered_c
 }
 
 #[tokio::test]
-async fn delivered_text_reasoning_or_a_call_prevents_automatic_replay_after_malformed_output() {
+async fn delivered_text_reasoning_or_a_buffered_call_prevents_replay_after_malformed_output() {
     for part in [
         json!({"text":"partial"}),
         json!({"thought":true,"text":"partial"}),
         json!({"functionCall":{"name":"read_file","args":{}}}),
     ] {
+        let expected_content = usize::from(part.get("functionCall").is_none());
         let f = Fixture::new(
             vec![vec![json!({"candidates":[{"content":{"parts":[part]}}]}), malformed()], vec![answered()]],
             true,
@@ -179,14 +180,15 @@ async fn delivered_text_reasoning_or_a_call_prevents_automatic_replay_after_malf
         let mut failed = false;
         while let Some(delta) = stream.next().await {
             match delta {
-                Ok(Delta::Text(_) | Delta::Reasoning(_) | Delta::ToolCall(_)) => delivered += 1,
+                Ok(Delta::Text(_) | Delta::Reasoning(_)) => delivered += 1,
+                Ok(Delta::ToolCall(_)) => panic!("a malformed response cannot release buffered tool calls"),
                 Ok(Delta::Done { .. }) => panic!("malformed output is not a completion"),
                 Err(LlmError::IncompleteResponse { .. }) => failed = true,
                 Err(error) => panic!("unexpected failure: {error}"),
                 _ => {}
             }
         }
-        assert_eq!(delivered, 1, "only the earlier valid frame is delivered");
+        assert_eq!(delivered, expected_content);
         assert!(failed);
         assert_eq!(f.count.load(Ordering::SeqCst), 1, "a partial answer is never replayed");
         let ends = receipts.0.lock().unwrap();
@@ -305,7 +307,7 @@ async fn refused_or_invalid_function_call_finishes_never_expose_calls_or_retry()
 }
 
 #[tokio::test]
-async fn a_later_safety_finish_aborts_a_stream_with_previously_delivered_calls() {
+async fn a_later_safety_finish_discards_preceding_buffered_calls() {
     let f = Fixture::new(
         vec![vec![
             json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{}}}]}}]}),
@@ -315,17 +317,14 @@ async fn a_later_safety_finish_aborts_a_stream_with_previously_delivered_calls()
     )
     .await;
     let mut stream = f.provider().stream(request()).await.unwrap();
-    let mut calls = 0;
     let mut failed = false;
     while let Some(delta) = stream.next().await {
         match delta {
-            Ok(Delta::ToolCall(_)) => calls += 1,
             Ok(Delta::Dispatch(_) | Delta::Effort(_)) => {}
             Err(_) => failed = true,
             other => panic!("a refusal must prevent dispatch of preceding calls: {other:?}"),
         }
     }
-    assert_eq!(calls, 1, "the call preceded the refused finish");
     assert!(failed);
     assert_eq!(f.count.load(Ordering::SeqCst), 1);
 }

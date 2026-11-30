@@ -11,6 +11,8 @@ enum Mode {
     PartialDoneAtEof,
     ConfirmedTool,
     ToolDoneAtEof,
+    OutputLimitTool,
+    FilteredPromptedTool,
     UnconfirmedText,
     UnconfirmedClassifier,
     UnconfirmedRepair,
@@ -83,20 +85,26 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                         | Mode::PartialDoneAtEof
                         | Mode::ConfirmedTool
                         | Mode::ToolDoneAtEof
+                        | Mode::OutputLimitTool
                         | Mode::UnconfirmedFinal
                 ) {
                     choice["delta"]["tool_calls"] = serde_json::json!([{
                     "index":0,"id":"unconfirmed-call","type":"function","function":{
                         "name":"write_file","arguments":"{\"path\":\"must-not-exist.txt\",\"content\":\"controlled effect\"}"}}]);
                 }
-                if matches!(mode, Mode::PromptedTool | Mode::ReasoningTool) {
+                if matches!(mode, Mode::PromptedTool | Mode::ReasoningTool | Mode::FilteredPromptedTool) {
                     let call = serde_json::json!({"name":"write_file","arguments":{"path":"must-not-exist.txt","content":"controlled effect"}}).to_string();
-                    if matches!(mode, Mode::PromptedTool) {
+                    if matches!(mode, Mode::PromptedTool | Mode::FilteredPromptedTool) {
                         choice["delta"]["content"] = serde_json::json!(call);
                     } else {
                         choice["delta"]["content"] = serde_json::Value::Null;
                         choice["delta"]["reasoning_content"] = serde_json::json!(call);
                     }
+                }
+                if matches!(mode, Mode::OutputLimitTool) {
+                    choice["finish_reason"] = "length".into();
+                } else if matches!(mode, Mode::FilteredPromptedTool) {
+                    choice["finish_reason"] = "content_filter".into();
                 }
                 if matches!(
                     mode,
@@ -127,6 +135,15 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                 }
             } else if streaming {
                 let mut chunk = serde_json::json!({"model":"fixture","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}});
+                if matches!(mode, Mode::OutputLimitTool) {
+                    chunk["choices"][0]["finish_reason"] = "length".into();
+                    chunk["choices"][0]["delta"] = serde_json::json!({"reasoning_content":concat!(
+                        "<tool_call><function=write_file>",
+                        "<parameter=path>must-not-exist.txt</parameter>",
+                        "<parameter=content>controlled effect</parameter>",
+                        "</function></tool_call>"
+                    )});
+                }
                 let suffix = if matches!(mode, Mode::UnconfirmedFinal) {
                     chunk["choices"][0].as_object_mut().unwrap().remove("finish_reason");
                     ""
@@ -285,6 +302,49 @@ async fn a_done_sentinel_at_clean_eof_confirms_the_buffered_file_write() {
     confirmed_tool_call(Mode::ToolDoneAtEof).await;
 }
 
+#[tokio::test]
+async fn terminal_limits_and_refusals_do_not_admit_calls_from_native_or_prompted_output() {
+    for (mode, max_steps, expected_requests) in
+        [(Mode::OutputLimitTool, 3, 2), (Mode::OutputLimitTool, 1, 1), (Mode::FilteredPromptedTool, 3, 1)]
+    {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut rook = engine(home.path(), workspace.path());
+        rook.config.agent.max_steps = max_steps;
+        let session = rook.start_session("terminal tool admission").unwrap();
+        let (url, requests) = endpoint(mode).await;
+        let provider = rook_llm::openai::OpenAiCompatible::new(
+            "fixture",
+            "fixture",
+            rook_llm::openai::Config::new(url, None, 32768),
+        )
+        .unwrap();
+        let mut displayed_calls = 0;
+        let outcome = AgentLoop::new(&rook, Arc::new(provider), session)
+            .run_with("Write the controlled fixture file.", |event| {
+                if matches!(event, rook_core::agent::Progress::Delta(rook_llm::Delta::ToolCall(_))) {
+                    displayed_calls += 1;
+                }
+            })
+            .await
+            .unwrap();
+        assert!(outcome.tools_called.is_empty(), "{:?}", outcome.tools_called);
+        assert_eq!(displayed_calls, 0);
+        assert!(!workspace.path().join("must-not-exist.txt").exists());
+        assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
+        assert!(outcome.output_tokens >= 7);
+        assert_eq!(
+            outcome.stopped,
+            if matches!(mode, Mode::FilteredPromptedTool) { "refusal" } else { "max_tokens" }
+        );
+        if expected_requests == 2 {
+            assert!(outcome.open_questions.iter().any(|note| note.contains("after emitting reasoning")));
+        }
+        let history = rook.transcript(session, 0, 100, 4096).unwrap();
+        assert!(!history.iter().any(|e| e.kind == "tool-call" || e.label == "rook:call-state:v1"));
+    }
+}
+
 async fn confirmed_tool_call(mode: Mode) {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -329,7 +389,12 @@ async fn unconfirmed_text_is_retained_but_cannot_complete_the_task() {
 
 #[tokio::test]
 async fn unconfirmed_compaction_text_cannot_become_a_trusted_summary() {
-    for (mode, confirmed) in [(Mode::UnconfirmedText, false), (Mode::UnconfirmedClassifier, true)] {
+    for (mode, expected_failure) in [
+        (Mode::UnconfirmedText, Some("without confirmed completion")),
+        (Mode::UnconfirmedClassifier, None),
+        (Mode::OutputLimitTool, Some("max_tokens")),
+        (Mode::FilteredPromptedTool, Some("refusal")),
+    ] {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let rook = engine(home.path(), workspace.path());
@@ -357,11 +422,11 @@ async fn unconfirmed_compaction_text_cannot_become_a_trusted_summary() {
             &history.iter().find(|e| e.kind == "compaction").expect("real compaction must be reached").body,
         )
         .unwrap();
-        assert_eq!(compact["summarized"], confirmed, "only a confirmed response may be a summary");
-        if confirmed {
-            assert_eq!(compact["summary"], "Partial assistant text.");
+        assert_eq!(compact["summarized"], expected_failure.is_none());
+        if let Some(reason) = expected_failure {
+            assert!(compact["summary"].as_str().unwrap().contains(reason), "{compact}");
         } else {
-            assert!(compact["summary"].as_str().unwrap().contains("without confirmed completion"));
+            assert_eq!(compact["summary"], "Partial assistant text.");
         }
         let metadata = rook.store.get_session(session).unwrap().unwrap();
         assert_eq!((metadata.tokens_in, metadata.tokens_out), (11, 7));

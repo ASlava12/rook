@@ -578,15 +578,37 @@ async fn http_and_stream_refusals_share_one_four_attempt_ceiling() {
 
 #[tokio::test]
 async fn refusals_incomplete_output_and_invalid_usage_are_distinguished() {
-    let mut incomplete = answer(json!([text_item("partial")]));
+    let mut incomplete = answer(json!([
+        text_item("partial"),
+        tool("x", "read_file", "{}"),
+        {"type":"function_call","call_id":"y","name":"read_file","arguments":"{","status":"incomplete"},
+        reasoning()
+    ]));
     incomplete["status"] = json!("incomplete");
     incomplete["incomplete_details"] = json!({"reason":"max_output_tokens"});
     let refusal = answer(
-        json!([{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot answer"}]}]),
+        json!([{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot answer"}]}, tool("x", "read_file", "{}")]),
     );
     for (value, expected) in [(incomplete, StopReason::MaxTokens), (refusal, StopReason::Refusal)] {
-        let (url, _) = serve(vec![reply(value)]).await;
-        assert_eq!(provider(url).complete(Request::new(vec![])).await.unwrap().stop_reason, expected);
+        let body =
+            frame(json!({"type":format!("response.{}", value["status"].as_str().unwrap()),"response":value}));
+        let (url, _) =
+            serve(vec![reply(value), Reply { status: 200, body, stream: true, fragment: 9 }]).await;
+        let model = provider(url);
+        let buffered = model.complete(Request::new(vec![])).await.unwrap();
+        let mut stream = model.stream(Request::new(vec![])).await.unwrap();
+        let mut assembler = Assembler::default();
+        while let Some(delta) = stream.next().await {
+            let delta = delta.unwrap();
+            assert!(!matches!(delta, Delta::ToolCall(_) | Delta::ReasoningDone(_)));
+            assembler.push(delta).unwrap();
+        }
+        assert!(assembler.completion_confirmed() && assembler.usage_reported());
+        for response in [buffered, assembler.finish()] {
+            assert_eq!(response.stop_reason, expected);
+            assert!(response.message.tool_calls.is_empty() && response.message.reasoning.is_empty());
+            assert_eq!(response.usage.output_tokens, 54);
+        }
     }
     let mut overflow = answer(json!([]));
     overflow["usage"]["input_tokens"] = json!(u64::from(u32::MAX) + 1);

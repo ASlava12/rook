@@ -1132,6 +1132,13 @@ window can lower that limit. The input estimate includes native tool schemas,
 and the generation cap fits the remaining room. `max_output_tokens = 0`
 automatically caps generation at 16,384 tokens or the remaining room, whichever
 is smaller.
+
+An explicit output-limit stop or refusal discards tool calls from that
+generation. The terminal and daemon announce tool calls after the model
+response admits them. Rook can ask the model to continue once after reaching
+the output limit if the turn has steps left. The limit report shows the budget
+Rook requested for the last call and whether that call produced an answer.
+
 [LM Studio metadata](https://lmstudio.ai/docs/developer/rest/list) and
 [Ollama model details](https://docs.ollama.com/api-reference/show-model-details)
 describe the native fields; [running Ollama models](https://docs.ollama.com/api/ps)

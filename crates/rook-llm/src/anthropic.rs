@@ -276,6 +276,7 @@ impl Provider for Anthropic {
             return Err(crate::provider_error_payload(&text));
         }
 
+        let stop_reason = stop_reason(wire.stop_reason.as_deref());
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
@@ -283,14 +284,14 @@ impl Provider for Anthropic {
             match block.get("type").and_then(serde_json::Value::as_str) {
                 Some("text") => content
                     .push_str(block.get("text").and_then(serde_json::Value::as_str).unwrap_or_default()),
-                Some("tool_use") => tool_calls.push(ToolCall {
+                Some("tool_use") if stop_reason.allows_tool_calls() => tool_calls.push(ToolCall {
                     id: block.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().into(),
                     name: block.get("name").and_then(serde_json::Value::as_str).unwrap_or_default().into(),
                     arguments: block.get("input").cloned().unwrap_or(serde_json::Value::Null),
                 }),
                 // Carried, not read: the signature covers these bytes, and the
                 // next request of this turn is refused without them.
-                Some("thinking" | "redacted_thinking") => {
+                Some("thinking" | "redacted_thinking") if stop_reason.allows_tool_calls() => {
                     let mut block = block;
                     block["rook_anthropic_scope"] = serde_json::json!(self.context_key);
                     reasoning.push(block);
@@ -299,13 +300,7 @@ impl Provider for Anthropic {
             }
         }
 
-        // The calls decide, not the word: the API itself says `tool_use`
-        // beside them, and a gateway imitating it need not.
-        let stop_reason = if tool_calls.is_empty() {
-            stop_reason(wire.stop_reason.as_deref())
-        } else {
-            StopReason::ToolUse
-        };
+        let stop_reason = stop_reason.with_tool_calls(!tool_calls.is_empty());
         let usage_reported = wire.usage.input_tokens.is_some() && wire.usage.output_tokens.is_some();
         let completion_confirmed = wire.stop_reason.is_some();
         Ok(crate::Completion {
@@ -476,36 +471,36 @@ impl Provider for Anthropic {
                 }
             }
 
-            // Before the calls, as the API wants them ordered, and only the
-            // signed ones: an unsigned block is one this stream did not finish.
-            for (_, block) in thinking {
-                match block {
-                    RetainedThinking::Signed(said, signature) if !signature.is_empty() => {
-                        yield Delta::ReasoningDone(
-                            serde_json::json!({ "type": "thinking", "thinking": said, "signature": signature, "rook_anthropic_scope": scope }),
-                        );
-                    }
-                    RetainedThinking::Redacted(data) => {
-                        yield Delta::ReasoningDone(
-                            serde_json::json!({ "type": "redacted_thinking", "data": data, "rook_anthropic_scope": scope }),
-                        );
-                    }
-                    RetainedThinking::Signed(_, _) => {}
-                }
-            }
-
             if !completion_confirmed && let Some(error) = frames.trailing_error() { Err(error)?; }
-            let had_tools = !building.is_empty();
-            for (_, (id, name, arguments)) in building {
-                yield Delta::ToolCall(ToolCall {
-                    id,
-                    name,
-                    arguments: crate::parse_arguments(&arguments),
-                });
+            let stop_reason = stop.unwrap_or(StopReason::EndTurn).with_tool_calls(!building.is_empty());
+            if stop_reason.allows_tool_calls() {
+                // Send replayable reasoning before calls, in provider order.
+                for (_, block) in thinking {
+                    match block {
+                        RetainedThinking::Signed(said, signature) if !signature.is_empty() => {
+                            yield Delta::ReasoningDone(
+                                serde_json::json!({ "type": "thinking", "thinking": said, "signature": signature, "rook_anthropic_scope": scope }),
+                            );
+                        }
+                        RetainedThinking::Redacted(data) => {
+                            yield Delta::ReasoningDone(
+                                serde_json::json!({ "type": "redacted_thinking", "data": data, "rook_anthropic_scope": scope }),
+                            );
+                        }
+                        RetainedThinking::Signed(_, _) => {}
+                    }
+                }
+                for (_, (id, name, arguments)) in building {
+                    yield Delta::ToolCall(ToolCall {
+                        id,
+                        name,
+                        arguments: crate::parse_arguments(&arguments),
+                    });
+                }
             }
             yield Delta::ResponseMetadata { usage_reported: input_reported && output_reported, completion_confirmed };
             yield Delta::Done {
-                stop_reason: if had_tools { StopReason::ToolUse } else { stop.unwrap_or(StopReason::EndTurn) },
+                stop_reason,
                 usage,
                 model,
             };

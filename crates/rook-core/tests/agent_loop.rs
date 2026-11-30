@@ -7651,15 +7651,16 @@ async fn a_turn_that_ends_on_the_output_limit_names_the_setting() {
     let mut second = reply("continue from where I");
     second.stop_reason = StopReason::MaxTokens;
 
-    let outcome = AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(vec![first, second])), session)
-        .run("change the port")
-        .await
-        .unwrap();
+    let provider = ScriptedProvider::new(vec![first, second]);
+    let seen = provider.share();
+    let outcome = AgentLoop::new(&f.rook, Arc::new(provider), session).run("change the port").await.unwrap();
 
     assert_eq!(outcome.stopped, "max_tokens", "the precondition: it ended on the limit");
     let said = outcome.open_questions.join("\n");
     assert!(said.contains("max_output_tokens"), "it names the setting: {said}");
-    assert!(said.contains(&f.rook.config.agent.max_output_tokens.to_string()), "and the number: {said}");
+    let budget = seen.lock().unwrap().last().unwrap().max_output_tokens;
+    assert!(budget > 0);
+    assert!(said.contains(&format!("requested up to {budget} output tokens")), "{said}");
 }
 
 /// A large context does not imply the same generation ceiling.

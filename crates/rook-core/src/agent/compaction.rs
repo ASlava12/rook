@@ -645,6 +645,15 @@ impl<'a> AgentLoop<'a> {
         if !completed.completion_confirmed {
             return Err(CoreError::Other("the compaction stream ended without confirmed completion; use the saved source log instead of its partial summary".into()));
         }
+        if matches!(
+            completed.response.stop_reason,
+            rook_llm::StopReason::MaxTokens | rook_llm::StopReason::Refusal
+        ) {
+            return Err(CoreError::Other(format!(
+                "the compaction model stopped with {}; use the saved source log instead of its partial summary",
+                completed.response.stop_reason.as_str()
+            )));
+        }
         let said = completed.response.message.content;
         let summary = if said.trim().is_empty() { thought } else { said };
         match summary.trim().is_empty() {

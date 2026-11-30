@@ -77,6 +77,7 @@ mod tests {
     enum Incomplete {
         Eof,
         UnconfirmedDone,
+        OutputLimit,
         Failed,
         OverLimit,
     }
@@ -99,13 +100,17 @@ mod tests {
             let mut deltas = vec![Ok(rook_llm::Delta::Text(format!("OWNED_PARTIAL {OWNED_KEY}")))];
             match self {
                 Self::Eof => {}
-                Self::UnconfirmedDone => {
+                Self::UnconfirmedDone | Self::OutputLimit => {
                     deltas.push(Ok(rook_llm::Delta::ResponseMetadata {
                         usage_reported: true,
-                        completion_confirmed: false,
+                        completion_confirmed: matches!(self, Self::OutputLimit),
                     }));
                     deltas.push(Ok(rook_llm::Delta::Done {
-                        stop_reason: rook_llm::StopReason::EndTurn,
+                        stop_reason: if matches!(self, Self::OutputLimit) {
+                            rook_llm::StopReason::MaxTokens
+                        } else {
+                            rook_llm::StopReason::EndTurn
+                        },
                         usage: rook_llm::Usage { input_tokens: 5, output_tokens: 7, ..Default::default() },
                         model: "owned/incomplete-aside".into(),
                     }));
@@ -150,13 +155,21 @@ mod tests {
         } else {
             assert!(partial.body.contains("OWNED_PARTIAL") && !partial.body.contains(OWNED_KEY));
         }
+        if matches!(mode, Incomplete::OutputLimit) {
+            assert!(error.to_string().contains("1024-token output budget"));
+            assert!(partial.body.contains("Incomplete answer (output limit)"));
+        }
         let receipt: serde_json::Value =
             serde_json::from_str(&history.iter().find(|e| e.label == "rook:model-aux:v1").unwrap().body)
                 .unwrap();
         assert_eq!(receipt["purpose"], "aside");
         assert_eq!(receipt["receipt"]["complete"], false);
         let meta = rook.store.get_session(session).unwrap().unwrap();
-        let expected = if matches!(mode, Incomplete::UnconfirmedDone) { (5, 7) } else { (0, 0) };
+        let expected = if matches!(mode, Incomplete::UnconfirmedDone | Incomplete::OutputLimit) {
+            (5, 7)
+        } else {
+            (0, 0)
+        };
         assert_eq!(
             (meta.tokens_in, meta.tokens_out),
             expected,
@@ -178,6 +191,11 @@ mod tests {
     #[tokio::test]
     async fn incomplete_side_synthesized_done_keeps_reported_usage_without_claiming_completion() {
         incomplete_side_question(Incomplete::UnconfirmedDone).await;
+    }
+
+    #[tokio::test]
+    async fn side_question_cut_at_the_output_budget_keeps_a_masked_incomplete_answer() {
+        incomplete_side_question(Incomplete::OutputLimit).await;
     }
 
     #[tokio::test]

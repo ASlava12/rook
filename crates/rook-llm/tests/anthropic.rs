@@ -314,6 +314,31 @@ async fn a_stream_assembles_text_thinking_and_a_tool_call() {
 }
 
 #[tokio::test]
+async fn a_token_limit_with_a_complete_tool_block_preserves_usage_and_discards_the_call() {
+    let body = r#"{"content":[{"type":"tool_use","id":"toolu_9","name":"read_file","input":{"path":"a.txt"}}],"stop_reason":"max_tokens","usage":{"input_tokens":20,"output_tokens":7}}"#;
+    let (url, _) = serve("200 OK", "application/json", body).await;
+    let request = Request::new(vec![Message::user("go")]);
+    let response = provider(url).complete(request.clone()).await.unwrap();
+    assert_eq!(response.stop_reason, StopReason::MaxTokens);
+    assert!(response.message.tool_calls.is_empty());
+    assert_eq!(response.usage.output_tokens, 7);
+
+    let events = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"read_file\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":7}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (url, _) = serve("200 OK", "text/event-stream", events).await;
+    let deltas = provider(url).stream(request).await.unwrap().collect::<Vec<_>>().await;
+    assert!(matches!(deltas.as_slice(), [
+        Ok(Delta::ResponseMetadata { usage_reported: true, completion_confirmed: true }),
+        Ok(Delta::Done { stop_reason: StopReason::MaxTokens, usage, .. })
+    ] if usage.input_tokens == 20 && usage.output_tokens == 7));
+}
+
+#[tokio::test]
 async fn an_error_event_mid_stream_surfaces_rather_than_ending_quietly() {
     let events = concat!(
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",

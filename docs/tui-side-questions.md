@@ -28,10 +28,9 @@ question/answer text and provider errors use the existing known-value mask.
 The result heading includes the masked question when the backend returns one.
 Transport failures and replies from older daemons can produce a heading that
 contains only `[aside]`.
-An unconfirmed end of stream or stream error produces a failed side question,
-without displaying a successful answer. Masked partial output is retained as an
-explicitly incomplete auxiliary note, together with any reported usage. It is
-excluded from foreground conversation replay.
+An unconfirmed end of stream, stream error or output-limit stop produces a
+failed side question. Masked partial output is retained as an incomplete
+auxiliary note with any reported usage, outside foreground conversation replay.
 
 Use `/btw --cancel` to cancel the side question while the foreground turn
 continues. Changing sessions or closing the window also cancels it.

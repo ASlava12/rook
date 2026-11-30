@@ -4,11 +4,14 @@ use futures_util::Stream;
 
 use crate::{Message, Response, Result, StopReason, ToolCall, Usage};
 
+pub(crate) const MAX_TOOL_CALLS: usize = 256;
+
 /// One piece of a response as it arrives.
 ///
 /// Text arrives in fragments; tool calls do not. A half-parsed argument object
 /// is useless to the caller and dangerous to act on, so a `ToolCall` is emitted
-/// only once its arguments are complete.
+/// only after its arguments have been assembled. An actionable call also
+/// needs a confirmed response with a stop reason that permits tools.
 #[derive(Clone, Debug)]
 pub enum Delta {
     /// Request metadata, never a model token or part of conversation history.
@@ -74,7 +77,7 @@ impl Assembler {
         };
         self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > crate::MOST_REPLY_BYTES
-            || (matches!(&delta, Delta::ToolCall(_)) && self.tool_calls.len() >= 256)
+            || (matches!(&delta, Delta::ToolCall(_)) && self.tool_calls.len() >= MAX_TOOL_CALLS)
             || (matches!(&delta, Delta::ReasoningDone(_)) && self.reasoning_blocks.len() >= 1024)
         {
             return Err(crate::LlmError::Decode(
@@ -118,12 +121,16 @@ impl Assembler {
         self.has_done() && self.completion_confirmed.unwrap_or(true)
     }
 
-    pub fn finish(self) -> Response {
+    pub fn finish(mut self) -> Response {
         let (stop_reason, usage, model) = self.finished.unwrap_or((
             if self.tool_calls.is_empty() { StopReason::EndTurn } else { StopReason::ToolUse },
             Usage::default(),
             String::new(),
         ));
+        if !stop_reason.allows_tool_calls() {
+            self.tool_calls.clear();
+            self.reasoning_blocks.clear();
+        }
         Response {
             message: Message {
                 role: crate::Role::Assistant,
@@ -162,7 +169,7 @@ impl ToolCallBuffer {
         let added =
             args.len().saturating_add(id.map_or(0, str::len)).saturating_add(name.map_or(0, str::len));
         self.bytes = self.bytes.saturating_add(added);
-        if index >= 256 || self.bytes > crate::MOST_REPLY_BYTES {
+        if index >= MAX_TOOL_CALLS || self.bytes > crate::MOST_REPLY_BYTES {
             return Err(crate::LlmError::Decode(
                 "tool call index or arguments exceed the response limit".into(),
             ));

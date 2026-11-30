@@ -216,6 +216,15 @@ pub enum StopReason {
 }
 
 impl StopReason {
+    /// An explicit generation limit or refusal cannot authorize a tool call.
+    pub fn allows_tool_calls(self) -> bool {
+        !matches!(self, Self::MaxTokens | Self::Refusal)
+    }
+
+    pub(crate) fn with_tool_calls(self, has_tools: bool) -> Self {
+        if has_tools && self.allows_tool_calls() { Self::ToolUse } else { self }
+    }
+
     /// One vocabulary for why a turn ended, reported by `session show`, by the
     /// delegation report and by `run --json`. The debug spelling reached all
     /// three as `EndTurn` beside a hand-written `end_turn`.

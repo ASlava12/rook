@@ -64,7 +64,9 @@ impl AgentLoop<'_> {
                             if !matches!(delta, rook_llm::Delta::Effort(_) | rook_llm::Delta::Dispatch(_) | rook_llm::Delta::ResponseMetadata { .. }) {
                                 nothing_yet = false;
                             }
-                            on_progress(Progress::Delta(&delta));
+                            if !matches!(delta, rook_llm::Delta::ToolCall(_)) {
+                                on_progress(Progress::Delta(&delta));
+                            }
                             if let Err(e) = assembler.push(delta) {
                                 broke = Some(CoreError::Other(e.to_string()));
                                 break;

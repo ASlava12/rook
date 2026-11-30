@@ -170,9 +170,11 @@ impl Provider for OpenAiCompatible {
             .next()
             .ok_or_else(|| LlmError::Decode("provider returned no choices".into()))?;
 
+        let stop_reason = choice.finish_reason.as_deref().map_or(StopReason::Other, finish_reason);
         let tool_calls: Vec<ToolCall> = choice
             .message
             .tool_calls
+            .filter(|_| stop_reason.allows_tool_calls())
             .unwrap_or_default()
             .into_iter()
             .map(|c| ToolCall {
@@ -182,14 +184,8 @@ impl Provider for OpenAiCompatible {
             })
             .collect();
 
-        // The calls decide, not the word: Ollama says `stop` for a reply that
-        // spoke and called, and read as the word the calls were logged as
-        // text and never run.
-        let stop_reason = match choice.finish_reason.as_deref() {
-            _ if !tool_calls.is_empty() => StopReason::ToolUse,
-            Some(reason) => finish_reason(reason),
-            None => StopReason::Other,
-        };
+        // Ollama can finish a valid call with `stop`.
+        let stop_reason = stop_reason.with_tool_calls(!tool_calls.is_empty());
 
         let usage_reported =
             wire.usage.as_ref().is_some_and(|u| u.prompt_tokens.is_some() && u.completion_tokens.is_some());
@@ -404,14 +400,15 @@ impl Provider for OpenAiCompatible {
                     matches!(event, "" | "message") && data.trim() == "[DONE]"
                 });
             }
-            let had_tools = !tools.is_empty();
-            for call in tools.drain()? {
-                yield Delta::ToolCall(call);
+            let stop_reason = stop.unwrap_or(StopReason::EndTurn).with_tool_calls(!tools.is_empty());
+            if stop_reason.allows_tool_calls() {
+                for call in tools.drain()? {
+                    yield Delta::ToolCall(call);
+                }
             }
             yield Delta::ResponseMetadata { usage_reported, completion_confirmed: completion_confirmed || stop.is_some() };
             yield Delta::Done {
-                // The calls decide, not the word, as above.
-                stop_reason: if had_tools { StopReason::ToolUse } else { stop.unwrap_or(StopReason::EndTurn) },
+                stop_reason,
                 usage,
                 model,
             };

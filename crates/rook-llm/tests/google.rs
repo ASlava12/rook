@@ -286,6 +286,32 @@ async fn a_stream_yields_text_as_it_arrives_and_calls_whole() {
 }
 
 #[tokio::test]
+async fn a_tool_call_in_an_earlier_frame_does_not_override_max_tokens() {
+    use futures_util::StreamExt;
+    const CALL_AND_LIMIT: &str = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}}}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#;
+    let request = Request::new(vec![Message::user("go")]);
+    let (url, _) = serve(CALL_AND_LIMIT).await;
+    let buffered = provider(url).complete(request.clone()).await.unwrap();
+    let url = serve_sse(&[
+        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}}}]}}]}"#,
+        r#"{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
+    ]).await;
+    let mut stream = provider(url).stream(request).await.unwrap();
+    let mut assembler = rook_llm::Assembler::default();
+    while let Some(delta) = stream.next().await {
+        let delta = delta.unwrap();
+        assert!(!matches!(delta, rook_llm::Delta::ToolCall(_)));
+        assembler.push(delta).unwrap();
+    }
+    assert!(assembler.completion_confirmed() && assembler.usage_reported());
+    for response in [buffered, assembler.finish()] {
+        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+        assert!(response.message.tool_calls.is_empty());
+        assert_eq!((response.usage.input_tokens, response.usage.output_tokens), (9, 3));
+    }
+}
+
+#[tokio::test]
 async fn inline_images_use_gemini_inline_data_beside_text() {
     let (url, seen) = serve(ANSWERED).await;
     let mut message = Message::user("inspect");

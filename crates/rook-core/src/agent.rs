@@ -935,7 +935,8 @@ impl<'a> AgentLoop<'a> {
         } else {
             self.budget.window
         };
-        request.max_output_tokens = budget::cap_output(window, measure(&request.messages), 1024)?;
+        let output_budget = budget::cap_output(window, measure(&request.messages), 1024)?;
+        request.max_output_tokens = output_budget;
         // An aside is a question about work already done, not the work.
         request.effort = Some(rook_llm::Effort::Low);
 
@@ -1001,11 +1002,19 @@ impl<'a> AgentLoop<'a> {
                 }),
             }
         };
+        let hit_output_limit = failure.is_none()
+            && completed.completion_confirmed
+            && response.stop_reason == rook_llm::StopReason::MaxTokens;
+        if hit_output_limit {
+            failure = Some(format!("side question reached its {output_budget}-token output budget"));
+        }
         completed.completion_confirmed &= failure.is_none();
         let confirmed = completed.completion_confirmed;
         let question = self.aside_display_question(question);
         let body = if confirmed {
             format!("Q: {question}\nA: {answer}")
+        } else if hit_output_limit {
+            format!("Q: {question}\nIncomplete answer (output limit): {answer}")
         } else {
             format!("Q: {question}\nIncomplete answer (stream completion unconfirmed): {answer}")
         };
@@ -1039,9 +1048,8 @@ impl<'a> AgentLoop<'a> {
 
     /// Run a turn, reporting each fragment as it arrives.
     ///
-    /// `on_progress` sees text as the model produces it and tool calls once they
-    /// are complete; the turn's bookkeeping is unaffected by whether anyone is
-    /// watching.
+    /// `on_progress` sees text as the model produces it and tool calls once the
+    /// completed response admits them.
     pub async fn run_with<F: FnMut(Progress<'_>)>(
         &mut self,
         prompt: &str,
@@ -1523,7 +1531,8 @@ impl<'a> AgentLoop<'a> {
                 request.tools = std::mem::take(&mut advertised);
             }
             request.effort = Some(self.effort);
-            request.max_output_tokens = self.room_for_output(used)?;
+            let output_budget = self.room_for_output(used)?;
+            request.max_output_tokens = output_budget;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             // How long this endpoint may be silent before it is given up on —
             // the configured patience plus what reading this prompt should
@@ -1684,17 +1693,15 @@ impl<'a> AgentLoop<'a> {
             // one as text some of the time, and the turn ended with nothing
             // called. Only a tool that was offered is taken as called.
             let offered = |name: &str| self.tool_specs().iter().any(|t| t.name == name);
-            if route_complete {
+            if route_complete && response.stop_reason.allows_tool_calls() {
                 rook_llm::prompted::adopt(&mut response, offered);
                 // And in the thinking, where one arrived: a model that writes its
                 // call in `reasoning_content` and nothing in `content` ended the
                 // turn mid-task, with the call written out in the transcript.
                 rook_llm::prompted::adopt_thought(&mut response, &thinking, offered);
             } else {
-                // Parseable arguments are not admission: a native stream may
-                // reach EOF after a complete call but before its terminal frame.
-                // Keep text/usage below, without executable calls or a signed
-                // assistant envelope that replay could mistake for a full turn.
+                // Preserve visible text and usage while dropping calls and
+                // opaque replay state from incomplete or refused generations.
                 response.message.tool_calls.clear();
                 response.message.reasoning.clear();
             }
@@ -1806,10 +1813,11 @@ impl<'a> AgentLoop<'a> {
                 },
             };
             let (carried, _) = crate::provider_history::redacted_message(&carried, &self.vault)?;
+            for call in &carried.tool_calls {
+                on_progress(Progress::Delta(&Delta::ToolCall(call.clone())));
+            }
 
-            // What the message carries decides, not what the provider said
-            // about it: a dialect that reported `stop` beside two calls had
-            // them logged as text and never run.
+            // Some compatible servers use a normal stop reason for tool calls.
             if response.message.tool_calls.is_empty() {
                 // Said while this was answering, and the answer is now in front
                 // of it: the turn is not over, whatever the model thinks. Left
@@ -1844,7 +1852,10 @@ impl<'a> AgentLoop<'a> {
                     // Once. A model that slips twice is one that cannot write
                     // the answer any other way, and a second ask spends a turn
                     // to be told so again.
-                    if self.rook.config.agent.one_script && !asked_for_one_script {
+                    if self.rook.config.agent.one_script
+                        && !asked_for_one_script
+                        && response.stop_reason.allows_tool_calls()
+                    {
                         let known: std::collections::BTreeSet<_> =
                             messages.iter().flat_map(|m| crate::script::scripts(&m.content)).collect();
                         let mine = crate::script::scripts(&response.message.content);
@@ -1869,10 +1880,11 @@ impl<'a> AgentLoop<'a> {
                     // naming a tool that was offered is the same cut, read off
                     // the text.
                     let cut = response.stop_reason == rook_llm::StopReason::MaxTokens
-                        || rook_llm::prompted::cut_off_call(&response.message.content, |name| {
-                            self.tool_specs().iter().any(|t| t.name == name)
-                        });
-                    if cut && !asked_to_go_on {
+                        || (response.stop_reason.allows_tool_calls()
+                            && rook_llm::prompted::cut_off_call(&response.message.content, |name| {
+                                self.tool_specs().iter().any(|t| t.name == name)
+                            }));
+                    if cut && !asked_to_go_on && outcome.steps < self.max_steps {
                         asked_to_go_on = true;
                         self.rook.log(self.session, EventKind::Note, "cut off", GO_ON).ok();
                         messages.push(carried.clone());
@@ -1884,7 +1896,12 @@ impl<'a> AgentLoop<'a> {
                     // word — read the file, found the number, said nothing —
                     // and every front end renders that as a hang. Asked, it
                     // says what it found; asked twice, it had nothing to say.
-                    if did_something && response.message.content.trim().is_empty() && !asked_to_say {
+                    if !cut
+                        && response.stop_reason.allows_tool_calls()
+                        && did_something
+                        && response.message.content.trim().is_empty()
+                        && !asked_to_say
+                    {
                         asked_to_say = true;
                         self.rook.log(self.session, EventKind::Note, "say it", SAY_IT).ok();
                         messages.push(carried.clone());
@@ -1898,7 +1915,9 @@ impl<'a> AgentLoop<'a> {
                     // The front end's turn only: a checker checking itself
                     // against the claim it was handed, or a sub-task checked
                     // against its errand, is a checker per step at every depth.
-                    if self.policy.stance() == Stance::Autonomous
+                    if !cut
+                        && response.stop_reason.allows_tool_calls()
+                        && self.policy.stance() == Stance::Autonomous
                         && self.managed_work.is_none()
                         && self.depth == 0
                         && !self.checking
@@ -2035,10 +2054,16 @@ impl<'a> AgentLoop<'a> {
                     // Three hours of reading and no edit was this, and nothing
                     // said which number to change.
                     if outcome.stopped == "max_tokens" {
+                        let detail = if !response.message.content.trim().is_empty() {
+                            "The model's answer ended at the output limit."
+                        } else if !thinking.trim().is_empty() {
+                            "The model reached its output limit after emitting reasoning and before returning an answer."
+                        } else {
+                            "The model reached its output limit before returning an answer."
+                        };
                         self.report(Reported::Open(format!(
-                            "the model's reply was cut at {} tokens twice, so what it was writing \
-                             never arrived — raise `[agent] max_output_tokens`, which a model that \
-                             reasons out loud spends on reasoning",
+                            "{detail} Rook requested up to {output_budget} output tokens for this call. \
+                             The configured `[agent] max_output_tokens` is {} (0 selects an automatic budget).",
                             self.rook.config.agent.max_output_tokens
                         )));
                     }
