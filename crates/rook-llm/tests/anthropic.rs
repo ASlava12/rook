@@ -314,6 +314,31 @@ async fn a_stream_assembles_text_thinking_and_a_tool_call() {
 }
 
 #[tokio::test]
+async fn streaming_usage_keeps_the_latest_cumulative_value_for_each_field() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":1,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":200}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":17,\"output_tokens\":3,\"cache_read_input_tokens\":6000}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":8,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":0}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (url, _) = serve("200 OK", "text/event-stream", body).await;
+    let mut stream = provider(url).stream(Request::new(vec![Message::user("hi")])).await.unwrap();
+    let mut assembled = rook_llm::Assembler::default();
+    while let Some(delta) = stream.next().await {
+        assembled.push(delta.unwrap()).unwrap();
+    }
+    let complete = assembled.finish_with_metadata();
+    assert!(complete.completion_confirmed);
+    let usage = complete.response.usage;
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens),
+        (17, 8, 6000, 0)
+    );
+    assert!(complete.usage_reported);
+}
+
+#[tokio::test]
 async fn a_token_limit_with_a_complete_tool_block_preserves_usage_and_discards_the_call() {
     let body = r#"{"content":[{"type":"tool_use","id":"toolu_9","name":"read_file","input":{"path":"a.txt"}}],"stop_reason":"max_tokens","usage":{"input_tokens":20,"output_tokens":7}}"#;
     let (url, _) = serve("200 OK", "application/json", body).await;

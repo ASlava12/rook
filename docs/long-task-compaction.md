@@ -46,6 +46,12 @@ tail. The original message counts against the request's context budget. An
 unreadable admission stops the turn before sending a model request. The request
 catalog records a restoration without including the user's original text.
 
+Reported input can refine the estimate for an unchanged message prefix during
+a turn. Rook uses the answering route's usage format, including on fallback.
+Cache reads and writes count toward context when the provider reports them
+separately. The billing record retains the provider's raw counters. Anthropic
+streams update each usage counter to its latest reported cumulative value.
+
 ## Bounded file requests and recovery after a summary failure
 
 Compaction now saves a separate `file_activity` JSON companion in the existing

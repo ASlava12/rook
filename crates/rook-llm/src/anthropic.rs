@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::stream::{Delta, ResponseStream};
@@ -300,7 +300,7 @@ impl Provider for Anthropic {
         }
 
         let stop_reason = stop_reason.with_tool_calls(!tool_calls.is_empty());
-        let usage_reported = wire.usage.input_tokens.is_some() && wire.usage.output_tokens.is_some();
+        let usage_reported = wire.usage.reported();
         let completion_confirmed = wire.stop_reason.is_some();
         Ok(crate::Completion {
             dispatch: self.dispatch_identity(),
@@ -317,12 +317,7 @@ impl Provider for Anthropic {
                     reasoning,
                 },
                 stop_reason,
-                usage: Usage {
-                    input_tokens: wire.usage.input_tokens.unwrap_or(0),
-                    output_tokens: wire.usage.output_tokens.unwrap_or(0),
-                    cache_read_tokens: wire.usage.cache_read_input_tokens,
-                    cache_write_tokens: wire.usage.cache_creation_input_tokens,
-                },
+                usage: wire.usage.into(),
                 model: wire.model.unwrap_or_else(|| self.model.clone()),
             },
         })
@@ -359,9 +354,7 @@ impl Provider for Anthropic {
             // prompt.
             let mut said_anything = false;
             let mut model = fallback_model;
-            let mut usage = Usage::default();
-            let mut input_reported = false;
-            let mut output_reported = false;
+            let mut usage = WireUsage::default();
             let mut completion_confirmed = false;
             let mut stop = None;
             // Tool arguments arrive as JSON text spread over deltas, keyed by
@@ -404,10 +397,8 @@ impl Provider for Anthropic {
                             if let Some(m) = message.model {
                                 model = m;
                             }
-                            input_reported = message.usage.input_tokens.is_some();
-                            usage.input_tokens = message.usage.input_tokens.unwrap_or(0);
-                            usage.cache_read_tokens = message.usage.cache_read_input_tokens;
-                            usage.cache_write_tokens = message.usage.cache_creation_input_tokens;
+                            // The output count at message_start is provisional.
+                            usage = WireUsage { output_tokens: None, ..message.usage };
                         }
                         Event::ContentBlockStart { index, content_block } => match content_block {
                             Block::ToolUse { id, name } => {
@@ -455,8 +446,7 @@ impl Provider for Anthropic {
                             if let Some(reason) = delta.stop_reason {
                                 stop = Some(stop_reason(Some(&reason)));
                             }
-                            output_reported = reported.output_tokens.is_some();
-                            usage.output_tokens = reported.output_tokens.unwrap_or(0);
+                            usage.update(reported);
                         }
                         Event::MessageStop => {
                             completion_confirmed = true;
@@ -497,10 +487,10 @@ impl Provider for Anthropic {
                     });
                 }
             }
-            yield Delta::ResponseMetadata { usage_reported: input_reported && output_reported, completion_confirmed };
+            yield Delta::ResponseMetadata { usage_reported: usage.reported(), completion_confirmed };
             yield Delta::Done {
                 stop_reason,
-                usage,
+                usage: usage.into(),
                 model,
             };
         }))
@@ -766,16 +756,37 @@ enum Block {
     Other,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 struct WireUsage {
-    #[serde(default)]
     input_tokens: Option<u32>,
-    #[serde(default)]
     output_tokens: Option<u32>,
-    #[serde(default)]
-    cache_read_input_tokens: u32,
-    #[serde(default)]
-    cache_creation_input_tokens: u32,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+}
+
+impl WireUsage {
+    fn update(&mut self, cumulative: Self) {
+        self.input_tokens = cumulative.input_tokens.or(self.input_tokens);
+        self.output_tokens = cumulative.output_tokens.or(self.output_tokens);
+        self.cache_read_input_tokens = cumulative.cache_read_input_tokens.or(self.cache_read_input_tokens);
+        self.cache_creation_input_tokens =
+            cumulative.cache_creation_input_tokens.or(self.cache_creation_input_tokens);
+    }
+
+    fn reported(&self) -> bool {
+        self.input_tokens.is_some() && self.output_tokens.is_some()
+    }
+}
+
+impl From<WireUsage> for Usage {
+    fn from(wire: WireUsage) -> Self {
+        Self {
+            input_tokens: wire.input_tokens.unwrap_or(0),
+            output_tokens: wire.output_tokens.unwrap_or(0),
+            cache_read_tokens: wire.cache_read_input_tokens.unwrap_or(0),
+            cache_write_tokens: wire.cache_creation_input_tokens.unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Deserialize)]

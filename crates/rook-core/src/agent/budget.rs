@@ -2,7 +2,7 @@
 
 use super::{AgentLoop, TurnOutcome};
 use crate::context::estimate_tokens;
-use rook_llm::Message;
+use rook_llm::{Dispatch, Message, Usage};
 
 /// A breakpoint below the minimum cacheable prefix only pays the write premium,
 /// so a small system prompt is left unmarked.
@@ -18,8 +18,23 @@ pub(super) fn cacheable(message: Message) -> Message {
 /// appended since.
 pub(super) fn measured(messages: &[Message], anchor: Option<(usize, usize)>) -> usize {
     match anchor {
-        Some((counted, reported)) if counted <= messages.len() => reported + measure(&messages[counted..]),
+        Some((counted, reported)) if counted <= messages.len() => {
+            reported.saturating_add(measure(&messages[counted..]))
+        }
         _ => measure(messages),
+    }
+}
+
+/// Cache reads and writes occupy context even when the API reports them
+/// separately from the fresh input. Preserve the raw counters for billing.
+pub(super) fn reported_input(usage: &Usage, dispatch: Option<&Dispatch>) -> usize {
+    let input = usage.input_tokens as usize;
+    if dispatch.is_some_and(|route| !route.input_includes_cache) {
+        input
+            .saturating_add(usage.cache_read_tokens as usize)
+            .saturating_add(usage.cache_write_tokens as usize)
+    } else {
+        input
     }
 }
 

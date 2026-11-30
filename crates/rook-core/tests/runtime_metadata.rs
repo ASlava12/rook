@@ -485,6 +485,117 @@ proxy = "direct"
 }
 
 #[tokio::test]
+async fn context_budget_includes_cached_tokens_of_the_answering_fallback_once() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    for api in ["anthropic", "openai"] {
+        let (primary_url, primary_seen, primary) = server(vec![Reply {
+            status: 400,
+            body: json!({"error":{"message":"model failed to load"}}).to_string(),
+            stream: false,
+        }])
+        .await;
+        let (model, first, answer, verdict) = if api == "anthropic" {
+            let first = Reply { status: 200, stream: true, body: concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":17,\"cache_read_input_tokens\":6300,\"cache_creation_input_tokens\":2683}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"read-cache\",\"name\":\"read_file\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"evidence.txt\\\"}\"}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ).into() };
+            let verdict = reply(
+                json!({"model":"claude-opus-4-6","content":[{"type":"text","text":r#"{"action":"finish"}"#}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}),
+            );
+            ("claude-opus-4-6", first, claude_stream(), verdict)
+        } else {
+            let call = json!({"model":"one","choices":[{"delta":{"tool_calls":[{
+                "index":0,"id":"read-cache","function":{"name":"read_file","arguments":"{\"path\":\"evidence.txt\"}"}
+            }]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":6300}}});
+            let first =
+                Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") };
+            ("one", first, chat_stream("ok"), reply(chat(r#"{"action":"finish"}"#)))
+        };
+        let (url, seen, backend) = server(vec![first, answer, verdict]).await;
+        let selected = format!("cache-{api}-primary");
+        let fallback = format!("cache-{api}-backup");
+        let config = toml::from_str(&format!(
+            r#"
+[agent]
+model = "{selected}"
+install_servers = false
+plan_first = false
+max_output_tokens = 60000
+[agent.fallbacks]
+main = ["{fallback}"]
+[model_catalog]
+cache_enabled = false
+[models.{selected}]
+model = "one"
+api = "openai"
+url = "{primary_url}"
+context_window = 32768
+proxy = "direct"
+[models.{fallback}]
+model = "{model}"
+api = "{api}"
+url = "{url}"
+key = "fixture-key"
+context_window = 32768
+proxy = "direct"
+"#
+        ))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("evidence.txt"), "cached-prefix evidence").unwrap();
+        let rook = rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path()).unwrap(),
+            config,
+            rook_skills::Environment::bare("test", "test", "1"),
+            Default::default(),
+            workspace.path().into(),
+        );
+        let session = rook.start_session("cache-aware budget").unwrap();
+        let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), &selected).unwrap();
+        let mut step = 0;
+        let mut second_input = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            AgentLoop::new(&rook, provider.into(), session).run_with(
+                "Read evidence.txt and answer.",
+                |event| match event {
+                    Progress::Step { at, .. } => step = at,
+                    Progress::Context { used, .. } if step == 2 => {
+                        second_input.get_or_insert(used);
+                    }
+                    _ => {}
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.tools_called, ["read_file"]);
+        assert_eq!(result.stopped, "end_turn", "{api}: {:?}", result.open_questions);
+        assert_eq!(result.cached_tokens, 6300);
+        assert_eq!(result.input_tokens, if api == "anthropic" { 19 } else { 9002 });
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::try_join!(primary, backend).unwrap() })
+            .await
+            .unwrap();
+        assert_eq!(primary_seen.lock().unwrap().len(), 1);
+        let input = second_input.unwrap();
+        assert!(
+            (9000..10000).contains(&input),
+            "{api} reused {input} tokens instead of the 9000 plus tool history"
+        );
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[1]["body"]["max_tokens"].as_u64().unwrap() as usize + input, 32768);
+        assert!(requests[1]["body"]["messages"].to_string().contains("cached-prefix evidence"));
+    }
+}
+
+#[tokio::test]
 async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes_control() {
     // One test owns these process-wide paths and proxy variables.
     let home = tempfile::tempdir().unwrap();

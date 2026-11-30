@@ -1710,7 +1710,10 @@ impl<'a> AgentLoop<'a> {
             // reporting less than that is not counting what this needs counted —
             // several local servers report a constant — and under-counting is
             // the direction that ends a turn with a limit error.
-            let reported = response.usage.input_tokens as usize;
+            let reported = budget::reported_input(
+                &response.usage,
+                dispatch.as_ref().or(self.provider.dispatch_identity().as_ref()),
+            );
             if reported >= measure(&messages[..sent.min(messages.len())]).saturating_add(tool_tokens) {
                 anchor = Some((sent, reported));
             }
