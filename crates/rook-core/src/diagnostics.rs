@@ -296,9 +296,16 @@ impl Rook {
                     None
                 };
                 if let Some(attempt) = attempt {
-                    report.traces.push(json!({"seq":event.seq,"at":event.record.ts,
+                    let mut row = json!({"seq":event.seq,"at":event.record.ts,
                         "attempt_id":attempt.id,"purpose":attempt.purpose,"state":attempt.state,
-                        "trace":attempt.trace,"provider_request_ids":attempt.provider_request_ids}));
+                        "trace":attempt.trace,"provider_request_ids":attempt.provider_request_ids});
+                    if let Some(shape) = attempt.request_shape {
+                        row["request_shape"] = json!(shape);
+                    }
+                    if let Some(wire) = attempt.wire_request {
+                        row["wire_request"] = json!(wire);
+                    }
+                    report.traces.push(row);
                 } else if !report.notices.iter().any(|n| n == "some correlation records could not be read") {
                     report.notices.push("some correlation records could not be read".into());
                 }

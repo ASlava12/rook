@@ -24,6 +24,8 @@ pub struct AttemptFacts {
     pub completion_confirmed: bool,
     pub reported_model: Option<String>,
     pub provider_request_ids: std::collections::BTreeMap<String, String>,
+    pub request_shape: Option<crate::RequestShape>,
+    pub wire_request: Option<crate::WireRequestFacts>,
 }
 
 /// Advisory status between physical attempts; contains no provider body or prompt.
@@ -77,14 +79,17 @@ impl Guard {
         let trace = crate::RequestTrace::new(sink.trace_context());
         // Construct the drop guard first: a content admission error must not
         // leave a silently open physical-attempt record or enter the provider.
-        let mut guard =
-            Self { sink: Some(sink), facts: AttemptFacts::default(), metadata_seen: false, trace };
+        let facts = AttemptFacts {
+            request_shape: Some(crate::RequestShape::canonical(request)),
+            ..Default::default()
+        };
+        let mut guard = Self { sink: Some(sink), facts, metadata_seen: false, trace };
         guard.sink.as_mut().expect("new attempt sink").capture_request(request)?;
         Ok(guard)
     }
 
     fn finish(&mut self, status: AttemptStatus) -> Result<()> {
-        self.facts.provider_request_ids = self.trace.request_ids();
+        (self.facts.provider_request_ids, self.facts.wire_request) = self.trace.evidence();
         match self.sink.take() {
             Some(mut sink) => sink.finish(status, &self.facts),
             None => Ok(()),
@@ -148,13 +153,10 @@ pub(crate) async fn complete<P: Provider + ?Sized>(
             if let Some(sink) = guard.sink.as_mut() {
                 sink.capture_response(&completed.response);
             }
-            guard.facts = AttemptFacts {
-                usage: Some(completed.response.usage.clone()),
-                usage_reported: completed.usage_reported,
-                completion_confirmed: completed.completion_confirmed,
-                reported_model: name(&completed.response.model),
-                provider_request_ids: Default::default(),
-            };
+            guard.facts.usage = Some(completed.response.usage.clone());
+            guard.facts.usage_reported = completed.usage_reported;
+            guard.facts.completion_confirmed = completed.completion_confirmed;
+            guard.facts.reported_model = name(&completed.response.model);
             guard.finish(if completed.completion_confirmed {
                 AttemptStatus::Completed
             } else {

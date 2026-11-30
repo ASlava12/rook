@@ -49,6 +49,10 @@ pub struct Call {
     pub state: String,
     pub completion_confirmed: bool,
     pub dispatch: Option<rook_llm::Dispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_shape: Option<rook_llm::RequestShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_request: Option<rook_llm::WireRequestFacts>,
     pub input: Option<CaptureInfo>,
     pub output: Option<CaptureInfo>,
     pub eligible: bool,
@@ -544,6 +548,8 @@ pub fn read(rook: &Rook, session: u128, request: &ReadRequest) -> Result<Artifac
                 state: state.into(),
                 completion_confirmed: confirmed,
                 dispatch,
+                request_shape: ending.and_then(|r| r.request_shape),
+                wire_request: ending.and_then(|r| r.wire_request),
                 input: None,
                 output: None,
                 eligible,
@@ -560,6 +566,8 @@ pub fn read(rook: &Rook, session: u128, request: &ReadRequest) -> Result<Artifac
                 state: state.into(),
                 completion_confirmed: confirmed,
                 dispatch,
+                request_shape: ending.and_then(|r| r.request_shape),
+                wire_request: ending.and_then(|r| r.wire_request),
                 input,
                 output,
                 eligible,

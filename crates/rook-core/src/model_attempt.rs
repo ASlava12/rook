@@ -38,6 +38,10 @@ pub(crate) struct Record {
     pub trace: Option<rook_llm::TraceContext>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub provider_request_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_shape: Option<rook_llm::RequestShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_request: Option<rook_llm::WireRequestFacts>,
 }
 
 impl Record {
@@ -189,6 +193,8 @@ impl rook_llm::AttemptObserver for Observer {
             cost: None,
             trace,
             provider_request_ids: Default::default(),
+            request_shape: None,
+            wire_request: None,
         };
         // A failed admission prevents the leaf from opening its HTTP request.
         record.save(&self.store, self.session)?;
@@ -271,6 +277,8 @@ impl rook_llm::Attempt for Active {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         self.record.cost = self.prices.estimate(self.record.dispatch.as_ref(), facts);
+        self.record.request_shape = facts.request_shape;
+        self.record.wire_request = facts.wire_request;
         self.record.save(&self.store, self.session)
     }
 }

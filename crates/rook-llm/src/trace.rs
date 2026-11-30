@@ -1,4 +1,5 @@
 //! Bounded correlation metadata. No prompts, credentials or exporter.
+use crate::{Api, WireRequestFacts};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -37,17 +38,24 @@ impl TraceContext {
 pub struct RequestTrace {
     context: Option<TraceContext>,
     propagate: bool,
-    ids: Arc<Mutex<BTreeMap<String, String>>>,
+    observing: bool,
+    evidence: Arc<Mutex<Evidence>>,
 }
+
+#[derive(Debug, Default)]
+struct Evidence {
+    ids: BTreeMap<String, String>,
+    wire_request: Option<WireRequestFacts>,
+}
+
 impl RequestTrace {
     pub fn new(context: Option<(TraceContext, bool)>) -> Self {
-        match context {
-            Some((context, propagate)) => Self { context: Some(context), propagate, ..Default::default() },
-            None => Self::default(),
-        }
+        let (context, propagate) =
+            context.map_or((None, false), |(context, propagate)| (Some(context), propagate));
+        Self { context, propagate, observing: true, ..Default::default() }
     }
 
-    pub(crate) fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if self.propagate
             && let Some(value) = self.context.as_ref().and_then(TraceContext::traceparent)
         {
@@ -56,8 +64,25 @@ impl RequestTrace {
         request
     }
 
+    pub(crate) async fn send(
+        &self,
+        builder: reqwest::RequestBuilder,
+        api: Api,
+    ) -> std::result::Result<reqwest::Response, reqwest::Error> {
+        let (client, request) = self.apply(builder).build_split();
+        let request = request?;
+        if self.observing
+            && let Some(bytes) = request.body().and_then(reqwest::Body::as_bytes)
+        {
+            let facts = WireRequestFacts::inspect(api, bytes);
+            self.evidence.lock().unwrap_or_else(|e| e.into_inner()).wire_request = Some(facts);
+        }
+        client.execute(request).await
+    }
+
     pub(crate) fn response(&self, headers: &reqwest::header::HeaderMap, credential: Option<&str>) {
-        let mut ids = self.ids.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = &mut evidence.ids;
         for name in ["x-request-id", "request-id", "x-amzn-requestid", "x-goog-request-id", "cf-ray"] {
             if ids.len() >= 4 {
                 break;
@@ -71,8 +96,9 @@ impl RequestTrace {
         }
     }
 
-    pub(crate) fn request_ids(&self) -> BTreeMap<String, String> {
-        self.ids.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    pub(crate) fn evidence(&self) -> (BTreeMap<String, String>, Option<WireRequestFacts>) {
+        let evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        (evidence.ids.clone(), evidence.wire_request)
     }
 }
 
@@ -94,7 +120,7 @@ mod tests {
         }
         assert_eq!(headers.len(), 5);
         trace.response(&headers, None);
-        assert_eq!(trace.request_ids().len(), 4);
+        assert_eq!(trace.evidence().0.len(), 4);
         let edge = "a".repeat(128);
         let overflow = "a".repeat(129);
         assert_eq!(edge.len(), 128);

@@ -1,6 +1,7 @@
 //! Native wire capture, including failures, retries and a dropped stream.
 use rook_llm::{
-    Attempt, AttemptFacts, AttemptObserver, AttemptStatus, Message, Provider, Request, TraceContext,
+    Api, Attempt, AttemptFacts, AttemptObserver, AttemptStatus, Message, Provider, Request, ToolCall,
+    ToolSpec, TraceContext,
 };
 use std::sync::{
     Arc, Mutex,
@@ -9,6 +10,22 @@ use std::sync::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const KEY: &str = "private-provider-credential-42";
+
+fn content_length(head: &str) -> usize {
+    head.lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap())
+        })
+        .unwrap()
+}
+
+fn tool() -> ToolSpec {
+    ToolSpec {
+        name: "read_file".into(),
+        description: "private-description".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    }
+}
 #[derive(Default)]
 struct Log {
     starts: AtomicUsize,
@@ -68,14 +85,7 @@ impl Server {
                     raw.extend_from_slice(&part[..n]);
                     let Some(split) = raw.windows(4).position(|p| p == b"\r\n\r\n") else { continue };
                     let head = String::from_utf8(raw[..split].to_vec()).unwrap();
-                    let size: usize = head
-                        .lines()
-                        .find_map(|line| {
-                            line.to_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|n| n.trim().parse().unwrap())
-                        })
-                        .unwrap();
+                    let size = content_length(&head);
                     if raw.len() < split + 4 + size {
                         continue;
                     }
@@ -144,10 +154,23 @@ async fn native_dialects_capture_bounded_response_ids_and_only_propagate_when_en
             let server = Server::new(dialect, 0, false).await;
             let log = Arc::new(Log::default());
             let observer = Arc::new(Recorder { log: log.clone(), propagate });
-            provider(dialect, &server.url)
-                .complete_observed(Request::new(vec![Message::user("private-prompt")]), observer)
-                .await
-                .unwrap();
+            let mut assistant = Message::assistant("private-assistant");
+            assistant.tool_calls.push(ToolCall {
+                id: "owned-call".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path":"private-argument"}),
+            });
+            let mut request = Request::new(vec![
+                Message::system("private-system"),
+                Message::system("other-system"),
+                Message::user("private-prompt Ω"),
+                assistant,
+                Message::tool_result("owned-call", "private-result"),
+                Message::user(""),
+            ]);
+            request.max_output_tokens = 333;
+            request.tools.push(tool());
+            provider(dialect, &server.url).complete_observed(request, observer).await.unwrap();
             let ended = log.ended.lock().unwrap();
             assert_eq!(ended.len(), 1);
             assert_eq!(
@@ -157,9 +180,40 @@ async fn native_dialects_capture_bounded_response_ids_and_only_propagate_when_en
             let seen = server.seen.lock().unwrap();
             assert_eq!(seen[0].0.to_lowercase().contains("traceparent:"), propagate, "{dialect}");
             assert!(!seen[0].1.to_string().contains("trace_id"));
-            assert!(!format!("{:?}", ended[0].1).contains(KEY));
+            let facts = &ended[0].1;
+            let wire = facts.wire_request.unwrap();
+            assert_eq!(wire.api, Api::parse(dialect).unwrap());
+            assert_eq!(wire.body_bytes, content_length(&seen[0].0));
+            let shape = wire.shape.unwrap();
+            assert_eq!(
+                shape.system,
+                if matches!(dialect, "anthropic" | "google") { 1 } else { 2 },
+                "{dialect}"
+            );
+            assert_eq!(shape.user, 1, "{dialect}");
+            assert_eq!(
+                (shape.assistant, shape.tool_calls, shape.tool_results, shape.tools),
+                (1, 1, 1, 1),
+                "{dialect}"
+            );
+            assert_eq!(shape.max_output_tokens, Some(333));
+            assert_eq!(facts.request_shape.unwrap().system, 2);
+            assert!(!format!("{facts:?}").contains("private-"));
         }
     }
+}
+
+#[tokio::test]
+async fn wire_counts_distinguish_tools_only_from_user_and_system_input() {
+    let server = Server::new("openai", 0, false).await;
+    let log = Arc::new(Log::default());
+    let observer = Arc::new(Recorder { log: log.clone(), propagate: false });
+    let mut request = Request::new(vec![]);
+    request.tools.push(tool());
+    provider("openai", &server.url).complete_observed(request, observer).await.unwrap();
+    let ended = log.ended.lock().unwrap();
+    let shape = ended[0].1.wire_request.unwrap().shape.unwrap();
+    assert_eq!((shape.system, shape.user, shape.assistant, shape.tools), (0, 0, 0, 1));
 }
 
 #[tokio::test]
@@ -176,6 +230,9 @@ async fn physical_retries_have_distinct_spans_and_dropping_a_stream_keeps_its_re
         assert_eq!(ended[0].1.provider_request_ids["x-request-id"], "req-1");
         assert_eq!(ended[1].1.provider_request_ids["x-request-id"], "req-2");
         let seen = server.seen.lock().unwrap();
+        for ((_, facts), (head, _)) in ended.iter().zip(seen.iter()) {
+            assert_eq!(facts.wire_request.unwrap().body_bytes, content_length(head));
+        }
         let traces: Vec<_> = seen
             .iter()
             .map(|(head, _)| head.lines().find(|l| l.starts_with("traceparent:")).unwrap())
@@ -194,15 +251,16 @@ async fn physical_retries_have_distinct_spans_and_dropping_a_stream_keeps_its_re
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].0, AttemptStatus::Interrupted);
     assert_eq!(ended[0].1.provider_request_ids["x-request-id"], "req-1");
+    assert_eq!(ended[0].1.wire_request.unwrap().shape.unwrap().user, 1);
 }
 
 #[tokio::test]
 async fn failover_keeps_the_actual_leaf_attempt_and_its_provider_request_id() {
     let failed = Server::new("closed", 0, false).await;
-    let answered = Server::new("openai", 0, false).await;
-    let endpoint = |server: &Server| rook_llm::Endpoint {
+    let answered = Server::new("responses", 0, false).await;
+    let endpoint = |server: &Server, api| rook_llm::Endpoint {
         name: format!("correlation:{}", server.url),
-        api: rook_llm::Api::OpenAi,
+        api,
         metadata_api: rook_llm::MetadataApi::Auto,
         assumed_context_window: Some(32000),
         url: server.url.clone(),
@@ -215,7 +273,7 @@ async fn failover_keeps_the_actual_leaf_attempt_and_its_provider_request_id() {
         queue: None,
     };
     let provider = rook_llm::from_endpoints_with(
-        vec![endpoint(&failed), endpoint(&answered)],
+        vec![endpoint(&failed, Api::OpenAi), endpoint(&answered, Api::Responses)],
         std::time::Duration::from_secs(5),
         rook_llm::Prefer::AsConfigured,
     )
@@ -232,7 +290,9 @@ async fn failover_keeps_the_actual_leaf_attempt_and_its_provider_request_id() {
     assert_eq!(ended.len(), 2);
     assert_eq!(ended[0].0, AttemptStatus::Failed);
     assert!(ended[0].1.provider_request_ids.is_empty());
+    assert_eq!(ended[0].1.wire_request.unwrap().api, Api::OpenAi);
     assert_eq!(ended[1].0, AttemptStatus::Completed);
     assert_eq!(ended[1].1.provider_request_ids["x-request-id"], "req-1");
+    assert_eq!(ended[1].1.wire_request.unwrap().api, Api::Responses);
     assert_eq!(answered.seen.lock().unwrap().len(), 1);
 }

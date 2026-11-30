@@ -179,6 +179,37 @@ async fn wire_request_keeps_the_admitted_task_and_attachments_across_an_existing
             .any(|source| { source["kind"] == "current_prompt" && source["inclusion"] == "restored" })
     );
     assert!(!catalog.to_string().contains(TASK));
+    let diagnostic = rook.diagnostics(session, false).unwrap();
+    let attempt = diagnostic
+        .traces
+        .iter()
+        .find(|row| row["purpose"] == "main" && row["state"] == "completed")
+        .expect("the physical work attempt is in diagnostics");
+    let length: usize = seen[0]["head"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase().strip_prefix("content-length: ").map(|size| size.parse().unwrap())
+        })
+        .unwrap();
+    assert_eq!(attempt["wire_request"]["body_bytes"], length);
+    assert_eq!(attempt["wire_request"]["api"], "openai");
+    assert_eq!(attempt["wire_request"]["shape"]["system"], 1);
+    assert_eq!(attempt["wire_request"]["shape"]["tools"], request["tools"].as_array().unwrap().len());
+    assert!(attempt["request_shape"]["user"].as_u64().unwrap() > 0);
+    let json = diagnostic.json().unwrap();
+    assert!(!json.contains(TASK) && !json.contains(PNG));
+    let preview =
+        rook_core::model_calls::read(&rook, session, &rook_core::model_calls::ReadRequest::default())
+            .unwrap();
+    let call = preview
+        .calls
+        .iter()
+        .find(|call| Some(call.attempt.as_str()) == attempt["attempt_id"].as_str())
+        .expect("the same physical attempt is available in the preview");
+    assert_eq!(call.wire_request.unwrap().body_bytes, length);
+    assert!(call.input.is_none() && call.output.is_none());
 }
 
 #[tokio::test]

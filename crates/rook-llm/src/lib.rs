@@ -16,6 +16,8 @@ pub mod attempt;
 pub use attempt::{Attempt, AttemptFacts, AttemptObserver, AttemptStatus, RetryWait};
 mod trace;
 pub use trace::{RequestTrace, TraceContext, valid_request_id};
+mod wire_shape;
+pub use wire_shape::{RequestShape, WireRequestFacts};
 //
 // Indexing a `&str` by a computed byte panics when the byte is inside a
 // character, and under `panic = "abort"` that is the whole process. One did:
@@ -900,7 +902,8 @@ pub fn split_spec(spec: &str) -> (&str, &str) {
 /// Not the vendor. An Anthropic-shaped gateway in front of something else is
 /// `anthropic` here, because what this decides is how a request is written and
 /// how a reply is read — and that is the only question a client has to answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Api {
     OpenAi,
     Responses,

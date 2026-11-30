@@ -60,6 +60,22 @@ failed or partial attempts. Known-secret redaction is applied when recording,
 including JSON keys. It is not complete anonymization: review exported content
 before sharing it. Ordinary transcript and HTML exports omit these payloads.
 
+On an attempt's saved ending, `request_shape` describes Rook's canonical
+input and `wire_request` describes the first JSON body handed to the native
+HTTP client. Both are available in the preview and session diagnostics with
+content recording disabled. The wire record gives the API dialect and actual
+serialized body size in bytes. Counts cover system entries with text, user
+entries with text or images, assistant entries, calls, results and tool
+definitions. Result-only blocks do not count as user input even when the API
+puts them under the user role. The shape also gives the output-token limit in
+the body. Adapter differences such as merging system messages can change the
+counts. The records contain counts and settings only.
+
+Each retry and fallback gets its own evidence. A failed or interrupted attempt
+can have wire facts without any response. If there is no ending or the adapter
+never prepared an HTTP body, wire facts are unavailable. Older records omit
+these fields. The wire record describes Rook's side of the HTTP handoff.
+
 `dataset` emits **one physical call per example** in
 `rook-canonical-visible-pair-v1` format. Each example retains the exact captured
 system/messages/tool schemas, request settings, physical dispatch, event/object
