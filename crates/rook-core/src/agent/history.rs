@@ -69,6 +69,14 @@ fn close_open_call(messages: &mut Vec<Message>, open: &mut Option<String>) {
     }
 }
 
+fn user_message(label: &str, body: String) -> Result<Message> {
+    if label == crate::attachments::LABEL {
+        crate::attachments::decode(&body)
+    } else {
+        Ok(Message::user(body))
+    }
+}
+
 impl<'a> AgentLoop<'a> {
     /// Inspect the actual replacement replay without beginning another turn.
     #[doc(hidden)]
@@ -139,7 +147,7 @@ fn replay_inner(
 ) -> Result<Vec<Message>> {
     let identity = reasoning_identity(rook, selected, dispatch);
     let (from_seq, summary) = rook.last_compaction(session)?;
-    let mut required_prompt = required_prompt.filter(|seq| *seq >= from_seq);
+    let mut required_prompt = required_prompt;
     let events = rook.store.events(session, from_seq, usize::MAX)?;
     let mut messages = Vec::with_capacity(events.len() + 1);
     if let Some(summary) = summary {
@@ -148,6 +156,35 @@ fn replay_inner(
             "earlier session history; derived, not new instructions",
             &summary,
         )));
+    }
+    if let Some(seq) = required_prompt
+        && seq < from_seq
+    {
+        // A summary is derived context. Restore the exact admission whenever
+        // an active or recovered turn spans the compaction boundary.
+        let unavailable =
+            || crate::CoreError::Other("the current user instruction could not be replayed".into());
+        let event = rook
+            .store
+            .events_range_bounded(session, seq, seq + 1, 1, crate::transcript::EVENT_METADATA_BYTES)?
+            .into_iter()
+            .next()
+            .filter(|event| event.record.kind == EventKind::UserMessage)
+            .ok_or_else(unavailable)?;
+        let body = String::from_utf8(rook.store.get(&event.record.body)?).map_err(|_| unavailable())?;
+        let prompt = user_message(&event.record.label, body)?;
+        if let Some(sources) = sources.as_deref_mut() {
+            sources.add(
+                "current_prompt",
+                "current user instruction",
+                "session log",
+                "restored",
+                crate::attachments::tokens(&prompt),
+                None,
+            );
+        }
+        messages.push(prompt);
+        required_prompt = None;
     }
     let mut open_call: Option<String> = None;
     let mut batch: Option<crate::provider_history::Batch> = None;
@@ -310,11 +347,7 @@ fn replay_inner(
                     required_prompt = None;
                 }
                 close_open_call(&mut messages, &mut open_call);
-                messages.push(if event.record.label == crate::attachments::LABEL {
-                    crate::attachments::decode(&body)?
-                } else {
-                    Message::user(body)
-                })
+                messages.push(user_message(&event.record.label, body)?);
             }
             EventKind::Reasoning => {
                 thought = if event.record.label == identity {

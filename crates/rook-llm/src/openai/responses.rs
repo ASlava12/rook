@@ -311,7 +311,7 @@ fn replay<'a>(message: &'a Message, scope: &[u8; 32]) -> Option<&'a Vec<Value>> 
             continue;
         }
         let Some(items) = block.get(REPLAY).and_then(Value::as_array) else { continue };
-        let Ok((text, calls, _)) = project(items, true) else { continue };
+        let Ok((text, calls, false)) = project(items, true) else { continue };
         if text == message.content
             && calls.len() == message.tool_calls.len()
             && calls

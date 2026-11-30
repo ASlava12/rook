@@ -90,6 +90,181 @@ fn claude_stream() -> Reply {
 }
 
 #[tokio::test]
+async fn wire_request_keeps_the_admitted_task_and_attachments_across_an_existing_compaction() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use rook_store::EventKind;
+
+    const TASK: &str = "CURRENT_TASK_Точное задание Ω";
+    const PNG: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let (url, seen, server) = server(vec![chat_stream("done"), reply(chat(r#"{"action":"finish"}"#))]).await;
+    let mut config = configuration(&url, "openai", "one");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.context_window = Some(32768);
+    config.models.get_mut("desk").unwrap().proxy = "direct".into();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("compacted admission").unwrap();
+    let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap();
+    let mut agent = AgentLoop::new(&rook, Arc::from(provider), session);
+    agent.options.attachments = vec![rook_proto::Attachment::Image {
+        name: "context.png".into(),
+        mime_type: "image/png".into(),
+        data: PNG.into(),
+    }];
+    let claim = rook_core::chat_submission::claim(&rook, Some(session), "owned-caller", TASK, &agent.options)
+        .unwrap();
+    agent.submission_key = Some(claim.key);
+    let mut compacted = None;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.run_with(TASK, |event| {
+            if matches!(event, Progress::PromptAdmitted { .. }) {
+                let last = rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+                let prompt = rook.store.events(session, last, 1).unwrap().pop().unwrap();
+                assert_eq!(prompt.record.kind, EventKind::UserMessage);
+                rook.log(
+                    session,
+                    EventKind::Compaction,
+                    "fixture",
+                    &json!({
+                        "through_seq": prompt.seq,
+                        "summary": "OLDER_HISTORY_SUMMARY",
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                rook.log(session, EventKind::AssistantMessage, "", "RETAINED_ASSISTANT_TAIL").unwrap();
+                compacted = Some(prompt.seq + 1);
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(compacted, Some(rook.last_compaction(session).unwrap().0));
+    tokio::time::timeout(std::time::Duration::from_secs(5), server).await.unwrap().unwrap();
+    let seen = seen.lock().unwrap();
+    let request = &seen[0]["body"];
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert!(!messages[0]["content"].as_str().unwrap().trim().is_empty());
+    assert!(request["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
+    assert!(messages.iter().any(|message| message["role"] == "user" && message.to_string().contains("OLDER_HISTORY_SUMMARY")));
+    assert!(
+        messages.iter().any(|message| message["role"] == "assistant"
+            && message.to_string().contains("RETAINED_ASSISTANT_TAIL"))
+    );
+    let original: Vec<_> = messages.iter().filter(|message| message.to_string().contains(TASK)).collect();
+    assert_eq!(original.len(), 1, "the admitted task must reach the provider once");
+    assert_eq!(original[0]["role"], "user");
+    assert!(original[0].to_string().contains(PNG));
+    let history = rook.transcript(session, 0, 100, 64 * 1024).unwrap();
+    let catalog =
+        &history.iter().find(|e| e.label == rook_core::context::REQUEST_CATALOG_LABEL).unwrap().body;
+    let catalog: Value = serde_json::from_str(catalog).unwrap();
+    assert!(
+        catalog["sources"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| { source["kind"] == "current_prompt" && source["inclusion"] == "restored" })
+    );
+    assert!(!catalog.to_string().contains(TASK));
+}
+
+#[tokio::test]
+async fn automatic_mid_turn_compaction_keeps_the_exact_task_in_the_next_wire_request() {
+    use rook_core::agent::AgentLoop;
+    use rook_store::EventKind;
+
+    let task = format!(
+        "Read evidence.txt and apply the original constraint Ω.\n{}",
+        "Current constraint wording. ".repeat(160)
+    );
+    let call = json!({"model":"one","choices":[{"delta":{"tool_calls":[{
+        "index":0,"id":"read-evidence","function":{"name":"read_file","arguments":"{\"path\":\"evidence.txt\"}"}
+    }]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":26000,"completion_tokens":12}});
+    let (url, seen, server) = server(vec![
+        Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") },
+        chat_stream("SUMMARY_WITH_NO_TASK_TEXT"),
+        chat_stream("Done."),
+        reply(chat(r#"{"action":"finish"}"#)),
+    ])
+    .await;
+    let mut config = configuration(&url, "openai", "one");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.context_window = Some(32768);
+    let model = config.models.get_mut("desk").unwrap();
+    model.proxy = "direct".into();
+    model.compaction.keep_recent_tokens = Some(512);
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("evidence.txt"), "RETAINED_NATIVE_TOOL_RESULT").unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("automatic compaction").unwrap();
+    rook.log(session, EventKind::UserMessage, "", "An earlier question.").unwrap();
+    rook.log(session, EventKind::AssistantMessage, "", "An earlier answer.").unwrap();
+    let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        AgentLoop::new(&rook, Arc::from(provider), session).run(&task),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.tools_called, ["read_file"]);
+    assert_eq!(outcome.compactions, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), server).await.unwrap().unwrap();
+    let events = rook.transcript(session, 0, 100, 16 * 1024).unwrap();
+    let task_seq = events.iter().find(|entry| entry.kind == "user" && entry.body == task).unwrap().seq;
+    assert!(rook.last_compaction(session).unwrap().0 > task_seq);
+    let seen = seen.lock().unwrap();
+    let request = &seen[2]["body"];
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "system");
+    assert!(request["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .map(|text| text.matches(&task).count())
+            .sum::<usize>(),
+        1
+    );
+    assert!(messages.iter().any(|message| message.to_string().contains("SUMMARY_WITH_NO_TASK_TEXT")));
+    let result = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool" && message.to_string().contains("RETAINED_NATIVE_TOOL_RESULT")
+        })
+        .expect("tool result survives compaction");
+    let call_id = result["tool_call_id"].as_str().unwrap();
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|call| call["id"] == call_id))
+    }));
+}
+
+#[tokio::test]
 async fn agent_refreshes_loaded_lm_studio_context_and_caps_the_actual_wire_request() {
     let compatible = || reply(json!({"data":[{"id":"one","max_model_len":131072,"context_length":65536}]}));
     let loaded = |window| {

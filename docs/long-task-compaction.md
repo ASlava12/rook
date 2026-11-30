@@ -37,6 +37,15 @@ failed analysis and decisions against an approach. Continuing a task depends on
 those distinctions: an accepted correction supersedes the earlier plan, an
 unanswered question remains open, and a rejected approach keeps its reason.
 
+## Active requests across the compaction boundary
+
+A running or recovered turn uses the event number saved when its user message
+was admitted. If a compaction covers that event, the next request includes the
+original message and its attachments after the summary and before the retained
+tail. The original message counts against the request's context budget. An
+unreadable admission stops the turn before sending a model request. The request
+catalog records a restoration without including the user's original text.
+
 ## Bounded file requests and recovery after a summary failure
 
 Compaction now saves a separate `file_activity` JSON companion in the existing

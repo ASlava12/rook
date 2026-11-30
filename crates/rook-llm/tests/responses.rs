@@ -768,6 +768,28 @@ async fn oversized_and_excessive_responses_fail_without_returning_calls() {
 }
 
 #[tokio::test]
+async fn a_legacy_refusal_snapshot_cannot_restore_an_unmatched_function_call() {
+    let (url, seen) = serve(vec![
+        reply(answer(json!([reasoning(), text_item("original")]))),
+        reply(answer(json!([text_item("ok")]))),
+    ])
+    .await;
+    let provider = provider(url);
+    let mut message = provider.complete(Request::new(vec![Message::user("hi")])).await.unwrap().message;
+    message.content = "Cannot answer".into();
+    message.reasoning[0]["rook_responses_output"] = json!([
+        {"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Cannot answer"}]},
+        tool("saved-call", "read_file", "{}")
+    ]);
+    provider.complete(Request::new(vec![Message::user("hi"), message])).await.unwrap();
+    let seen = seen.lock().unwrap();
+    let input = seen[1].body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[1]["content"], "Cannot answer");
+    assert!(input.iter().all(|item| item["type"] != "function_call"));
+}
+
+#[tokio::test]
 async fn changing_the_visible_assistant_message_does_not_replay_its_stale_snapshot() {
     let (url, seen) = serve(vec![
         reply(answer(json!([reasoning(), text_item("original")]))),
