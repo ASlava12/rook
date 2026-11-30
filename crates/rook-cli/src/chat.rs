@@ -57,6 +57,11 @@ fn editor() -> Result<rustyline::Editor<Pasting, rustyline::history::DefaultHist
     Ok(editor)
 }
 
+pub(crate) fn side_question(input: &str) -> Option<&str> {
+    let tail = input.trim_start().strip_prefix("/btw")?;
+    (tail.is_empty() || tail.starts_with(char::is_whitespace)).then(|| tail.trim())
+}
+
 /// Every command, its argument shape and what it does — one list, because the
 /// help text and the TUI's completion both answer "what can I type here" and a
 /// second hand-written copy of the answer is one that drifts.
@@ -304,6 +309,16 @@ pub fn run(workspace: Option<std::path::PathBuf>, resume: Option<String>, yes: b
         match editor.readline("› ") {
             Ok(line) if line.trim().is_empty() => continue,
             Ok(line) => {
+                if let Some(question) = side_question(&line) {
+                    if question.is_empty() {
+                        println!("Usage: /btw <question>");
+                    } else {
+                        let named = shared.model.borrow().clone();
+                        let provider = rook_core::models::chosen(&rook.config, named.as_deref())?;
+                        runtime.block_on(aside(&rook, provider, session, question));
+                    }
+                    continue;
+                }
                 let _ = editor.add_history_entry(line.as_str());
                 // A prompt rather than a command: it starts a turn in the
                 // session already open, with a fresh allowance.
@@ -311,12 +326,6 @@ pub fn run(workspace: Option<std::path::PathBuf>, resume: Option<String>, yes: b
                     true => rook_core::agent::CARRY_ON.to_string(),
                     false => line.trim().to_string(),
                 };
-                if let Some(question) = line.strip_prefix("/btw ") {
-                    let named = shared.model.borrow().clone();
-                    let provider = rook_core::models::chosen(&rook.config, named.as_deref())?;
-                    runtime.block_on(aside(&rook, provider, session, question.trim()));
-                    continue;
-                }
                 if let Some(command) = line.strip_prefix('/') {
                     let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
                     if matches!(name, "retry" | "discard") {
@@ -555,6 +564,10 @@ async fn through_the_daemon(
             Err(ReadlineError::Eof) => break,
             Err(e) => return Err(e.into()),
         };
+        if side_question(&line).is_some() {
+            println!("Use /btw in the terminal UI for a conversation served by rookd.");
+            continue;
+        }
         let _ = editor.add_history_entry(line.as_str());
         let line = match rook_core::agent::carrying_on(&line) {
             true => rook_core::agent::CARRY_ON.to_string(),

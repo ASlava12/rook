@@ -892,6 +892,12 @@ impl<'a> AgentLoop<'a> {
         self.run_with(prompt, |_| {}).await
     }
 
+    pub(crate) fn aside_display_question(&self, question: &str) -> String {
+        self.vault
+            .redact_bounded(question, rook_proto::aside::MAX_QUESTION_BYTES)
+            .unwrap_or_else(|| "[question exceeds its display limit after masking]".into())
+    }
+
     /// Answer a question about the conversation without joining it.
     ///
     /// One call, no tools, no loop. The exchange is recorded as a note, which
@@ -899,6 +905,10 @@ impl<'a> AgentLoop<'a> {
     /// neither costs the agent a tool round trip nor leaves anything in the
     /// context it will carry for the rest of the session.
     pub async fn aside<F: FnMut(&Delta)>(&self, question: &str, mut on_delta: F) -> Result<String> {
+        use rook_proto::aside::{MAX_ANSWER_BYTES, MAX_QUESTION_BYTES};
+        if question.trim().is_empty() || question.len() > MAX_QUESTION_BYTES {
+            return Err(CoreError::Other("a side question needs 1..8192 bytes of text".into()));
+        }
         let mut messages = vec![cacheable(Message::system(self.system_prompt()))];
         let sources = self.source_context();
         if !sources.is_empty() {
@@ -910,19 +920,22 @@ impl<'a> AgentLoop<'a> {
              offer to — this is an aside, not an instruction.)"
         )));
 
+        for message in &mut messages {
+            crate::provider_history::redact_message(message, &self.vault)?;
+        }
+
         let mut request = Request::new(messages);
-        request.max_output_tokens = 1024;
-        if self.provider.live_context_window() {
-            let window = self
-                .provider
+        let window = if self.provider.live_context_window() {
+            self.provider
                 .discover_context_window(self.rook.config.model_catalog.limits)
                 .await
                 .ok()
                 .flatten()
-                .unwrap_or(self.budget.window);
-            request.max_output_tokens =
-                budget::cap_output(window, measure(&request.messages), request.max_output_tokens)?;
-        }
+                .unwrap_or(self.budget.window)
+        } else {
+            self.budget.window
+        };
+        request.max_output_tokens = budget::cap_output(window, measure(&request.messages), 1024)?;
         // An aside is a question about work already done, not the work.
         request.effort = Some(rook_llm::Effort::Low);
 
@@ -931,26 +944,71 @@ impl<'a> AgentLoop<'a> {
             .provider
             .stream_observed(request, self.attempt_observer(crate::model_route::Purpose::Aside))
             .await
-            .map_err(|e| CoreError::Other(e.to_string()))?;
+            .map_err(|e| CoreError::Other(self.vault.redact(&e.to_string())))?;
         let mut assembler = Assembler::default();
+        let mut answer_bytes = 0;
+        let mut tried_tool = false;
+        let mut failure = None;
+        let mut answer_over_limit = false;
         while let Some(delta) = stream.next().await {
-            let delta = delta.map_err(|e| CoreError::Other(e.to_string()))?;
-            on_delta(&delta);
-            assembler.push(delta).map_err(|e| CoreError::Other(e.to_string()))?;
+            let delta = match delta {
+                Ok(delta) => delta,
+                Err(error) => {
+                    failure = Some(self.vault.redact(&error.to_string()));
+                    break;
+                }
+            };
+            // A known credential can span model fragments. Keep the bounded
+            // reply until it can be masked as a whole, before display or storage.
+            match &delta {
+                Delta::Text(text) => {
+                    answer_bytes += text.len();
+                    if answer_bytes > MAX_ANSWER_BYTES {
+                        answer_over_limit = true;
+                        failure = Some("side question answer exceeds 32 KiB".into());
+                        break;
+                    }
+                }
+                Delta::ToolCall(_) => {
+                    tried_tool = true;
+                    continue;
+                }
+                Delta::Reasoning(_) | Delta::ReasoningDone(_) => continue,
+                _ => {}
+            }
+            if let Err(error) = assembler.push(delta) {
+                failure = Some(self.vault.redact(&error.to_string()));
+                break;
+            }
         }
+        drop(stream);
 
-        let completed = assembler.finish_with_metadata();
+        let mut completed = assembler.finish_with_metadata();
         let response = &completed.response;
         // A model that answers an aside with a tool call has nothing to say and
         // no way to act; an empty pane would leave that looking like a hang.
-        let answer = match response.message.content.trim() {
-            "" if !response.message.tool_calls.is_empty() => {
-                "(the model tried to use a tool instead of answering; ask it as a normal message)".to_string()
+        let answer = if answer_over_limit {
+            "[answer exceeds its display limit]".into()
+        } else {
+            match response.message.content.trim() {
+                "" if tried_tool => {
+                    "(the model tried to use a tool instead of answering; ask it as a normal message)".into()
+                }
+                "" => "(the model returned nothing)".into(),
+                text => self.vault.redact_bounded(text, MAX_ANSWER_BYTES).unwrap_or_else(|| {
+                    failure = Some("side question answer exceeds 32 KiB after masking".into());
+                    "[answer exceeds its display limit after masking]".into()
+                }),
             }
-            "" => "(the model returned nothing)".to_string(),
-            text => text.to_string(),
         };
-        let body = format!("Q: {question}\nA: {answer}");
+        completed.completion_confirmed &= failure.is_none();
+        let confirmed = completed.completion_confirmed;
+        let question = self.aside_display_question(question);
+        let body = if confirmed {
+            format!("Q: {question}\nA: {answer}")
+        } else {
+            format!("Q: {question}\nIncomplete answer (stream completion unconfirmed): {answer}")
+        };
         crate::model_route::Auxiliary::new(
             &self.rook.config,
             &self.vault,
@@ -963,9 +1021,15 @@ impl<'a> AgentLoop<'a> {
             self.rook,
             self.session,
             rook_store::NewEvent::new(EventKind::Note, rook_store::Kind::Message, body.as_bytes())
-                .label("btw")
+                .label(if confirmed { "btw" } else { "btw incomplete" })
                 .usage(response.usage.input_tokens, response.usage.output_tokens),
         )?;
+        if !confirmed {
+            return Err(CoreError::Other(failure.unwrap_or_else(|| {
+                "side-question stream ended without confirmed completion; incomplete output is saved in the transcript".into()
+            })));
+        }
+        on_delta(&Delta::Text(answer.clone()));
         Ok(answer)
     }
 

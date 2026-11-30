@@ -16,9 +16,21 @@ timeout remains unexplained; successful repetitions do not establish a fix.
 A future reproduction must compare preserved states and logs before the first
 model request, including workspace preparation and capacity admission.
 
-The separate `feat/tui-parallel-asides-20261024` branch (`ec6b1b8`) is outside this
-release. Its parallel `/btw` and background MCP refinements remain separate work;
-the historical results below do not establish coverage of `main` or new archives.
+The separate `feat/tui-parallel-asides-20261024` branch (`ec6b1b8`) was outside
+this release.
+
+## Main after 0.22.1
+
+The terminal side-question and background MCP changes are integrated into
+`main`. A native Windows console run checked a successful local `/btw`, a routed
+`/btw` whose stream ended early, and an endpoint with one request slot. The
+checks covered masking a fixture key, keeping the draft, completing the main
+turn, and closing the terminal. The local case also held MCP discovery open to
+verify draft admission and catalog publication.
+
+The managed-work probe keeps its isolated state on failure. A forced daemon
+startup failure verified the diagnostic snapshot, and a normal run passed all
+22 managed-work checks. The original 0.21.21 timeout still needs a reproduction.
 
 ---
 

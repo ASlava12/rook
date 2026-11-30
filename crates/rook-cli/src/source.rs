@@ -1925,7 +1925,7 @@ const ROUTED: std::time::Duration = std::time::Duration::from_secs(600);
 // A local control request must reach the owning process even in a shell
 // whose general HTTP traffic goes through a proxy. Remote addresses retain
 // their existing proxy behavior; frontend readers build the same client.
-fn daemon_client(base: &str) -> reqwest::Result<reqwest::Client> {
+pub(crate) fn daemon_client(base: &str) -> reqwest::Result<reqwest::Client> {
     let local = reqwest::Url::parse(base).is_ok_and(|url| {
         let Some(host) = url.host_str() else { return false };
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);

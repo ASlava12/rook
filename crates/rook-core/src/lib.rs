@@ -17,6 +17,7 @@ pub mod acp_executor;
 pub mod activity;
 pub mod agent;
 pub mod agent_api;
+pub mod asides;
 pub mod attachments;
 pub mod attention;
 pub mod background;
