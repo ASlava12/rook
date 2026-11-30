@@ -28,6 +28,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::{StreamExt, stream};
 
 use crate::{LlmError, ModelInfo, Provider, Request, Response, ResponseStream, Result};
 
@@ -294,27 +295,36 @@ impl Provider for Failover {
     }
 
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
-        // All fallback routes must fit the same request. Missing metadata keeps
-        // that route's assumption in the minimum, never a larger route's fact.
-        // A group has one deadline, not one fresh timeout per candidate.
-        let discovery = async {
-            let mut minimum = usize::MAX;
-            let mut reported = false;
-            for candidate in &self.candidates {
-                let known = candidate
-                    .discover_context_window(limits)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|window| *window > 0);
-                reported |= known.is_some();
-                minimum = minimum.min(known.unwrap_or_else(|| candidate.context_window()));
+        const PARALLEL_PROBES: usize = 8;
+        let limits = limits.bounded();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(limits.timeout_secs);
+        let mut windows: Vec<_> =
+            self.candidates.iter().map(|candidate| candidate.context_window()).collect();
+        let assumed = windows.iter().copied().min().unwrap_or(usize::MAX);
+        let probes: Vec<_> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| async move {
+                let known = candidate.discover_context_window(limits).await.ok().flatten();
+                (index, known.filter(|window| *window > 0))
+            })
+            .collect();
+        let mut probes = stream::iter(probes).buffer_unordered(PARALLEL_PROBES);
+
+        // Keep each route's assumption until its metadata arrives. A slow
+        // optional catalog must not discard the smaller windows already read.
+        let mut reported = false;
+        while let Ok(Some((index, known))) = tokio::time::timeout_at(deadline, probes.next()).await {
+            if let Some(window) = known {
+                windows[index] = window;
+                reported = true;
             }
-            reported.then_some(minimum)
-        };
-        Ok(tokio::time::timeout(std::time::Duration::from_secs(limits.bounded().timeout_secs), discovery)
-            .await
-            .unwrap_or(None))
+        }
+        // A partial scan can lower the budget. Require a completed scan to
+        // raise it, so a timed-out route cannot pin a larger learned window.
+        let can_raise = tokio::time::Instant::now() < deadline;
+        Ok(windows.into_iter().min().filter(|window| reported && (can_raise || *window < assumed)))
     }
 
     /// All of them, for the three below: the request is written once and may go

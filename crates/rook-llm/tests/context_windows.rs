@@ -109,6 +109,38 @@ async fn an_unreachable_fallback_cannot_inherit_the_large_primary_window() {
     primary.await.unwrap();
 }
 
+#[tokio::test]
+async fn a_stalled_catalog_cannot_hide_a_smaller_window_in_either_route_order() {
+    let limits = CatalogLimits { timeout_secs: 1, ..Default::default() };
+    for (small_first, window, expected) in
+        [(false, 8192, Some(8192)), (true, 8192, Some(8192)), (false, 65536, None)]
+    {
+        // The socket stays open without answering HTTP until discovery ends.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, catalog) = catalog(Api::OpenAi, Some(window)).await;
+        let mut stalled_route =
+            endpoint(Api::OpenAi, format!("http://{}", stalled.local_addr().unwrap()), "stalled");
+        stalled_route.assumed_context_window = Some(65536);
+        let answering_route = endpoint(Api::OpenAi, url, "answering");
+        let routes = if small_first {
+            vec![answering_route, stalled_route]
+        } else {
+            vec![stalled_route, answering_route]
+        };
+        let provider = build(routes);
+        assert_eq!(provider.context_window(), 32768);
+        assert_eq!(provider.discover_context_window(limits).await.unwrap(), expected);
+        tokio::time::timeout(Duration::from_secs(2), stalled.accept()).await.unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), catalog)
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("GET /models ")
+        );
+    }
+}
+
 #[test]
 fn context_identity_tracks_connections_credentials_models_limits_and_the_whole_fallback_group() {
     for api in [Api::OpenAi, Api::Responses, Api::Anthropic, Api::Google] {

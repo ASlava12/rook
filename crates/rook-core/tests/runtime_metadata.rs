@@ -388,6 +388,103 @@ values = {{ low = false, high = true }}
 }
 
 #[tokio::test]
+async fn a_catalog_timeout_keeps_the_loaded_window_on_the_actual_fallback_request() {
+    use std::time::Duration;
+
+    let (primary_url, primary_seen, primary) = server(vec![Reply {
+        status: 400,
+        body: json!({"error":{"message":"model failed to load"}}).to_string(),
+        stream: false,
+    }])
+    .await;
+    let (backup_url, backup_seen, backup) = server(vec![
+        reply(json!({"data":[{"id":"one","context_length":65536}]})),
+        reply(json!({"models":[{"key":"one","max_context_length":65536,
+            "loaded_instances":[{"id":"one","config":{"context_length":8192}}]}]})),
+        chat_stream("LM_STUDIO_FALLBACK_REPLY"),
+        reply(chat(r#"{"action":"finish"}"#)),
+    ])
+    .await;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_url = format!("http://{}/v1", stalled.local_addr().unwrap());
+    let config = toml::from_str(&format!(
+        r#"
+[agent]
+model = "context-primary"
+install_servers = false
+plan_first = false
+max_output_tokens = 60000
+[agent.fallbacks]
+main = ["context-backup", "context-stalled"]
+[model_catalog]
+cache_enabled = false
+timeout_secs = 1
+[models.context-primary]
+model = "one"
+api = "openai"
+url = "{primary_url}"
+context_window = 65536
+proxy = "direct"
+[models.context-backup]
+model = "one"
+api = "openai"
+url = "{backup_url}"
+metadata_api = "lmstudio"
+proxy = "direct"
+[models.context-stalled]
+model = "one"
+api = "openai"
+url = "{stalled_url}"
+proxy = "direct"
+"#
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "context-primary").unwrap();
+    assert_eq!(provider.context_window(), 32768);
+    let session = rook.start_session("live fallback window").unwrap();
+    let mut budget = None;
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        rook_core::agent::AgentLoop::new(&rook, provider.into(), session).run_with(
+            "Answer the original task.",
+            |event| {
+                if let rook_core::agent::Progress::Context { used, size } = event {
+                    budget.get_or_insert((used, size));
+                }
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.reply, "LM_STUDIO_FALLBACK_REPLY");
+    assert_eq!(result.stopped, "end_turn", "{:?}", result.open_questions);
+    let (input, size) = budget.unwrap();
+    assert_eq!(size, 8192);
+    let (stalled_probe, _) =
+        tokio::time::timeout(Duration::from_secs(2), stalled.accept()).await.unwrap().unwrap();
+    drop(stalled_probe);
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::try_join!(primary, backup).unwrap() })
+        .await
+        .unwrap();
+    let backup_requests = backup_seen.lock().unwrap();
+    let wire = &backup_requests[2]["body"];
+    assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, size);
+    assert_eq!(wire, &primary_seen.lock().unwrap()[0]["body"]);
+    assert_eq!(wire["messages"][0]["role"], "system");
+    assert!(wire["messages"].to_string().contains("Answer the original task."));
+}
+
+#[tokio::test]
 async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes_control() {
     // One test owns these process-wide paths and proxy variables.
     let home = tempfile::tempdir().unwrap();

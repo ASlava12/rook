@@ -1090,6 +1090,13 @@ are not used for generation, even when `--offline` can display an old observatio
 Normal provider construction performs no metadata network request. Runtime
 context discovery can populate the same cache for subsequent turns.
 
+Routes in a fallback chain report context windows independently within one
+shared discovery deadline. Rook uses the smallest effective window, with each
+unresolved route contributing its configured or assumed limit. When the
+deadline interrupts discovery, any confirmed smaller window can still reduce
+the turn's budget. Increasing the chain's budget requires the scan to finish
+before the deadline.
+
 Model metadata requests have a total deadline, a byte cap while reading, and a
 model-count cap while parsing. These apply to `models`, `doctor`, endpoint
 rechecks and automatic context-window discovery. The limits are editable with
