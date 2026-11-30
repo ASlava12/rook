@@ -26,6 +26,7 @@ pub struct AttemptFacts {
     pub provider_request_ids: std::collections::BTreeMap<String, String>,
     pub request_shape: Option<crate::RequestShape>,
     pub wire_request: Option<crate::WireRequestFacts>,
+    pub observed_usage: Option<crate::ObservedUsage>,
 }
 
 /// Advisory status between physical attempts; contains no provider body or prompt.
@@ -89,11 +90,14 @@ impl Guard {
     }
 
     fn finish(&mut self, status: AttemptStatus) -> Result<()> {
-        (self.facts.provider_request_ids, self.facts.wire_request) = self.trace.evidence();
-        match self.sink.take() {
-            Some(mut sink) => sink.finish(status, &self.facts),
-            None => Ok(()),
+        let Some(mut sink) = self.sink.take() else { return Ok(()) };
+        let evidence = self.trace.evidence();
+        self.facts.provider_request_ids = evidence.ids;
+        self.facts.wire_request = evidence.wire_request;
+        if status != AttemptStatus::Completed {
+            self.facts.observed_usage = evidence.observed_usage;
         }
+        sink.finish(status, &self.facts)
     }
 
     fn delta(&mut self, delta: &Delta) {

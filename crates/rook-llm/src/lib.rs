@@ -15,7 +15,7 @@
 pub mod attempt;
 pub use attempt::{Attempt, AttemptFacts, AttemptObserver, AttemptStatus, RetryWait};
 mod trace;
-pub use trace::{RequestTrace, TraceContext, valid_request_id};
+pub use trace::{ObservedUsage, RequestTrace, TraceContext, valid_request_id};
 mod wire_shape;
 pub use wire_shape::{RequestShape, WireRequestFacts};
 //

@@ -596,6 +596,59 @@ proxy = "direct"
 }
 
 #[tokio::test]
+async fn failed_stream_reports_only_the_usage_that_arrived_before_the_error() {
+    let response = Reply { status: 200, stream: true, body: concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"output_tokens\":1,\"cache_read_input_tokens\":42}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial fixture text\"}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"fixture upstream error\"}}\n\n",
+    ).into() };
+    let (url, _, server) = server(vec![response]).await;
+    let mut config = configuration(&url, "anthropic", "claude-opus-4-6");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    let source = config.models.get_mut("desk").unwrap();
+    source.key = "fixture-key".into();
+    source.proxy = "direct".into();
+    source.context_window = Some(32768);
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("failed counters").unwrap();
+    let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap();
+    let failed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rook_core::agent::AgentLoop::new(&rook, provider.into(), session).run("Read fixture metadata."),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(failed.to_string().contains("fixture upstream error"), "{failed}");
+    server.await.unwrap();
+    let diagnostics = rook.diagnostics(session, false).unwrap();
+    let attempt = diagnostics.traces.iter().find(|row| row["state"] == "failed").unwrap();
+    let expected = json!({"input_tokens":0, "cache_read_tokens":42});
+    assert_eq!(attempt["observed_usage"], expected);
+    assert!(attempt["wire_request"]["body_bytes"].as_u64().unwrap() > 0);
+    let artifact = rook.model_calls(session, &rook_core::model_calls::ReadRequest::default()).unwrap();
+    let call = artifact
+        .calls
+        .iter()
+        .find(|call| Some(call.attempt.as_str()) == attempt["attempt_id"].as_str())
+        .unwrap();
+    assert!(!call.eligible && !call.completion_confirmed);
+    let row = serde_json::to_value(call).unwrap();
+    assert_eq!(row["observed_usage"], expected);
+    assert!(row.get("response").is_none());
+    assert!(!diagnostics.json().unwrap().contains("partial fixture text"));
+}
+
+#[tokio::test]
 async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes_control() {
     // One test owns these process-wide paths and proxy variables.
     let home = tempfile::tempdir().unwrap();

@@ -344,6 +344,7 @@ impl Provider for Anthropic {
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
         let scope = self.context_key;
+        let trace = request.trace;
 
         Ok(Box::pin(async_stream::try_stream! {
             let mut bytes = response.bytes_stream();
@@ -399,6 +400,7 @@ impl Provider for Anthropic {
                             }
                             // The output count at message_start is provisional.
                             usage = WireUsage { output_tokens: None, ..message.usage };
+                            trace.observe_usage(usage.observed());
                         }
                         Event::ContentBlockStart { index, content_block } => match content_block {
                             Block::ToolUse { id, name } => {
@@ -447,6 +449,7 @@ impl Provider for Anthropic {
                                 stop = Some(stop_reason(Some(&reason)));
                             }
                             usage.update(reported);
+                            trace.observe_usage(usage.observed());
                         }
                         Event::MessageStop => {
                             completion_confirmed = true;
@@ -775,6 +778,15 @@ impl WireUsage {
 
     fn reported(&self) -> bool {
         self.input_tokens.is_some() && self.output_tokens.is_some()
+    }
+
+    fn observed(&self) -> crate::ObservedUsage {
+        crate::ObservedUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_input_tokens,
+            cache_write_tokens: self.cache_creation_input_tokens,
+        }
     }
 }
 

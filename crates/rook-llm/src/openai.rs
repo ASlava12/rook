@@ -303,6 +303,7 @@ impl Provider for OpenAiCompatible {
         let asked_to_read = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
+        let trace = request.trace;
 
         Ok(Box::pin(async_stream::try_stream! {
             let mut bytes = resp.bytes_stream();
@@ -360,6 +361,12 @@ impl Provider for OpenAiCompatible {
                         model = m;
                     }
                     if let Some(u) = parsed.usage {
+                        trace.observe_usage(crate::ObservedUsage {
+                            input_tokens: u.prompt_tokens,
+                            output_tokens: u.completion_tokens,
+                            cache_read_tokens: u.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+                            ..Default::default()
+                        });
                         usage_reported = u.prompt_tokens.is_some() && u.completion_tokens.is_some();
                         usage = Usage {
                             input_tokens: u.prompt_tokens.unwrap_or(0),
@@ -797,12 +804,11 @@ struct WireUsage {
 
 #[derive(Deserialize)]
 struct WireCached {
-    #[serde(default)]
-    cached_tokens: u32,
+    cached_tokens: Option<u32>,
 }
 
 impl WireUsage {
     fn cached(&self) -> u32 {
-        self.prompt_tokens_details.as_ref().map(|d| d.cached_tokens).unwrap_or(0)
+        self.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens).unwrap_or(0)
     }
 }

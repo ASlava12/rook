@@ -126,6 +126,7 @@ impl Provider for Responses {
                 .await?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| LlmError::Decode(format!("Responses JSON: {error}")))?;
+        request.trace.observe_usage(observed_usage(&value));
         let response = decode(&value, &self.inner.model, &self.context_key)?;
         Ok(crate::Completion {
             response,
@@ -147,6 +148,7 @@ impl Provider for Responses {
         let endpoint = self.inner.config.base_url.clone();
         let model = self.inner.model.clone();
         let scope = self.context_key;
+        let trace = request.trace;
         Ok(Box::pin(async_stream::try_stream! {
             let mut bytes = response.bytes_stream();
             let mut frames = crate::Frames::new();
@@ -178,6 +180,11 @@ impl Provider for Responses {
                         .map_err(|error| LlmError::Decode(format!("Responses event JSON: {error}")))?;
                     let kind = string(&event, "type")?;
                     match kind {
+                        "response.created" | "response.in_progress" => {
+                            if let Some(value) = event.get("response") {
+                                trace.observe_usage(observed_usage(value));
+                            }
+                        }
                         "response.output_text.delta" | "response.refusal.delta" => {
                             let text = string(&event, "delta")?;
                             spoken.push_str(text);
@@ -194,6 +201,7 @@ impl Provider for Responses {
                             if value.get("status").and_then(Value::as_str) != kind.strip_prefix("response.") {
                                 Err(LlmError::Decode("Responses terminal event and status disagree".into()))?;
                             }
+                            trace.observe_usage(observed_usage(value));
                             let decoded = decode(value, &model, &scope)?;
                             // Terminal output is authoritative. A disconnected
                             // stream never releases calls or claims completion.
@@ -475,5 +483,15 @@ fn token_count(usage: &Value, path: &str) -> Result<u32> {
             .as_u64()
             .and_then(|value| u32::try_from(value).ok())
             .ok_or_else(|| LlmError::Decode(format!("Responses usage {path} is not a u32 token count"))),
+    }
+}
+
+fn observed_usage(response: &Value) -> crate::ObservedUsage {
+    let counter = |path| response.pointer(path).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    crate::ObservedUsage {
+        input_tokens: counter("/usage/input_tokens"),
+        output_tokens: counter("/usage/output_tokens"),
+        cache_read_tokens: counter("/usage/input_tokens_details/cached_tokens"),
+        cache_write_tokens: counter("/usage/input_tokens_details/cache_write_tokens"),
     }
 }

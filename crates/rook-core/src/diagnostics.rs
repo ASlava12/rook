@@ -305,6 +305,9 @@ impl Rook {
                     if let Some(wire) = attempt.wire_request {
                         row["wire_request"] = json!(wire);
                     }
+                    if let Some(usage) = attempt.observed_usage {
+                        row["observed_usage"] = json!(usage);
+                    }
                     report.traces.push(row);
                 } else if !report.notices.iter().any(|n| n == "some correlation records could not be read") {
                     report.notices.push("some correlation records could not be read".into());

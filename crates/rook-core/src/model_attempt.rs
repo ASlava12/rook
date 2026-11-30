@@ -42,6 +42,8 @@ pub(crate) struct Record {
     pub request_shape: Option<rook_llm::RequestShape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_request: Option<rook_llm::WireRequestFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_usage: Option<rook_llm::ObservedUsage>,
 }
 
 impl Record {
@@ -195,6 +197,7 @@ impl rook_llm::AttemptObserver for Observer {
             provider_request_ids: Default::default(),
             request_shape: None,
             wire_request: None,
+            observed_usage: None,
         };
         // A failed admission prevents the leaf from opening its HTTP request.
         record.save(&self.store, self.session)?;
@@ -279,6 +282,7 @@ impl rook_llm::Attempt for Active {
         self.record.cost = self.prices.estimate(self.record.dispatch.as_ref(), facts);
         self.record.request_shape = facts.request_shape;
         self.record.wire_request = facts.wire_request;
+        self.record.observed_usage = facts.observed_usage;
         self.record.save(&self.store, self.session)
     }
 }

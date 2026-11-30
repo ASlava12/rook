@@ -13,6 +13,21 @@ pub struct TraceContext {
     pub parent_span_id: Option<String>,
 }
 
+/// Input and output counters seen on a physical response before it failed or
+/// was interrupted. Each field distinguishes an explicit zero from absence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservedUsage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u32>,
+}
+
 impl TraceContext {
     pub fn bounded(trace: &str, span: &str, parent: Option<&str>) -> Option<Self> {
         fn valid(value: &str, bytes: usize) -> bool {
@@ -42,10 +57,11 @@ pub struct RequestTrace {
     evidence: Arc<Mutex<Evidence>>,
 }
 
-#[derive(Debug, Default)]
-struct Evidence {
-    ids: BTreeMap<String, String>,
-    wire_request: Option<WireRequestFacts>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Evidence {
+    pub ids: BTreeMap<String, String>,
+    pub wire_request: Option<WireRequestFacts>,
+    pub observed_usage: Option<ObservedUsage>,
 }
 
 impl RequestTrace {
@@ -96,9 +112,20 @@ impl RequestTrace {
         }
     }
 
-    pub(crate) fn evidence(&self) -> (BTreeMap<String, String>, Option<WireRequestFacts>) {
-        let evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
-        (evidence.ids.clone(), evidence.wire_request)
+    pub(crate) fn observe_usage(&self, reported: ObservedUsage) {
+        if !self.observing || reported == ObservedUsage::default() {
+            return;
+        }
+        let mut evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let current = evidence.observed_usage.get_or_insert_default();
+        current.input_tokens = reported.input_tokens.or(current.input_tokens);
+        current.output_tokens = reported.output_tokens.or(current.output_tokens);
+        current.cache_read_tokens = reported.cache_read_tokens.or(current.cache_read_tokens);
+        current.cache_write_tokens = reported.cache_write_tokens.or(current.cache_write_tokens);
+    }
+
+    pub(crate) fn evidence(&self) -> Evidence {
+        self.evidence.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -120,7 +147,7 @@ mod tests {
         }
         assert_eq!(headers.len(), 5);
         trace.response(&headers, None);
-        assert_eq!(trace.evidence().0.len(), 4);
+        assert_eq!(trace.evidence().ids.len(), 4);
         let edge = "a".repeat(128);
         let overflow = "a".repeat(129);
         assert_eq!(edge.len(), 128);

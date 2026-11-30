@@ -320,6 +320,7 @@ impl Provider for Google {
         let asked_to_read = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
+        let trace = request.trace;
 
         Ok(Box::pin(async_stream::try_stream! {
             let mut bytes = response.bytes_stream();
@@ -368,6 +369,12 @@ impl Provider for Google {
                     if let Some(m) = wire.model_version {
                         model = m;
                     }
+                    trace.observe_usage(crate::ObservedUsage {
+                        input_tokens: wire.usage.prompt_token_count,
+                        output_tokens: wire.usage.candidates_token_count,
+                        cache_read_tokens: wire.usage.cached_content_token_count,
+                        ..Default::default()
+                    });
                     if let Some(input) = wire.usage.prompt_token_count {
                         input_reported = true;
                         usage.input_tokens = input;

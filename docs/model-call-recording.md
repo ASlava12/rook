@@ -76,6 +76,12 @@ can have wire facts without any response. If there is no ending or the adapter
 never prepared an HTTP body, wire facts are unavailable. Older records omit
 these fields. The wire record describes Rook's side of the HTTP handoff.
 
+A failed, incomplete or interrupted attempt can carry `observed_usage` in
+its ending. Diagnostics and model-call previews show the latest received value
+for each counter. Omitted counters stay absent and an explicit zero is shown.
+These observations describe partial evidence. Completion, billing and dataset
+eligibility still depend on the attempt's existing terminal evidence.
+
 `dataset` emits **one physical call per example** in
 `rook-canonical-visible-pair-v1` format. Each example retains the exact captured
 system/messages/tool schemas, request settings, physical dispatch, event/object
