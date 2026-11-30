@@ -101,13 +101,20 @@ async fn named_sse_error_preserves_multiline_provider_details_and_ends_the_strea
 
 #[tokio::test]
 async fn unnamed_sse_error_envelope_uses_the_provider_status() {
-    let url =
-        serve(vec!["data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n"], Duration::ZERO, false)
-            .await;
-    let mut stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
-    assert!(
-        matches!(stream.next().await, Some(Err(LlmError::Status { status: 429, body, .. })) if body.contains("slow down"))
-    );
+    for ending in ["\n\n", "\r\n", ""] {
+        let url = serve(
+            vec!["data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}", ending],
+            Duration::from_millis(5),
+            false,
+        )
+        .await;
+        let mut stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
+        assert!(
+            matches!(stream.next().await, Some(Err(LlmError::Status { status: 429, body, .. })) if body.contains("slow down")),
+            "SSE ending {ending:?}"
+        );
+        assert!(stream.next().await.is_none());
+    }
 }
 
 #[tokio::test]

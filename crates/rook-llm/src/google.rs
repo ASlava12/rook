@@ -414,7 +414,7 @@ impl Provider for Google {
                 }
             }
 
-            if finish.is_none() && let Some(error) = frames.trailing_error() { Err(error)?; }
+            if let Some(error) = frames.trailing_error() { Err(error)?; }
             yield Delta::ResponseMetadata { usage_reported: input_reported && output_reported, completion_confirmed: finish.is_some() };
             yield Delta::Done {
                 stop_reason: stop_reason(finish.as_deref(), calls > 0),

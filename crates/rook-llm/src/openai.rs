@@ -395,7 +395,15 @@ impl Provider for OpenAiCompatible {
                 }
             }
 
-            if !completion_confirmed && let Some(error) = frames.trailing_error() { Err(error)?; }
+            if !completion_confirmed {
+                if let Some(error) = frames.trailing_error() { Err(error)?; }
+                // Some compatible servers close immediately after [DONE].
+                // Only the literal terminal marker can finish a pending frame.
+                completion_confirmed = frames.trailing_frame().is_some_and(|frame| {
+                    let (event, data) = crate::sse_event(frame);
+                    matches!(event, "" | "message") && data.trim() == "[DONE]"
+                });
+            }
             let had_tools = !tools.is_empty();
             for call in tools.drain()? {
                 yield Delta::ToolCall(call);

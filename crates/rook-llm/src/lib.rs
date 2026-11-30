@@ -216,16 +216,30 @@ impl Frames {
         done
     }
 
+    /// Bytes left at clean EOF can contain a protocol-specific terminal marker.
+    pub(crate) fn trailing_frame(&self) -> Option<&str> {
+        self.partial.is_empty().then_some(self.text.as_str())
+    }
+
     /// Some gateways return an ordinary JSON error or close before the final
-    /// SSE separator. At EOF accept their error without admitting a reply.
+    /// SSE separator. Recover errors at EOF without yielding partial JSON.
     pub(crate) fn trailing_error(&self) -> Option<LlmError> {
-        let body = self.text.trim();
-        if body.starts_with('{') {
-            let value: serde_json::Value = serde_json::from_str(body).ok()?;
-            return value.get("error").filter(|error| !error.is_null()).map(|_| provider_error(&value));
-        }
-        let (event, data) = sse_event(body);
-        (event == "error").then(|| provider_error_payload(&data))
+        let body = self.text.trim_start();
+        let value: serde_json::Value = if body.starts_with('{') {
+            serde_json::from_str(body).ok()?
+        } else {
+            let (event, data) = sse_event(&self.text);
+            if event == "error" {
+                return Some(provider_error_payload(&data));
+            }
+            if !data.trim_start().starts_with('{') {
+                return None;
+            }
+            serde_json::from_str(&data).ok()?
+        };
+        (value.get("error").is_some_and(|error| !error.is_null())
+            || value.get("type").and_then(serde_json::Value::as_str) == Some("error"))
+        .then(|| provider_error(&value))
     }
 }
 

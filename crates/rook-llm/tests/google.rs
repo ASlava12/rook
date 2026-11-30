@@ -205,13 +205,16 @@ async fn the_listing_strips_the_prefix_every_name_carries() {
 /// Frames as the SSE transport delivers them: each is a whole response object
 /// carrying the next slice, not a diff of one.
 async fn serve_sse(frames: &'static [&'static str]) -> String {
+    serve_sse_body(frames.iter().map(|f| format!("data: {f}\n\n")).collect()).await
+}
+
+async fn serve_sse_body(body: String) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut scratch = vec![0u8; 65536];
         let _ = socket.read(&mut scratch).await;
-        let body: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
             body.len()
@@ -220,6 +223,24 @@ async fn serve_sse(frames: &'static [&'static str]) -> String {
         let _ = socket.write_all(body.as_bytes()).await;
     });
     format!("http://{addr}/v1beta")
+}
+
+#[tokio::test]
+async fn an_error_at_eof_is_reported_even_after_a_candidate_finish_reason() {
+    use futures_util::StreamExt;
+    use rook_llm::{Delta, LlmError};
+
+    let url = serve_sse_body(concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        "data: {\"error\":{\"code\":503,\"message\":\"upstream unavailable\"}}",
+    ).into()).await;
+    let mut stream = provider(url).stream(Request::new(vec![Message::user("go")])).await.unwrap();
+    assert!(matches!(stream.next().await, Some(Ok(Delta::Text(text))) if text == "partial"));
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(LlmError::Status { status: 503, body, .. })) if body.contains("upstream unavailable")
+    ));
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]

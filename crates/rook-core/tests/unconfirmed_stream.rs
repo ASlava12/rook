@@ -8,7 +8,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Clone, Copy)]
 enum Mode {
     UnconfirmedTool,
+    PartialDoneAtEof,
     ConfirmedTool,
+    ToolDoneAtEof,
     UnconfirmedText,
     UnconfirmedClassifier,
     UnconfirmedRepair,
@@ -75,7 +77,14 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                 if matches!(mode, Mode::UnconfirmedFinal) {
                     choice["delta"]["content"] = serde_json::json!("");
                 }
-                if matches!(mode, Mode::UnconfirmedTool | Mode::ConfirmedTool | Mode::UnconfirmedFinal) {
+                if matches!(
+                    mode,
+                    Mode::UnconfirmedTool
+                        | Mode::PartialDoneAtEof
+                        | Mode::ConfirmedTool
+                        | Mode::ToolDoneAtEof
+                        | Mode::UnconfirmedFinal
+                ) {
                     choice["delta"]["tool_calls"] = serde_json::json!([{
                     "index":0,"id":"unconfirmed-call","type":"function","function":{
                         "name":"write_file","arguments":"{\"path\":\"must-not-exist.txt\",\"content\":\"controlled effect\"}"}}]);
@@ -104,13 +113,17 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                         });
                 }
                 let chunk = serde_json::json!({"model":"fixture","choices":[choice],"usage":{"prompt_tokens":11,"completion_tokens":7}});
-                // Clean HTTP EOF, complete JSON arguments, but no terminal SSE
-                // evidence in the negative case. The positive case deliberately
-                // has finish_reason without [DONE], which is sufficient.
+                // Keep the tool arguments identical across the confirmation
+                // cases. Only the terminal evidence changes.
                 if matches!(mode, Mode::WrongBody) {
                     ("application/json", chunk.to_string())
                 } else {
-                    ("text/event-stream", format!("data: {chunk}\n\n"))
+                    let suffix = match mode {
+                        Mode::ToolDoneAtEof => "data: [DONE]",
+                        Mode::PartialDoneAtEof => "data: [DONE",
+                        _ => "",
+                    };
+                    ("text/event-stream", format!("data: {chunk}\n\n{suffix}"))
                 }
             } else if streaming {
                 let mut chunk = serde_json::json!({"model":"fixture","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}});
@@ -158,11 +171,20 @@ fn engine(home: &std::path::Path, workspace: &std::path::Path) -> Rook {
 
 #[tokio::test]
 async fn complete_tool_arguments_without_terminal_evidence_cannot_write_a_file() {
+    unconfirmed_tool_call(Mode::UnconfirmedTool).await;
+}
+
+#[tokio::test]
+async fn a_truncated_done_sentinel_cannot_confirm_a_file_write() {
+    unconfirmed_tool_call(Mode::PartialDoneAtEof).await;
+}
+
+async fn unconfirmed_tool_call(mode: Mode) {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let rook = engine(home.path(), workspace.path());
     let session = rook.start_session("unconfirmed generation").unwrap();
-    let (url, requests) = endpoint(Mode::UnconfirmedTool).await;
+    let (url, requests) = endpoint(mode).await;
     let provider = rook_llm::openai::OpenAiCompatible::new(
         "fixture",
         "fixture",
@@ -255,11 +277,20 @@ async fn an_unconfirmed_signed_assistant_envelope_cannot_survive_for_replay() {
 
 #[tokio::test]
 async fn an_explicit_finish_reason_still_admits_the_file_write_without_done_sentinel() {
+    confirmed_tool_call(Mode::ConfirmedTool).await;
+}
+
+#[tokio::test]
+async fn a_done_sentinel_at_clean_eof_confirms_the_buffered_file_write() {
+    confirmed_tool_call(Mode::ToolDoneAtEof).await;
+}
+
+async fn confirmed_tool_call(mode: Mode) {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let rook = engine(home.path(), workspace.path());
     let session = rook.start_session("confirmed generation").unwrap();
-    let (url, _) = endpoint(Mode::ConfirmedTool).await;
+    let (url, _) = endpoint(mode).await;
     let provider = rook_llm::openai::OpenAiCompatible::new(
         "fixture",
         "fixture",

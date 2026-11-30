@@ -460,6 +460,26 @@ async fn pre_content_stream_refusal_waits_for_server_advice_and_records_each_phy
 }
 
 #[tokio::test]
+async fn an_unterminated_error_keeps_its_details_and_a_bare_done_keeps_the_terminal_response_requirement() {
+    for ending in [r#"data: {"type":"error","code":503,"message":"gateway shutdown"}"#, "data: [DONE]"] {
+        let body =
+            format!("{}{ending}", frame(json!({"type":"response.output_text.delta","delta":"partial"})));
+        let (url, _) = serve(vec![Reply { status: 200, body, stream: true, fragment: 9 }]).await;
+        let mut stream = provider(url).stream(Request::new(vec![Message::user("answer")])).await.unwrap();
+        assert!(matches!(stream.next().await, Some(Ok(Delta::Text(text))) if text == "partial"));
+        let error = stream.next().await.unwrap().unwrap_err();
+        if ending.contains("[DONE]") {
+            assert!(error.to_string().contains("before a terminal response"));
+        } else {
+            assert!(
+                matches!(error, rook_llm::LlmError::Status { status: 503, body, .. } if body.contains("gateway shutdown"))
+            );
+        }
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[tokio::test]
 async fn streamed_retry_advice_never_repeats_partial_content_or_terminal_refusals() {
     let cases = [
         ("server_error", frame(json!({"type":"response.output_text.delta","delta":"kept text"}))),
