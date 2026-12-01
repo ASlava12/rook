@@ -62,7 +62,9 @@ def main():
     (evidence / "web-workspace.log").write_text(browser, encoding="utf-8")
     profile = Path(os.environ["RUNNER_TEMP"]) / "rook-release-test-profile"
     profile.mkdir()
-    runtime_env.update(ROOK_HOME=str(profile), ROOK_CONFIG_DIR=str(profile), ROOK_TEST_BIN_DIR=str(binaries))
+    # Each CLI fixture creates its own configuration under its selected home.
+    runtime_env.pop("ROOK_CONFIG_DIR", None)
+    runtime_env.update(ROOK_HOME=str(profile), ROOK_TEST_BIN_DIR=str(binaries))
     for test in (
         "remote_agents::two_owned_daemons_exchange_agent_tasks_and_live_messages_and_keep_receipts_after_restart",
         "unicode_history_search_keeps_original_coordinates_locally_and_through_the_daemon",
