@@ -811,12 +811,29 @@ context_window = 65536
 }
 
 #[tokio::test]
-async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias() {
+async fn ollama_budgets_from_the_initial_window_then_the_loaded_latest_alias() {
+    for (configured, explicit, first, loaded, later_configured, after_unload) in [
+        (Some(12288), Some(65536), 12288, 4096, Some(3072), 3072),
+        (None, None, 4096, 16384, None, 16384),
+        (None, Some(8192), 8192, 6144, None, 6144),
+    ] {
+        check_ollama_windows(configured, explicit, first, loaded, later_configured, after_unload).await;
+    }
+}
+
+async fn check_ollama_windows(
+    configured: Option<usize>,
+    explicit: Option<usize>,
+    first: usize,
+    loaded: usize,
+    later_configured: Option<usize>,
+    after_unload: usize,
+) {
     use rook_core::agent::{AgentLoop, Progress};
     use std::time::Duration;
 
-    let settings = |window| {
-        reply(json!({"parameters":format!("num_ctx {window}"),"capabilities":["tools"],
+    let settings = |window: Option<usize>| {
+        reply(json!({"parameters":window.map(|tokens| format!("num_ctx {tokens}")),"capabilities":["tools"],
         "model_info":{"general.architecture":"llama","llama.context_length":131072}}))
     };
     let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
@@ -824,13 +841,13 @@ async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias
     }]},"finish_reason":"tool_calls"}]});
     let (url, seen, task) = server(vec![
         reply(json!({"models":[{"name":"other:latest","context_length":512}]})),
-        settings(12288),
+        settings(configured),
         Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") },
         reply(json!({"models":[{"name":"other:latest","context_length":512},
-            {"name":"chosen:latest","context_length":4096}]})),
+            {"name":"chosen:latest","context_length":loaded}]})),
         chat_stream("Read and reported."),
         reply(json!({"models":[]})),
-        settings(3072),
+        settings(later_configured),
     ])
     .await;
     let mut config = configuration(&url, "openai", "chosen");
@@ -842,7 +859,7 @@ async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias
     config.model_catalog.cache_enabled = false;
     let model = config.models.get_mut("desk").unwrap();
     model.metadata_api = rook_llm::MetadataApi::Ollama;
-    model.context_window = Some(65536);
+    model.context_window = explicit;
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("fixture.txt"), b"OLLAMA_TOOL_EVIDENCE").unwrap();
@@ -877,17 +894,17 @@ async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias
             assert!(requests[index]["head"].as_str().unwrap().starts_with("GET /api/ps "));
         }
         assert!(requests[1]["head"].as_str().unwrap().starts_with("POST /api/show "));
-        for (index, window) in [(2, 12288), (4, 4096)] {
+        for (index, window) in [(2, first), (4, loaded)] {
             let body = &requests[index]["body"];
             let cap = body["max_tokens"].as_u64().unwrap() as usize;
             assert!(cap < window);
-            assert!(budgets.contains(&(window - cap, window)));
+            assert!(budgets.contains(&(window - cap, window)), "request {index}: {budgets:?}");
             assert!(body["messages"].to_string().contains("Read fixture.txt and report it."));
         }
         assert!(requests[4]["body"]["messages"].to_string().contains("OLLAMA_TOOL_EVIDENCE"));
     }
     assert_eq!(result.unwrap().reply, "Read and reported.");
-    assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(3072));
+    assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(after_unload));
     {
         let requests = seen.lock().unwrap();
         assert_eq!(requests.len(), 7);

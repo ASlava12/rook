@@ -145,6 +145,13 @@ impl Observed {
             // An unloaded model can return with a smaller Modelfile default.
             return Ok(Some(self.known_context_window().map_or(window, |known| known.min(window))));
         }
+        if let Ok(Some(LocalContext::Estimated(window))) = observed {
+            // An estimate only fills the gap before an operator setting or
+            // a confirmed allocation can supply the request budget.
+            return Ok(Some(
+                self.known_context_window().unwrap_or_else(|| window.min(self.inner.context_window())),
+            ));
+        }
         if retained {
             return Ok(self.known_context_window());
         }

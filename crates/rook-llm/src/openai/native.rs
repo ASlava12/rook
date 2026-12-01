@@ -227,6 +227,8 @@ struct Show {
     details: Option<Details>,
     #[serde(default)]
     model_info: serde_json::Value,
+    #[serde(default)]
+    remote_host: Option<String>,
 }
 #[derive(Deserialize)]
 struct Thinking {
@@ -235,6 +237,12 @@ struct Thinking {
 }
 
 impl Show {
+    fn architectural_window(&self) -> Option<usize> {
+        let architecture = self.model_info.get("general.architecture")?.as_str()?;
+        let value = self.model_info.get(format!("{architecture}.context_length"))?.as_u64()?;
+        usize::try_from(value).ok().filter(|window| *window > 0)
+    }
+
     fn configured_window(&self) -> Option<usize> {
         self.parameters
             .as_deref()
@@ -262,6 +270,7 @@ async fn show_info(provider: &OpenAiCompatible, id: &str, budget: &mut catalog::
 async fn show(provider: &OpenAiCompatible, model: &mut ModelInfo, budget: &mut catalog::Budget) -> bool {
     let Ok(info) = show_info(provider, &model.id, budget).await else { return false };
     let configured = info.configured_window();
+    model.max_context_window = info.architectural_window();
     if let Some(capabilities) = info.capabilities {
         let has = |name: &str| capabilities.iter().any(|value| value == name);
         model.capabilities.tools = Some(has("tools"));
@@ -283,14 +292,6 @@ async fn show(provider: &OpenAiCompatible, model: &mut ModelInfo, budget: &mut c
     }
     model.quantization =
         info.details.and_then(|details| details.quantization_level).or(model.quantization.take());
-    model.max_context_window = info
-        .model_info
-        .get("general.architecture")
-        .and_then(|arch| arch.as_str())
-        .and_then(|arch| info.model_info.get(format!("{arch}.context_length")))
-        .and_then(|v| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|window| *window > 0);
     // A Modelfile's num_ctx is an actual configured default; the GGUF maximum
     // above is only a capacity. A running instance, read below, takes priority.
     model.context_window = configured.or(model.context_window);
@@ -345,7 +346,23 @@ pub(super) async fn ollama_context(
         return running.map(|_| None);
     }
     match show_info(provider, &provider.model, &mut budget).await {
-        Ok(info) => Ok(info.configured_window().map(LocalContext::Configured)),
+        Ok(info) => {
+            if let Some(window) = info.configured_window() {
+                return Ok(Some(LocalContext::Configured(window)));
+            }
+            let cloud = provider.model.ends_with(":cloud")
+                || info.remote_host.as_deref().is_some_and(|host| !host.is_empty())
+                || reqwest::Url::parse(&provider.config.base_url)
+                    .is_ok_and(|url| url.host_str() == Some("ollama.com"));
+            // Before allocation, use Ollama's smallest documented automatic
+            // default, capped by the model's architecture when available.
+            if running.is_ok() && !cloud {
+                return Ok(info
+                    .architectural_window()
+                    .map(|window| LocalContext::Estimated(window.min(4096))));
+            }
+            Ok(None)
+        }
         Err(error @ LlmError::Status { status: 401 | 403, .. }) => Err(error),
         Err(error) => Err(running.err().unwrap_or(error)),
     }

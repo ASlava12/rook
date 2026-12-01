@@ -12,6 +12,8 @@ use crate::{Effort, LlmError, Result};
 pub enum LocalContext {
     Loaded(usize),
     Configured(usize),
+    /// An initial planning value before the server allocates the model.
+    Estimated(usize),
 }
 
 /// Optional native metadata beside the generation API. Auto recognizes the

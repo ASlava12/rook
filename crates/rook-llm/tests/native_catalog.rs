@@ -237,6 +237,33 @@ async fn shorthand_default_is_an_assumption_and_context_discovery_accepts_ollama
 }
 
 #[tokio::test]
+async fn ollama_uses_a_cold_estimate_only_for_a_local_model_with_metadata() {
+    let details =
+        |trained| json!({"model_info":{"general.architecture":"llama","llama.context_length":trained}});
+    let mut remote = details(131072);
+    remote["remote_host"] = json!("https://ollama.com");
+    for (name, running, show, expected) in [
+        ("one", json!({"models":[]}), details(131072), Some(4096)),
+        ("one", json!({"models":[]}), details(2048), Some(2048)),
+        ("one", json!({}), details(131072), None),
+        ("one", json!({"models":[]}), json!({}), None),
+        ("one", json!({"models":[]}), remote, None),
+        ("one:cloud", json!({"models":[]}), details(131072), None),
+    ] {
+        let (url, task) = server(vec![(200, running), (200, show)]).await;
+        let observed = provider(&url, MetadataApi::Ollama, name)
+            .discover_context_window(Default::default())
+            .await
+            .unwrap();
+        assert_eq!(observed, expected);
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET /gateway/api/ps "));
+        assert!(requests[1].starts_with("POST /gateway/api/show "));
+    }
+}
+
+#[tokio::test]
 async fn ollama_context_probe_preserves_authorization_failures() {
     for (running_status, expected_status) in [(401, 401), (404, 403)] {
         let mut replies = vec![(running_status, json!({"error":"running model list unavailable"}))];

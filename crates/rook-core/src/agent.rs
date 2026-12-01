@@ -689,6 +689,7 @@ pub struct AgentLoop<'a> {
     by: Option<std::time::Instant>,
     pub effort: rook_llm::Effort,
     budget: ContextBudget,
+    unconfirmed_live_window: bool,
     /// Sub-agents started so far, shared with every child so one that delegates
     /// again is charged to the turn that began it rather than being handed a
     /// fresh allowance at each level.
@@ -871,6 +872,7 @@ impl<'a> AgentLoop<'a> {
             by: None,
             effort: rook.config.agent.effort(),
             budget,
+            unconfirmed_live_window: false,
             spawned: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             mailboxes: messaging::Mailboxes::new(&rook.config.agent),
             mailbox_parent: None,
@@ -1293,6 +1295,7 @@ impl<'a> AgentLoop<'a> {
         prompt: &str,
         mut on_progress: F,
     ) -> Result<TurnOutcome> {
+        self.unconfirmed_live_window = false;
         let loaded_recipe_skill = self.begin_turn(prompt, &mut on_progress).await?;
         self.init_tool_cycles()?;
         let (mut messages, mut source_manifest) = self.request_messages(prompt)?;
@@ -1420,6 +1423,7 @@ impl<'a> AgentLoop<'a> {
             }
 
             if self.apply_phase_route(&messages, &mut on_progress)? {
+                self.unconfirmed_live_window = false;
                 input_overhead = 0;
                 worth_compacting = true;
                 checked_window = false;
@@ -1720,6 +1724,7 @@ impl<'a> AgentLoop<'a> {
                 // nobody chose, which is what a wrong guess used to do.
                 Err(CoreError::Llm(e)) if rook_llm::retry::names_the_context(&e) && !shrunk => {
                     shrunk = true;
+                    self.unconfirmed_live_window = false;
                     // Catalog metadata cannot undo the smaller budget for this route's retry.
                     checked_window = true;
                     let assumed = self.budget.window;

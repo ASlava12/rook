@@ -1156,16 +1156,19 @@ minimum once all report a context. An instance alias uses its own context.
 Rook reads the loaded window at the start of each LM Studio, Ollama or
 configured llama.cpp turn and before the next model request after tool execution,
 including the final response at the step limit. Later checks can tighten the
-current turn's budget. A fresh
-allocation still respects a context limit learned from an earlier refusal on
-the same route or fallback group. For llama.cpp, Rook uses the reported slot
-window in `meta.n_ctx` from `/v1/models`. While the model is unloaded, its
-reported trained context can lower the initial assumption. For Ollama,
+current turn's budget. A fresh allocation still respects a context limit
+learned from an earlier refusal on the same route or fallback group. For
+llama.cpp, Rook uses the reported slot window in `meta.n_ctx` from `/v1/models`.
+While the model is unloaded, its reported trained context can lower the
+initial assumption. For Ollama,
 the budget check reads `/api/ps` directly. If the selected model is absent or
 the running list is unavailable, the selected model's Modelfile `num_ctx` from
-`/api/show` supplies the default when available. Rook caches the last confirmed
-allocation independently of the catalog, with its own observation time and
-expiry. When probes overlap, Rook uses their start order so a
+`/api/show` supplies the default when available. For a known unloaded local
+model without `num_ctx` or an explicit context setting, Rook starts with an
+estimate of at most 4,096 tokens. The first confirmed allocation can replace
+that estimate during the same turn. Rook caches the last confirmed allocation
+independently of the catalog, with its own observation time and expiry. When
+probes overlap, Rook uses their start order so a
 delayed reply cannot replace a newer confirmed window. If a probe cannot
 confirm the window or the cache is busy, Rook can still use the latest
 confirmed window already published for the route. At the shared fallback

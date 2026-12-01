@@ -123,6 +123,10 @@ impl Provider for OpenAiCompatible {
             return Ok(self.probe_local_context(limits).await?.map(|observation| {
                 let window = match observation {
                     crate::LocalContext::Loaded(window) | crate::LocalContext::Configured(window) => window,
+                    crate::LocalContext::Estimated(window) => {
+                        let assumed = self.context_window();
+                        return if self.context_is_explicit() { assumed } else { window.min(assumed) };
+                    }
                 };
                 if self.context_is_explicit() { window.min(self.context_window()) } else { window }
             }));

@@ -190,7 +190,11 @@ impl<'a> AgentLoop<'a> {
     /// an assumption that turns out too large is answered by the refusal.
     pub(super) async fn ask_the_window(&mut self) {
         let window = if self.provider.live_context_window() {
-            self.rook.live_window_to_budget(self.provider.as_ref(), self.budget.window).await
+            let window = self.rook.live_window_to_budget(self.provider.as_ref(), self.budget.window).await;
+            self.unconfirmed_live_window = window < self.budget.window
+                && self.provider.known_context_window().is_none()
+                && self.rook.learned_window(self.provider.as_ref()).is_none();
+            window
         } else if self.rook.config.agent.context_window.is_some()
             || self.provider.context_is_explicit()
             || self.depth > 0
@@ -214,13 +218,15 @@ impl<'a> AgentLoop<'a> {
             crate::compaction_policy::budget(&self.rook.config, self.provider.configured_source(), window);
     }
 
-    /// Tools can outlast the allocation checked at turn entry. A new observation
-    /// can tighten the current budget while preserving an earlier refusal limit.
-    pub(super) async fn refresh_live_ceiling(&self) -> usize {
-        self.rook
-            .live_window_to_budget(self.provider.as_ref(), self.budget.window)
-            .await
-            .min(self.budget.window)
+    /// A confirmed allocation can replace a lower initial estimate once.
+    /// Subsequent observations and earlier refusals still constrain this turn.
+    pub(super) async fn refresh_live_ceiling(&mut self) -> usize {
+        let window = self.rook.live_window_to_budget(self.provider.as_ref(), self.budget.window).await;
+        if self.provider.known_context_window().is_some() && std::mem::take(&mut self.unconfirmed_live_window)
+        {
+            return window;
+        }
+        window.min(self.budget.window)
     }
 
     pub(super) async fn refresh_live_budget(&mut self) -> bool {
