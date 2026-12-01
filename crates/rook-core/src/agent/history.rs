@@ -1,7 +1,8 @@
 //! Session replay, interrupted tool calls and conversation gaps.
 
-use super::AgentLoop;
+use super::{AgentLoop, LOAD_SKILL};
 use crate::error::Result;
+use crate::provider_history::Batch;
 use rook_llm::{Message, Role};
 use rook_store::EventKind;
 
@@ -63,9 +64,40 @@ pub(super) fn reasoning_identity(
     format!("rook:reasoning:v1:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn close_open_call(messages: &mut Vec<Message>, open: &mut Option<String>) {
-    if let Some(id) = open.take() {
-        messages.push(Message::tool_result(id, "no result was recorded: the turn did not finish"));
+struct OpenCall {
+    id: String,
+    name: String,
+    auxiliary: Vec<Message>,
+}
+
+impl OpenCall {
+    fn finish(self, messages: &mut Vec<Message>, result: Option<Message>) {
+        messages.push(result.unwrap_or_else(|| {
+            Message::tool_result(self.id, "no result was recorded: the turn did not finish")
+        }));
+        messages.extend(self.auxiliary);
+    }
+}
+
+fn close_open_call(messages: &mut Vec<Message>, open: &mut Option<OpenCall>) {
+    if let Some(call) = open.take() {
+        call.finish(messages, None);
+    }
+}
+
+fn push_source(
+    messages: &mut Vec<Message>,
+    batch: &mut Option<Batch>,
+    open: &mut Option<OpenCall>,
+    source: Message,
+) {
+    // Providers expect complete tool exchanges before the next user-shaped source.
+    if let Some(batch) = batch {
+        batch.auxiliary.push(source);
+    } else if let Some(call) = open {
+        call.auxiliary.push(source);
+    } else {
+        messages.push(source);
     }
 }
 
@@ -186,8 +218,9 @@ fn replay_inner(
         messages.push(prompt);
         required_prompt = None;
     }
-    let mut open_call: Option<String> = None;
-    let mut batch: Option<crate::provider_history::Batch> = None;
+    let mut open_call = None;
+    let mut batch: Option<Batch> = None;
+    let mut loaded_skill_result = None;
     // What the model was working out, carried into the message it led to
     // rather than as one of its own: two assistant messages in a row are
     // not a conversation any dialect accepts.
@@ -235,7 +268,7 @@ fn replay_inner(
                 old.finish(&mut messages);
             }
             let message = crate::provider_history::load(rook, &event)?;
-            batch = Some(crate::provider_history::Batch::new(event.seq, &message));
+            batch = Some(Batch::new(event.seq, &message));
             messages.push(message);
             thought = None;
             continue;
@@ -314,31 +347,22 @@ fn replay_inner(
         };
         if let Some(gap) = gap_before(last_at, event.record.ts) {
             let message = Message::user(format!("[{gap} later]"));
-            if let Some(batch) = &mut batch {
-                batch.auxiliary.push(message);
-            } else {
-                messages.push(message);
-            }
+            push_source(&mut messages, &mut batch, &mut open_call, message);
         }
         last_at = event.record.ts;
 
         match event.record.kind {
             EventKind::Note if event.record.label == super::messaging::LABEL => {
-                close_open_call(&mut messages, &mut open_call);
                 let message = Message::user(super::messaging::replay(&body));
-                if let Some(batch) = &mut batch {
-                    batch.auxiliary.push(message);
-                } else {
-                    messages.push(message);
-                }
+                push_source(&mut messages, &mut batch, &mut open_call, message);
             }
             EventKind::Note if event.record.label == crate::inbound::SOURCE => {
-                close_open_call(&mut messages, &mut open_call);
-                messages.push(Message::user(crate::inbound::replay_source(&body)));
+                let message = Message::user(crate::inbound::replay_source(&body));
+                push_source(&mut messages, &mut batch, &mut open_call, message);
             }
             EventKind::Note if event.record.label == crate::branches::SUMMARY_LABEL => {
-                close_open_call(&mut messages, &mut open_call);
-                messages.push(Message::user(crate::branches::replay_summary(&body)?));
+                let message = Message::user(crate::branches::replay_summary(&body)?);
+                push_source(&mut messages, &mut batch, &mut open_call, message);
             }
             EventKind::UserMessage => {
                 if required_prompt == Some(event.seq) && body_readable {
@@ -365,14 +389,23 @@ fn replay_inner(
                 if body_readable && let Some(sources) = sources.as_deref_mut() {
                     sources.add_loaded_skill(&event.record.label, &body);
                 }
-                let message = Message::user(body);
-                if let Some(batch) = &mut batch {
-                    batch.auxiliary.push(message);
+                if let Some(batch) = &mut batch
+                    && let Some(id) = batch.selected(LOAD_SKILL)
+                {
+                    batch.result(Message::tool_result(id, body));
+                    loaded_skill_result = Some(event.record.body);
+                } else if open_call.as_ref().is_some_and(|call| call.name == LOAD_SKILL)
+                    && let Some(call) = open_call.take()
+                {
+                    let result = Message::tool_result(&call.id, body);
+                    call.finish(&mut messages, Some(result));
+                    loaded_skill_result = Some(event.record.body);
                 } else {
-                    messages.push(message);
+                    push_source(&mut messages, &mut batch, &mut open_call, Message::user(body));
                 }
             }
             EventKind::ToolCall => {
+                loaded_skill_result = None;
                 if batch.as_ref().is_some_and(|batch| batch.selected(&event.record.label).is_some()) {
                     continue;
                 }
@@ -399,9 +432,14 @@ fn replay_inner(
                     // it did not sign, and these are text from the log.
                     reasoning: Vec::new(),
                 });
-                open_call = Some(id);
+                open_call = Some(OpenCall { id, name: event.record.label, auxiliary: Vec::new() });
             }
             EventKind::ToolResult => {
+                // The journal retains the same skill body for transcript links.
+                // Replay has already attached the revalidated source to its call.
+                if event.record.label == LOAD_SKILL && loaded_skill_result.take() == Some(event.record.body) {
+                    continue;
+                }
                 if let Some(batch) = &mut batch
                     && let Some(id) = batch.selected(&event.record.label)
                 {
@@ -416,14 +454,14 @@ fn replay_inner(
                 // A result with no preceding call would make the message
                 // list invalid for the provider, so drop it rather than
                 // send something that will be rejected.
-                if let Some(id) = open_call.take() {
+                if let Some(call) = open_call.take() {
                     let mut message =
-                        Message::tool_result(id, crate::results::render(rook, &event, &body, pruned));
+                        Message::tool_result(&call.id, crate::results::render(rook, &event, &body, pruned));
                     if !pruned.is_some_and(|seq| event.seq <= seq) {
                         crate::tool_images::for_request(rook, &event, &mut message)?;
                     }
                     let has_images = !message.images.is_empty();
-                    messages.push(message);
+                    call.finish(&mut messages, Some(message));
                     if has_images {
                         crate::tool_images::bound(&mut messages);
                     }

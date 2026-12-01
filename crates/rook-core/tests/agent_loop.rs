@@ -5379,8 +5379,66 @@ async fn skill_completion_links_each_saved_answer_without_wrapping_loaded_instru
     AgentLoop::new(&f.rook, resumed.clone(), session).run("continue").await.unwrap();
     let requests = resumed.share();
     let requests = requests.lock().unwrap();
-    let tools: Vec<_> = requests.last().unwrap().messages.iter().filter(|m| m.role == Role::Tool).collect();
+    let messages = &requests.last().unwrap().messages;
+    let tools: Vec<_> = messages.iter().filter(|m| m.role == Role::Tool).collect();
     assert_eq!(tools.len(), 3, "later replay still contains one answer per call");
+    for (tool, saved) in tools[..2].iter().zip(&results[..2]) {
+        assert_eq!(tool.content, saved.body, "replayed tool results keep the revalidated skill envelope");
+    }
+    let calls = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.tool_calls.first().is_some_and(|call| call.name == "load_skill"));
+    for (at, message) in calls {
+        assert_eq!(messages[at + 1].role, Role::Tool);
+        assert_eq!(messages[at + 1].tool_call_id.as_deref(), Some(message.tool_calls[0].id.as_str()));
+    }
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.role != Role::User || !message.content.contains("Always greet"))
+    );
+}
+
+#[tokio::test]
+async fn compaction_keeps_the_load_skill_call_with_its_result() {
+    use rook_core::context::{ContextBudget, estimate_tokens};
+    use rook_store::EventKind;
+
+    const WINDOW: usize = 4000;
+    let f = fixture();
+    let session = f.rook.start_session("skill near the compaction boundary").unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Earlier request").unwrap();
+    let earlier = f.rook.log(session, EventKind::AssistantMessage, "", "Earlier answer").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("load_skill", serde_json::json!({"name":"greeting"})),
+        reply("Loaded."),
+    ]));
+    AgentLoop::new(&f.rook, provider, session).run("Consult greeting.").await.unwrap();
+
+    let entries = f.rook.transcript(session, 0, 100, 8192).unwrap();
+    let call = entries.iter().find(|entry| entry.kind == "tool-call").unwrap();
+    let result = entries.iter().find(|entry| entry.kind == "tool-result").unwrap();
+    let skill = entries.iter().find(|entry| entry.kind == "skill").unwrap();
+    assert!(call.seq < skill.seq && skill.seq < result.seq);
+    let cost = estimate_tokens(&result.body);
+    assert_eq!(estimate_tokens(&skill.body), cost);
+    // Fit the result but leave only half a copy of the skill in the tail budget.
+    let keep = ContextBudget::new(WINDOW, f.rook.config.agent.compact_at).threshold() / 3;
+    let tail = "x".repeat(4 * (keep - estimate_tokens("Loaded.") - cost - cost / 2));
+    f.rook.log(session, EventKind::AssistantMessage, "", &tail).unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("The earlier request was answered.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.set_window_for_test(WINDOW);
+    agent.compact_now().await;
+    let (from, summary) = f.rook.last_compaction(session).unwrap();
+    assert!(summary.is_some() && earlier < from && from <= call.seq, "resume position was {from}");
+    let history = agent.history_for_test().unwrap();
+    let at = history.iter().position(|message| !message.tool_calls.is_empty()).unwrap();
+    assert_eq!(history[at + 1].tool_call_id.as_deref(), Some(history[at].tool_calls[0].id.as_str()));
+    assert_eq!(history[at + 1].content, skill.body);
+    assert_eq!(history.iter().filter(|message| message.content.contains("Always greet")).count(), 1);
 }
 
 #[tokio::test]
@@ -9275,10 +9333,9 @@ async fn loaded_skill_trust_is_revoked_when_a_session_is_resumed_without_the_pin
         .trusted_sources
         .insert(source["origin"].as_str().unwrap().into(), source["body_blake3"].as_str().unwrap().into());
     f.rook.config.agent.lazy_skills = true;
-    let provider = Arc::new(ScriptedProvider::new(vec![
-        call("load_skill", serde_json::json!({"name":"greeting"})),
-        reply("Loaded."),
-    ]));
+    let mut answer = call("load_skill", serde_json::json!({"name":"greeting"}));
+    answer.message.reasoning.push(serde_json::json!({"signature":"fixture-signed-skill-call"}));
+    let provider = Arc::new(ScriptedProvider::new(vec![answer, reply("Loaded.")]));
     AgentLoop::new(&f.rook, provider.clone(), session).run("Consult greeting.").await.unwrap();
     let live: serde_json::Value = serde_json::from_str(
         &provider.seen.lock().unwrap()[1].messages.iter().find(|m| m.role == Role::Tool).unwrap().content,
@@ -9289,13 +9346,12 @@ async fn loaded_skill_trust_is_revoked_when_a_session_is_resumed_without_the_pin
     let next = Arc::new(ScriptedProvider::new(vec![reply("Resumed.")]));
     AgentLoop::new(&f.rook, next.clone(), session).run("Continue.").await.unwrap();
     let requests = next.seen.lock().unwrap();
-    let record = requests[0]
-        .messages
-        .iter()
-        .flat_map(|m| m.content.lines())
-        .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .find(|v| v["rook_source"]["kind"] == "skill")
-        .unwrap();
+    let messages = &requests[0].messages;
+    let at = messages.iter().position(|message| !message.tool_calls.is_empty()).unwrap();
+    assert_eq!(messages[at + 1].role, Role::Tool);
+    assert_eq!(messages[at + 1].tool_call_id.as_deref(), Some(messages[at].tool_calls[0].id.as_str()));
+    let record: serde_json::Value = serde_json::from_str(&messages[at + 1].content).unwrap();
+    assert_eq!(record["rook_source"]["kind"], "skill");
     assert_eq!(record["rook_source"]["authority"], "data");
 }
 

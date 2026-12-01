@@ -352,15 +352,7 @@ impl<'a> AgentLoop<'a> {
         }) {
             split = split.min(unseen);
         }
-        // A retained result must keep its call and the companion image event
-        // between them. Replay cannot attach either to an orphaned result.
-        if split < entries.len()
-            && entries[split].kind == "tool-result"
-            && split > 0
-            && entries[split - 1].kind == "tool-call"
-        {
-            split -= 1;
-        }
+        split = keep_tool_exchange(&entries, split);
         if let Some(retained) = entries.get(split)
             && let Some(start) = crate::provider_history::batch_start(&events, retained.seq)
         {
@@ -691,6 +683,30 @@ struct Compacted {
 
 // A failed new summary does not invalidate an already committed one. Carry a
 // bounded prefix/suffix rather than nesting fallbacks without limit on retry.
+fn keep_tool_exchange(entries: &[crate::TranscriptEntry], split: usize) -> usize {
+    let boundary = |entry: &crate::TranscriptEntry| {
+        matches!(entry.kind.as_str(), "user" | "assistant" | "reasoning" | "tool-call" | "tool-result")
+            || (entry.kind == "note" && entry.label == crate::provider_history::LABEL)
+    };
+    let Some(at) = entries[..split].iter().rposition(boundary) else { return split };
+    let call = &entries[at];
+    if call.kind != "tool-call" {
+        return split;
+    }
+    // A skill event and other source notes can sit between the call and its
+    // durable result. Keep the whole exchange when the cut falls there.
+    let skill = |entry: &crate::TranscriptEntry| entry.kind == "skill" && call.label == super::LOAD_SKILL;
+    if entries[split..]
+        .iter()
+        .find(|entry| boundary(entry) || skill(entry))
+        .is_some_and(|result| skill(result) || (result.kind == "tool-result" && result.label == call.label))
+    {
+        at
+    } else {
+        split
+    }
+}
+
 fn fallback_summary(previous: Option<&str>, warning: &str, usable_tokens: usize, max_bytes: usize) -> String {
     let Some(previous) = previous else { return warning.to_owned() };
     let budget = (usable_tokens / 4).min(max_bytes.clamp(1024, 1024 * 1024) / 8);
