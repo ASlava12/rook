@@ -6334,6 +6334,10 @@ async fn compaction_keeps_file_requests_and_prior_decisions_when_the_next_summar
         Arc::new(ScriptedProvider::new(vec![
             call("read_file", serde_json::json!({"path":"input.txt"})),
             call("write_file", serde_json::json!({"path":"output.txt", "content":"saved"})),
+            call(
+                "edit_file",
+                serde_json::json!({"path":"output.txt", "edits":[{"old":"absent","new":"changed"}]}),
+            ),
             call("read_file", serde_json::json!({"path":"missing.txt"})),
             reply("requests finished"),
         ])),
@@ -6359,6 +6363,7 @@ async fn compaction_keeps_file_requests_and_prior_decisions_when_the_next_summar
     append_history();
     let provider =
         Arc::new(ScriptedProvider::new(vec![reply("Keep compatibility with the existing parser.")]));
+    let seen_summary = provider.share();
     let mut compacting = AgentLoop::new(&f.rook, provider, session);
     compacting.set_window_for_test(4000);
     compacting.compact_now().await;
@@ -6372,6 +6377,35 @@ async fn compaction_keeps_file_requests_and_prior_decisions_when_the_next_summar
         );
     }
     assert!(first_summary.contains("may have failed or been refused"));
+    let file_requests = |summary: &str| {
+        summary
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|value| value["requests"].is_array())
+            .unwrap_or_else(|| panic!("missing file request ledger: {summary}"))
+    };
+    let records = file_requests(&first_summary);
+    for (tool, path, failed) in [
+        ("read_file", "input.txt", false),
+        ("read_file", "missing.txt", true),
+        ("write_file", "output.txt", false),
+        ("edit_file", "output.txt", true),
+    ] {
+        let call = records["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|call| call["tool"] == tool && call["path"] == path)
+            .unwrap();
+        let result = call["dispatch"]["result_seq"].as_u64().unwrap_or_else(|| panic!("{call}"));
+        assert!(result > call["seq"].as_u64().unwrap());
+        assert_eq!(call["dispatch"]["failed"], failed);
+    }
+    {
+        let summarizer = seen_summary.lock().unwrap();
+        assert!(summarizer[0].messages[0].content.contains("Put failed requests under Open"));
+        assert!(summarizer[0].messages[1].content.contains(r#"\"failed\":true"#));
+    }
     append_history();
     let mut failing = AgentLoop::new(&f.rook, Arc::new(NoSummaries(ScriptedProvider::new(vec![]))), session);
     failing.set_window_for_test(4000);
@@ -6383,6 +6417,7 @@ async fn compaction_keeps_file_requests_and_prior_decisions_when_the_next_summar
     assert!(summary.contains("could not be summarised") && summary.contains("session show"));
     assert_eq!(summary.matches("Saved file requests").count(), 1, "the ledger is not recursively embedded");
     assert!(summary.contains("input.txt") && summary.contains("missing.txt"));
+    assert_eq!(file_requests(&summary), records, "status receipts survive a failed summary");
 
     // The ordinary next-turn replay, shared by all frontends, sees this state.
     let next = ScriptedProvider::new(vec![reply("continuing")]);
