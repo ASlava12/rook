@@ -703,6 +703,7 @@ pub struct AgentLoop<'a> {
     /// writing a skill, and delegating to an agent that can write — are ways
     /// round the very restriction.
     checking: bool,
+    checker_evidence: Option<checks::GoalEvidence>,
     review_only: bool,
 }
 
@@ -875,6 +876,7 @@ impl<'a> AgentLoop<'a> {
             mailbox_parent: None,
             remote_tasks: Default::default(),
             checking: false,
+            checker_evidence: None,
             review_only: false,
         }
     }
@@ -1294,6 +1296,7 @@ impl<'a> AgentLoop<'a> {
         let loaded_recipe_skill = self.begin_turn(prompt, &mut on_progress).await?;
         self.init_tool_cycles()?;
         let (mut messages, mut source_manifest) = self.request_messages(prompt)?;
+        let mut saved_checker_evidence = None;
         let mut outcome = TurnOutcome {
             steps: 0,
             stopped: "end_turn".into(),
@@ -1540,6 +1543,44 @@ impl<'a> AgentLoop<'a> {
             if compacted {
                 worth_compacting = used < used_before_compaction;
             }
+            // Fit optional parent evidence after budgeting the checker's own
+            // history so new tool results can take priority on the next step.
+            let mut request_sources = source_manifest.clone();
+            let used = if let Some(evidence) = &self.checker_evidence {
+                if let Some((fitted, source)) = evidence.fit(
+                    &messages,
+                    native_tools,
+                    usable.saturating_sub(fixed),
+                    measure(&request.messages),
+                ) {
+                    if saved_checker_evidence.as_ref() != Some(&source) {
+                        self.rook.log(self.session, EventKind::Note, checks::EVIDENCE_LABEL, &source)?;
+                    }
+                    request_sources.add(
+                        "checker_evidence",
+                        "parent turn",
+                        "session log",
+                        "included",
+                        crate::context::estimate_tokens(&source),
+                        None,
+                    );
+                    saved_checker_evidence = Some(source);
+                    request = fitted;
+                    measure(&request.messages).saturating_add(fixed)
+                } else {
+                    request_sources.add(
+                        "checker_evidence",
+                        "parent turn",
+                        "session log",
+                        "omitted",
+                        0,
+                        Some(false),
+                    );
+                    used
+                }
+            } else {
+                used
+            };
             on_progress(Progress::Context { used, size: self.budget.window });
             // The default reserve guides compaction. If the remaining prompt fits,
             // spend only the actual space left for output.
@@ -1602,7 +1643,7 @@ impl<'a> AgentLoop<'a> {
                 used,
                 specs,
                 self.tools.mcp_catalog_summary(),
-                source_manifest.clone(),
+                request_sources,
             );
             catalog.messages = Some(message_counts);
             let mut body = serde_json::to_string(&catalog)?;
@@ -2538,6 +2579,7 @@ pub fn note_is_for_a_person(label: &str) -> bool {
             | crate::model_route::AUX_LABEL
             | crate::model_attempt::LABEL
             | crate::model_delegation::LABEL
+            | checks::EVIDENCE_LABEL
             | "compaction usage"
             | "branch summary usage"
     )

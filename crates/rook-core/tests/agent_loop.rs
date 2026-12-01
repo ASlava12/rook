@@ -21,11 +21,12 @@ use rook_store::Store;
 struct ScriptedProvider {
     script: Mutex<Vec<Response>>,
     seen: Arc<Mutex<Vec<Request>>>,
+    window: usize,
 }
 
 impl ScriptedProvider {
     fn new(script: Vec<Response>) -> Self {
-        Self { script: Mutex::new(script), seen: Arc::new(Mutex::new(Vec::new())) }
+        Self { script: Mutex::new(script), seen: Arc::new(Mutex::new(Vec::new())), window: 16_000 }
     }
 
     /// Handle on what the provider was asked, readable after it is boxed away.
@@ -40,7 +41,7 @@ impl Provider for ScriptedProvider {
         "scripted/test"
     }
     fn context_window(&self) -> usize {
-        16_000
+        self.window
     }
     async fn complete(&self, request: Request) -> rook_llm::Result<Response> {
         if let Some(answer) = completion_answer(&request) {
@@ -9013,6 +9014,78 @@ async fn local_doc_version_omitted_still_allows_a_truthfully_named_cached_neighb
         handed.contains("docs/redis-persistence/6.2"),
         "The actual cached version remains explicit:\n{handed}"
     );
+}
+
+#[tokio::test]
+async fn long_goal_evidence_fits_the_checkers_actual_request() {
+    const WINDOW: usize = 4096;
+    for native_tools in [true, false] {
+        let mut config = Config::default();
+        config.agent.context_window = Some(WINDOW);
+        config.agent.native_tools = native_tools;
+        let f = fixture_with(config);
+        let session = f.rook.start_session("bounded goal verification").unwrap();
+        std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+        let mut produced = AgentLoop::new(
+            &f.rook,
+            Arc::new(ScriptedProvider::new(vec![reply("Proposed answer: 8443")])),
+            session,
+        )
+        .run("Read the port in config.rs. Leave the file unchanged.")
+        .await
+        .unwrap();
+        for i in 0..32 {
+            f.rook
+                .log(
+                    session,
+                    rook_store::EventKind::AssistantMessage,
+                    "",
+                    &format!("old evidence {i} {}", "data ".repeat(310)),
+                )
+                .unwrap();
+        }
+        let read = if native_tools {
+            call("read_file", serde_json::json!({"path":"config.rs"}))
+        } else {
+            reply(r#"{"tool":"read_file","arguments":{"path":"config.rs"}}"#)
+        };
+        let mut provider = ScriptedProvider::new(vec![read, reply("The file says 8443.\nVERDICT: holds")]);
+        provider.window = WINDOW;
+        let seen = provider.share();
+        let mut checker = AgentLoop::new(&f.rook, Arc::new(provider), session);
+        let (report, verdict) = checker
+            .verify_work("Read the port in config.rs. Leave the file unchanged.", &mut produced, &mut |_| {})
+            .await;
+        let seen = seen.lock().unwrap();
+        let summaries =
+            seen.iter().filter(|request| request.messages[0].content.contains("You are compacting")).count();
+        assert_eq!(
+            verdict.as_deref(),
+            Some("holds"),
+            "{report}, native tools {native_tools}, {} requests including {summaries} summaries",
+            seen.len()
+        );
+        assert_eq!(summaries, 0, "optional evidence should give way before compacting");
+        assert_eq!(seen.len(), 2, "one read and one verdict");
+        assert!(
+            seen[1].messages.iter().any(|message| message.content.contains("pub const PORT: u16 = 8443;")),
+            "the verifier's own file read must reach the next model request"
+        );
+        let request = &seen[0];
+        let prompt = &request.messages.last().unwrap().content;
+        assert!(prompt.contains("Leave the file unchanged."));
+        assert!(prompt.contains("Proposed answer: 8443"));
+        assert!(prompt.contains("session_recall"));
+        assert!(prompt.contains("elided") || prompt.contains("omitted"));
+        let messages: usize = request
+            .messages
+            .iter()
+            .map(|message| rook_core::context::estimate_tokens(&message.content) + 4)
+            .sum();
+        let tools =
+            if native_tools { serde_json::to_vec(&request.tools).unwrap().len().div_ceil(4) } else { 0 };
+        assert!(messages + tools + request.max_output_tokens as usize <= WINDOW);
+    }
 }
 
 #[tokio::test]

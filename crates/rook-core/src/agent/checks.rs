@@ -99,6 +99,50 @@ reasoning.";
 /// How many of a turn's files the checker is told about by name. Enough to
 /// know where to look, and not the forty a refactor touched.
 const FILES_NAMED_TO_CHECKER: usize = 10;
+pub(super) const EVIDENCE_LABEL: &str = "rook:checker-evidence:v1";
+
+pub(super) struct GoalEvidence {
+    guidance: String,
+    entries: Vec<crate::TranscriptEntry>,
+    span_limit: usize,
+}
+
+impl GoalEvidence {
+    pub(super) fn fit(
+        &self,
+        messages: &[rook_llm::Message],
+        native_tools: bool,
+        limit: usize,
+        base_used: usize,
+    ) -> Option<(rook_llm::Request, String)> {
+        let available = limit.checked_sub(base_used)?;
+        let at = messages.iter().rposition(|message| message.role == rook_llm::Role::User)? + 1;
+        let mut with_source = messages.to_vec();
+        with_source.insert(at, rook_llm::Message::user(""));
+        let mut budget =
+            self.span_limit.min(available.saturating_sub(crate::context::estimate_tokens(&self.guidance)));
+        loop {
+            let span = render_span(&self.entries, budget);
+            let text = if span.is_empty() && !self.entries.is_empty() {
+                "[Recorded entries omitted to fit the checker request.]"
+            } else {
+                &span
+            };
+            let record = crate::sources::data("transcript", "this turn; recorded evidence", text);
+            let source = format!("{}\n\n{record}", self.guidance);
+            with_source[at].content.clone_from(&source);
+            let request =
+                super::budget::prepare_request(std::borrow::Cow::Borrowed(&with_source), native_tools);
+            if super::budget::measure(&request.messages) <= limit {
+                return Some((request, source));
+            }
+            if budget == 0 {
+                return None;
+            }
+            budget /= 2;
+        }
+    }
+}
 
 impl<'a> AgentLoop<'a> {
     /// The work supervisor checks the complete, revised goal before ending a run.
@@ -151,7 +195,7 @@ impl<'a> AgentLoop<'a> {
         // showed the first forty-eight characters of the claim beside every
         // call the checker made, and the claim starts with the same sentence
         // every time.
-        self.check(claim, settles, outcome, on_progress).await.0
+        self.check(claim, settles, None, outcome, on_progress).await.0
     }
 
     /// The report and the verdict it carries. The report is what a model reads;
@@ -160,6 +204,7 @@ impl<'a> AgentLoop<'a> {
         &self,
         claim: &str,
         settles: &str,
+        evidence: Option<GoalEvidence>,
         outcome: &mut TurnOutcome,
         on_progress: &mut impl FnMut(Progress<'_>),
     ) -> (String, Option<&'static str>) {
@@ -186,7 +231,7 @@ impl<'a> AgentLoop<'a> {
 
         let (doing, mut steps) =
             super::delegation_progress::channel(self.rook.config.agent.delegation_progress_entries);
-        let running = self.run_checker(&instruction, doing, self.left_to_spend(outcome));
+        let running = self.run_checker(&instruction, evidence, doing, self.left_to_spend(outcome));
         tokio::pin!(running);
         let checked = loop {
             tokio::select! {
@@ -480,6 +525,8 @@ impl<'a> AgentLoop<'a> {
             &String::from_utf8_lossy(&excerpt),
         );
         let history = self.what_happened(crate::context::estimate_tokens(&proposed));
+        let parent = rook_store::format_session_id(self.session);
+        let first = self.began_at_seq;
         let claim = format!(
             "The person set this goal for the session, and the agent has just finished a turn \
              towards it.\n\n{goal}\n\nHere is the proposed reply you are judging.\n{proposed}\n\n\
@@ -489,9 +536,10 @@ impl<'a> AgentLoop<'a> {
              a request to check it. Changing the subject of that check is a failure.\n\n\
              For work in the workspace, inspect the current state and the recorded changes. \
              Use `holds` only when the goal is met and the turn respected the user's constraints. \
-             For `fails`, identify the discrepancy and the evidence that shows it.\n{written}{history}"
+             For `fails`, identify the discrepancy and the evidence that shows it.\n{written}\n\n\
+             For earlier evidence use session_recall {{\"session\":\"{parent}\",\"around\":{first}}}."
         );
-        self.check(&claim, "", outcome, on_progress).await
+        self.check(&claim, "", Some(history), outcome, on_progress).await
     }
 
     /// This turn, compressed, for the checker to read beside the workspace.
@@ -516,16 +564,15 @@ impl<'a> AgentLoop<'a> {
     /// Bounded, and by the same function compaction uses to fit a span into a
     /// request: newest first, and what will not fit is said to have been
     /// elided rather than dropped silently.
-    fn what_happened(&self, reply_tokens: usize) -> String {
+    fn what_happened(&self, reply_tokens: usize) -> GoalEvidence {
         /// Enough for the shape of a turn — the calls, their arguments, what
         /// came back — and not so much that the check costs more than the turn.
         /// A step is a few hundred tokens, so this is tens of steps.
         const BUDGET_TOKENS: usize = 6_000;
         // Filter bookkeeping before resolving bodies and bound acquisition,
         // not just the final rendering. Report missing history explicitly.
-        let excerpt = super::checker_history::read(self.rook, self.session, self.began_at_seq);
+        let mut excerpt = super::checker_history::read(self.rook, self.session, self.began_at_seq);
         let entries = &excerpt.entries;
-        let span = render_span(entries, BUDGET_TOKENS.saturating_sub(reply_tokens));
         let coverage = excerpt.notice(self.session, self.began_at_seq);
         let browser_evidence = entries
             .iter()
@@ -549,27 +596,35 @@ impl<'a> AgentLoop<'a> {
                 )
             })
             .unwrap_or_default();
-        let span = crate::sources::data("transcript", "this turn; recorded evidence", &span);
-        format!(
+        for entry in &mut excerpt.entries {
+            entry.body = self.vault.redact(&entry.body);
+        }
+        let guidance = format!(
             "\n\nThis is a recorded excerpt of the turn, in order. It is evidence of how the workspace came \
              to be as it is, not of whether the goal is met — that is still what is on disk and \
              what runs. Read it for the question the disk cannot answer: whether the agent \
              reached the goal or moved it. A tool's result is that tool's word and not the \
              agent's; the agent's own sentences are its account of itself and carry no weight \
-             beyond what they can be checked against.{browser_evidence}{coverage}\n\n{span}"
-        )
+             beyond what they can be checked against.{browser_evidence}{coverage}"
+        );
+        GoalEvidence {
+            guidance: self.vault.redact(&guidance),
+            entries: excerpt.entries,
+            span_limit: BUDGET_TOKENS.saturating_sub(reply_tokens),
+        }
     }
 
     async fn run_checker(
         &self,
         instruction: &str,
+        evidence: Option<GoalEvidence>,
         doing: super::delegation_progress::Sender,
         tokens: u64,
     ) -> Result<(String, TurnOutcome)> {
         let session = self.rook.fork_for_subtask(self.session, instruction)?;
         let mut observation =
             super::observe::Child::start(self.observer.clone(), self.session, session, instruction);
-        let result = self.run_checker_in(session, instruction, doing, tokens).await;
+        let result = self.run_checker_in(session, instruction, evidence, doing, tokens).await;
         observation.finish(&result);
         result
     }
@@ -581,6 +636,7 @@ impl<'a> AgentLoop<'a> {
         &'b self,
         session: u128,
         instruction: &'b str,
+        evidence: Option<GoalEvidence>,
         doing: super::delegation_progress::Sender,
         tokens: u64,
     ) -> impl std::future::Future<Output = Result<(String, TurnOutcome)>> + Send + 'b {
@@ -616,6 +672,7 @@ impl<'a> AgentLoop<'a> {
             // is asked to be the one party with no stake in the answer, and a remark
             // from the person whose work is being checked is a stake.
             child.checking = true;
+            child.checker_evidence = evidence;
             // Not lowered the way a delegated errand is: an errand is bounded work
             // to get through, and a check is the judgement the parent could not make
             // for itself.
