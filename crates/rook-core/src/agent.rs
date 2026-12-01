@@ -1667,7 +1667,10 @@ impl<'a> AgentLoop<'a> {
                          than the {assumed} assumed — budgeting {smaller} and summarising to fit. \
                          `[agent] context_window` sets it outright."
                     );
-                    self.rook.log(self.session, EventKind::Note, "window", &said).ok();
+                    let refusal = rook_llm::truncate(&self.vault.redact(&e.to_string()), 8192);
+                    self.rook
+                        .log(self.session, EventKind::Note, "window", &format!("{said}\n{refusal}"))
+                        .ok();
                     self.report(Reported::Open(said));
                     outcome.compactions += 1;
                     self.compact(Some(self.began_at_seq), tool_tokens).await;

@@ -7746,6 +7746,9 @@ async fn a_window_the_endpoint_refuses_is_summarised_to_fit_rather_than_fatal() 
     assert!(outcome.compactions >= 1, "and summarised to fit rather than sending the same thing");
     let said = outcome.open_questions.join("\n");
     assert!(said.contains("context_window"), "it says what to set: {said}");
+    let transcript = f.rook.transcript(session, 0, 100, 8_192).unwrap();
+    let window = transcript.iter().find(|entry| entry.label == "window").unwrap();
+    assert!(window.body.contains("maximum context length is 8192 tokens"), "{}", window.body);
 }
 
 /// And the smaller window is the engine's, not the turn's: a loop is built per

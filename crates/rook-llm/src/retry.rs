@@ -55,6 +55,7 @@ fn jittered_wait(floor: Duration, sample: u32) -> Duration {
 /// for its upstream's 400, and the same wrong request was then sent four times
 /// with a backoff between them before the message that named it arrived.
 fn worth_asking_again(error: &LlmError) -> bool {
+    let error = error.terminal_cause();
     if let LlmError::IncompleteResponse { retryable, .. } = error {
         return *retryable;
     }
@@ -294,6 +295,39 @@ struct RequestRecovery {
     credit: bool,
     output_for_request: bool,
     output_for_model: bool,
+    earlier: Vec<String>,
+}
+
+impl RequestRecovery {
+    fn reason(error: &LlmError) -> String {
+        crate::truncate(&error.to_string(), 2048)
+    }
+
+    fn remember(&mut self, error: &LlmError) {
+        let reason = Self::reason(error);
+        if self.earlier.contains(&reason) {
+            return;
+        }
+        // Keep the original refusal and the most recent distinct reasons.
+        if self.earlier.len() == 3 {
+            self.earlier.remove(1);
+        }
+        self.earlier.push(reason);
+    }
+
+    fn failed(&mut self, error: LlmError) -> LlmError {
+        if self.earlier.is_empty() {
+            return error;
+        }
+        let mut earlier = std::mem::take(&mut self.earlier);
+        let terminal = Self::reason(&error);
+        earlier.retain(|reason| *reason != terminal);
+        if earlier.is_empty() {
+            error
+        } else {
+            LlmError::RetryFailed { error: Box::new(error), earlier: earlier.join("\n  ") }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -376,6 +410,7 @@ impl Retrying {
         request: &mut Request,
         recovery: &mut RequestRecovery,
     ) -> bool {
+        let error = error.terminal_cause();
         if let Some(limit) = reported_output_limit(error, request.max_output_tokens) {
             let retried = match limit {
                 OutputLimit::ForRequest(_) => &mut recovery.output_for_request,
@@ -433,6 +468,7 @@ impl Retrying {
         if attempt >= ATTEMPTS {
             return false;
         }
+        let error = error.terminal_cause();
         let doubling = FIRST_WAIT * 2u32.pow(attempt.saturating_sub(1));
         let floor = match error {
             LlmError::Status { retry_after: Some(asked), .. } => doubling.max(*asked),
@@ -597,10 +633,12 @@ impl Retrying {
                 Err(e)
                     if worth_asking_again(&e) && self.wait_before(attempt, &e, observer.as_deref()).await =>
                 {
-                    attempt += 1
+                    recovery.remember(&e);
+                    attempt += 1;
                 }
-                Err(e) if self.adjust_request(&e, &mut request, &mut recovery) => continue,
-                answer => return answer,
+                Err(e) if self.adjust_request(&e, &mut request, &mut recovery) => recovery.remember(&e),
+                Err(e) => return Err(recovery.failed(e)),
+                Ok(answer) => return Ok(answer),
             }
         }
     }
@@ -621,11 +659,21 @@ impl Retrying {
         Ok(Box::pin(async_stream::try_stream! {
             loop {
                 let mut delivered = false;
+                let mut metadata = Vec::new();
                 let mut refused = None;
                 while let Some(delta) = stream.next().await {
                     match delta {
                         Ok(delta) => {
-                            delivered |= !matches!(delta, crate::Delta::Dispatch(_) | crate::Delta::Effort(_));
+                            if !delivered {
+                                if matches!(delta, crate::Delta::Dispatch(_) | crate::Delta::Effort(_)) {
+                                    metadata.push(delta);
+                                    continue;
+                                }
+                                delivered = true;
+                                for fact in metadata.drain(..) {
+                                    yield fact;
+                                }
+                            }
                             yield delta;
                         }
                         Err(error) => {
@@ -637,7 +685,7 @@ impl Retrying {
                                 refused = Some((error, true));
                                 break;
                             }
-                            Err(error)?;
+                            Err(recovery.failed(error))?;
                         }
                     }
                 }
@@ -647,10 +695,12 @@ impl Retrying {
                 drop(stream);
                 if wait {
                     if !owner.wait_before(attempt, &error, observer.as_deref()).await {
-                        Err(error)?;
+                        Err(recovery.failed(error))?;
+                        break;
                     }
                     attempt += 1;
                 }
+                recovery.remember(&error);
                 stream = owner.open_stream(&mut request, requested, &observer, &mut attempt, &mut recovery).await?;
             }
         }))
@@ -695,10 +745,11 @@ impl Retrying {
                     if worth_asking_again(&e)
                         && self.wait_before(*attempt, &e, observer.as_deref()).await =>
                 {
-                    *attempt += 1
+                    recovery.remember(&e);
+                    *attempt += 1;
                 }
-                Err(e) if self.adjust_request(&e, request, recovery) => continue,
-                answer => return answer,
+                Err(e) if self.adjust_request(&e, request, recovery) => recovery.remember(&e),
+                Err(e) => return Err(recovery.failed(e)),
             }
         }
     }

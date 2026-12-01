@@ -117,6 +117,7 @@ fn note_answering(name: &str) {
 /// and why it has to be: Anthropic sends it as a 400 that every other rule
 /// would read as a request that is wrong.
 fn somewhere_else(error: &LlmError) -> bool {
+    let error = error.terminal_cause();
     match error {
         LlmError::Unreachable { .. } => true,
         // It accepted the connection and then said nothing for the whole

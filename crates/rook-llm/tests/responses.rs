@@ -445,11 +445,12 @@ async fn pre_content_stream_refusal_waits_for_server_advice_and_records_each_phy
         assembler.push(delta).unwrap();
     }
     assert_eq!(assembler.finish().message.content, "answered once");
-    assert_eq!(efforts, 2, "each physical request retains its requested/applied metadata");
+    assert_eq!(efforts, 1, "the logical stream describes the attempt that delivered a response");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert!(seen[1].at.duration_since(seen[0].at) >= Duration::from_secs(2), "server delay was ignored");
     assert_eq!(seen[0].body, seen[1].body, "retry must preserve the accepted request");
+    assert_eq!(seen[0].body["reasoning"]["effort"], "high");
     let ends = log.ends.lock().unwrap();
     assert_eq!(
         ends.iter().map(|e| e.0).collect::<Vec<_>>(),
@@ -549,7 +550,7 @@ async fn http_and_stream_refusals_share_one_four_attempt_ceiling() {
         status: 503,
         stream: false,
         fragment: usize::MAX,
-        body: json!({"error":{"code":"server_error"}}).to_string(),
+        body: json!({"error":{"code":"server_error","message":"opening overload"}}).to_string(),
     };
     let (url, seen) = serve(vec![
         http,
@@ -567,7 +568,10 @@ async fn http_and_stream_refusals_share_one_four_attempt_ceiling() {
             last = Some(error);
         }
     }
-    assert!(matches!(last, Some(rook_llm::LlmError::Status { status: 503, .. })));
+    let error = last.unwrap();
+    assert!(matches!(error.terminal_cause(), rook_llm::LlmError::Status { status: 503, .. }));
+    assert!(error.to_string().contains("opening overload"), "{error}");
+    assert!(error.to_string().contains("try in 99 seconds"), "{error}");
     assert_eq!(seen.lock().unwrap().len(), 4);
     assert_eq!(log.starts.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert_eq!(

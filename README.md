@@ -881,6 +881,9 @@ Streams can retry only before answer content or completion evidence arrives.
 A recoverable SSE error at the start of a stream can advance the configured
 fallback chain just like an HTTP failure. If the request ultimately fails,
 the error includes the earlier route failures and the final provider's reason.
+Retries on a single route retain a short history of distinct failures for the
+final diagnostic. Streaming publishes dispatch and reasoning-effort metadata
+from the attempt that delivered output or completion evidence.
 
 For retryable provider failures, `Retry-After` accepts either integer seconds
 or an HTTP date. Both forms keep the existing 120-second ceiling. Past dates

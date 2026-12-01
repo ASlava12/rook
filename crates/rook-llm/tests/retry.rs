@@ -15,6 +15,7 @@ struct CreditStream {
     seen: Arc<std::sync::Mutex<Vec<u32>>>,
     opening_error: bool,
     partial: bool,
+    fail_after_retry: bool,
 }
 
 #[async_trait::async_trait]
@@ -50,11 +51,19 @@ impl Provider for CreditStream {
             deltas.push(Err(error));
         } else {
             deltas.push(Ok(rook_llm::Delta::Text("answered".into())));
-            deltas.push(Ok(rook_llm::Delta::Done {
-                stop_reason: rook_llm::StopReason::EndTurn,
-                usage: Default::default(),
-                model: "m".into(),
-            }));
+            if self.fail_after_retry {
+                deltas.push(Err(LlmError::Status {
+                    status: 401,
+                    body: "credit retry lost its authorization".into(),
+                    retry_after: None,
+                }));
+            } else {
+                deltas.push(Ok(rook_llm::Delta::Done {
+                    stop_reason: rook_llm::StopReason::EndTurn,
+                    usage: Default::default(),
+                    model: "m".into(),
+                }));
+            }
         }
         Ok(Box::pin(futures_util::stream::iter(deltas)))
     }
@@ -63,21 +72,43 @@ impl Provider for CreditStream {
 #[tokio::test]
 async fn credit_refusals_retry_at_stream_open_or_first_delta_but_never_after_text() {
     use futures_util::StreamExt;
-    for (opening_error, partial) in [(true, false), (false, false), (false, true)] {
+    for (opening_error, partial, fail_after_retry) in
+        [(true, false, false), (false, false, false), (false, true, false), (false, false, true)]
+    {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let provider = Retrying::new(Box::new(CreditStream { seen: seen.clone(), opening_error, partial }));
-        let mut stream = provider.stream(Request::new(Vec::new())).await.unwrap();
+        let provider = Retrying::new(Box::new(CreditStream {
+            seen: seen.clone(),
+            opening_error,
+            partial,
+            fail_after_retry,
+        }));
+        let mut request = Request::new(Vec::new());
+        request.effort = Some(rook_llm::Effort::Low);
+        let mut stream = provider.stream(request).await.unwrap();
         let mut text = String::new();
-        let mut failed = false;
+        let mut effort = 0;
+        let mut dispatch = 0;
+        let mut failure = None;
         while let Some(delta) = stream.next().await {
             match delta {
                 Ok(rook_llm::Delta::Text(value)) => text.push_str(&value),
-                Err(LlmError::Status { status: 402, .. }) => failed = true,
-                Err(error) => panic!("unexpected stream error: {error}"),
+                Ok(rook_llm::Delta::Effort(_)) => effort += 1,
+                Ok(rook_llm::Delta::Dispatch(_)) => dispatch += 1,
+                Err(error) => failure = Some(error),
                 _ => {}
             }
         }
-        assert_eq!(failed, partial);
+        if fail_after_retry {
+            let error = failure.unwrap();
+            assert!(matches!(error.terminal_cause(), LlmError::Status { status: 401, .. }));
+            assert!(error.to_string().contains("can only afford 2048 tokens"), "{error}");
+            assert!(error.to_string().contains("credit retry lost its authorization"), "{error}");
+        } else if partial {
+            assert!(matches!(failure, Some(LlmError::Status { status: 402, .. })));
+        } else {
+            assert!(failure.is_none());
+        }
+        assert_eq!((effort, dispatch), (1, 1), "only the attempt that delivered output is described");
         assert_eq!(text, if partial { "partial" } else { "answered" });
         assert_eq!(*seen.lock().unwrap(), if partial { vec![4096] } else { vec![4096, 1984] });
     }
@@ -111,7 +142,10 @@ async fn a_second_credit_refusal_is_returned_without_another_budget_retry() {
     ])
     .await;
     let error = provider(url).complete(Request::new(Vec::new())).await.unwrap_err();
-    assert!(matches!(error, LlmError::Status { status: 402, .. }));
+    assert!(matches!(error.terminal_cause(), LlmError::Status { status: 402, .. }));
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains("can only afford 2048 tokens"), "{diagnostic}");
+    assert!(diagnostic.contains("can only afford 1500 tokens"), "{diagnostic}");
     assert_eq!(sent.lock().unwrap().len(), 2);
 }
 

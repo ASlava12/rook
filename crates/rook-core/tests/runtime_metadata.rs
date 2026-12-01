@@ -467,8 +467,16 @@ async fn sse_failover_retains_each_error_before_content_and_keeps_partial_respon
             ""
         };
         let refusal = "event: error\ndata: {\"error\":{\"message\":\"primary model failed to load\"}}\n\n";
-        let (primary_url, primary_seen, primary) =
-            server(vec![Reply { status: 200, stream: true, body: format!("{text}{refusal}") }]).await;
+        let mut primary_replies = Vec::new();
+        if !primary_partial {
+            primary_replies.push(Reply {
+                status: 200,
+                stream: true,
+                body: "event: error\ndata: {\"error\":{\"status\":402,\"message\":\"can only afford 2048 tokens\"}}\n\n".into(),
+            });
+        }
+        primary_replies.push(Reply { status: 200, stream: true, body: format!("{text}{refusal}") });
+        let (primary_url, primary_seen, primary) = server(primary_replies).await;
         let backup_error = json!({"error":{"status":413,"message":"backup rejected the context length"}});
         let backup_failure = if backup_partial {
             let text = "data: {\"choices\":[{\"delta\":{\"content\":\"BACKUP PARTIAL\"}}]}\n\n";
@@ -504,7 +512,7 @@ async fn sse_failover_retains_each_error_before_content_and_keeps_partial_respon
         .await
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), primary).await.unwrap().unwrap();
-        assert_eq!(primary_seen.lock().unwrap().len(), 1);
+        assert_eq!(primary_seen.lock().unwrap().len(), if primary_partial { 1 } else { 2 });
         assert!(error.to_string().contains("primary model failed to load"), "{error}");
         if primary_partial {
             assert_eq!(received, "PRIMARY PARTIAL");
@@ -512,6 +520,7 @@ async fn sse_failover_retains_each_error_before_content_and_keeps_partial_respon
             backup.abort();
         } else {
             assert_eq!(received, if backup_partial { "BACKUP PARTIAL" } else { "" });
+            assert!(error.to_string().contains("can only afford 2048 tokens"), "{error}");
             assert!(error.to_string().contains("backup rejected the context length"), "{error}");
             assert!(rook_llm::retry::names_the_context(&error), "{error}");
             tokio::time::timeout(Duration::from_secs(5), backup).await.unwrap().unwrap();

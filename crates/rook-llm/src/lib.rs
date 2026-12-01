@@ -420,15 +420,21 @@ pub enum LlmError {
         error: Box<LlmError>,
         earlier: String,
     },
+    #[error("{error}\nEarlier failed attempts\n  {earlier}")]
+    RetryFailed {
+        #[source]
+        error: Box<LlmError>,
+        earlier: String,
+    },
     #[error("{0}")]
     Other(String),
 }
 
 impl LlmError {
-    /// The error that stopped route selection, for status-based recovery.
+    /// The error that ended the request, for status-based recovery.
     pub fn terminal_cause(&self) -> &Self {
         match self {
-            Self::Failover { error, .. } => error.terminal_cause(),
+            Self::Failover { error, .. } | Self::RetryFailed { error, .. } => error.terminal_cause(),
             other => other,
         }
     }
