@@ -52,7 +52,8 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          # Keep the Intel build out of the ARM runner queue and build it natively.
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
     steps:
       - name: validate rebuild tag
         shell: bash

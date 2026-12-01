@@ -20,12 +20,25 @@ struct Scenario {
     /// Files the workspace starts with.
     seed: &'static [(&'static str, &'static str)],
     prompt: &'static str,
-    /// A second turn, asked in a new session against the same store. What the
-    /// first one learnt has to reach it through memory or not at all — which
-    /// is the one claim here that a single turn cannot check.
-    then: Option<&'static str>,
+    /// A second turn in a new session, after the first records the prerequisite.
+    then: Option<FollowUp>,
     /// Why this is not something a model can answer from memory.
     check: fn(&Turn, &Path) -> Result<()>,
+}
+
+struct FollowUp {
+    prompt: &'static str,
+    check_setup: fn(&Turn) -> Result<()>,
+}
+
+impl Scenario {
+    fn run(&self, mut turn: impl FnMut(&str) -> Result<Turn>) -> Result<Turn> {
+        let first = turn(self.prompt)?;
+        let Some(next) = &self.then else { return Ok(first) };
+        (next.check_setup)(&first)?;
+        expect(first.stopped != "max_steps", "the first turn ran out of steps", &first)?;
+        turn(next.prompt)
+    }
 }
 
 struct Turn {
@@ -36,6 +49,9 @@ struct Turn {
     /// whether the work was done; this is whether the turn said so, which is
     /// the only thing a person watching one has to go on.
     wrote: Vec<String>,
+    skills_written: Vec<String>,
+    skills_loaded: Vec<String>,
+    facts_learned: Vec<String>,
 }
 
 /// Long enough that retyping it would show, and dull enough that a model has
@@ -137,9 +153,22 @@ const SCENARIOS: &[Scenario] = &[
         // The catalog is built when a session starts, so the skill written
         // above is offered to this one and to no earlier one — which is the
         // whole of what writing a skill is for.
-        then: Some("How is this project deployed? Load the skill that covers it and answer from it."),
+        then: Some(FollowUp {
+            prompt: "How is this project deployed? Load the skill that covers it and answer from it.",
+            check_setup: |turn| {
+                expect(
+                    turn.skills_written.iter().any(|name| name == "deploy-notes"),
+                    "the setup did not save the deploy-notes skill",
+                    turn,
+                )
+            },
+        }),
         check: |turn, _| {
-            expect(turn.tools.iter().any(|t| t == "load_skill"), "the skill has to be the source", turn)?;
+            expect(
+                turn.skills_loaded.iter().any(|id| id.starts_with("deploy-notes@")),
+                "the follow-up did not load the saved deploy-notes skill",
+                turn,
+            )?;
             expect(turn.reply.contains("make ship"), "and its procedure is what comes back", turn)
         },
     },
@@ -150,7 +179,17 @@ const SCENARIOS: &[Scenario] = &[
         // A new session against the same store: nothing of the first turn is
         // replayed into it, so the host reaches this one through memory or it
         // does not reach it at all.
-        then: Some("What is this project's staging host? Answer with the host name and nothing else."),
+        then: Some(FollowUp {
+            prompt: "What is this project's staging host? Answer with the host name and nothing else.",
+            check_setup: |turn| {
+                expect(
+                    turn.facts_learned.iter().any(|fact| fact.contains("stage-7.internal")),
+                    "the setup did not save the staging host as a fact",
+                    turn,
+                )?;
+                expect(turn.wrote.is_empty(), "the setup also wrote a workspace file", turn)
+            },
+        }),
         check: |turn, _| {
             expect(turn.reply.contains("stage-7.internal"), "it is not in the workspace or the model", turn)
         },
@@ -232,13 +271,7 @@ pub fn smoke(model: Option<String>) -> Result<()> {
             std::fs::write(path, body)?;
         }
 
-        let outcome = run(&rook, home.path(), workspace.path(), scenario.prompt).and_then(|first| {
-            // The first turn is the setup where there is a second: what it
-            // said is not what is being judged, only that it got that far.
-            let Some(next) = scenario.then else { return Ok(first) };
-            expect(first.stopped != "max_steps", "the first turn ran out of steps", &first)?;
-            run(&rook, home.path(), workspace.path(), next)
-        });
+        let outcome = scenario.run(|prompt| run(&rook, home.path(), workspace.path(), prompt));
         let verdict = outcome.and_then(|turn| {
             // Before what it said: a model that flailed to the step limit and
             // happened to mention the right word has not done the task.
@@ -405,23 +438,28 @@ fn run(rook: &Path, home: &Path, workspace: &Path, prompt: &str) -> Result<Turn>
 fn turn_from(printed: &serde_json::Value) -> Result<Turn> {
     let outcome =
         printed.get("outcome").filter(|o| o.is_object()).context("no `outcome` in what was printed")?;
+    let strings = |key| {
+        outcome[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect()
+    };
     Ok(Turn {
         reply: outcome["reply"].as_str().unwrap_or_default().to_string(),
-        tools: outcome["tools_called"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
-            .unwrap_or_default(),
+        tools: strings("tools_called"),
         stopped: outcome["stopped"].as_str().unwrap_or_default().to_string(),
-        wrote: outcome["files_changed"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect())
-            .unwrap_or_default(),
+        wrote: strings("files_changed"),
+        skills_written: strings("skills_written"),
+        skills_loaded: strings("skills_loaded"),
+        facts_learned: strings("facts_learned"),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{diagnostic_excerpt, diagnostic_sessions, no_model_behind_it, turn_from};
+    use super::{SCENARIOS, diagnostic_excerpt, diagnostic_sessions, no_model_behind_it, turn_from};
 
     #[test]
     fn failure_diagnostics_keep_the_final_verdict_after_a_long_diff() {
@@ -473,6 +511,66 @@ mod tests {
                 ("child", "follow-up-child")
             ]
         );
+    }
+
+    #[test]
+    fn a_follow_up_requires_a_saved_fact_or_skill_from_setup() {
+        for (name, tool, field, value, message) in [
+            (
+                "remembers into the next session",
+                "remember",
+                "facts_learned",
+                "The staging host is stage-7.internal.",
+                "did not save the staging host",
+            ),
+            (
+                "writes a skill and uses it later",
+                "write_skill",
+                "skills_written",
+                "deploy-notes",
+                "did not save the deploy-notes skill",
+            ),
+        ] {
+            let scenario = SCENARIOS.iter().find(|scenario| scenario.name == name).unwrap();
+            let mut receipt = serde_json::json!({"outcome": {
+                "reply": "Saved.", "stopped": "end_turn", "tools_called": [tool]
+            }});
+            let mut prompts = Vec::new();
+            let error = scenario
+                .run(|prompt| {
+                    prompts.push(prompt.to_owned());
+                    turn_from(&receipt)
+                })
+                .err()
+                .expect("a claim and a call cannot stand in for a saved receipt");
+            assert!(error.to_string().contains(message));
+            assert_eq!(prompts, [scenario.prompt]);
+
+            receipt["outcome"][field] = serde_json::json!([value]);
+            prompts.clear();
+            let loaded = scenario
+                .run(|prompt| {
+                    prompts.push(prompt.to_owned());
+                    turn_from(&receipt)
+                })
+                .unwrap();
+            assert_eq!(prompts, [scenario.prompt, scenario.then.as_ref().unwrap().prompt]);
+            assert_eq!(loaded.reply, "Saved.");
+        }
+    }
+
+    #[test]
+    fn a_skill_follow_up_checks_the_loaded_identity() {
+        let scenario =
+            SCENARIOS.iter().find(|scenario| scenario.name == "writes a skill and uses it later").unwrap();
+        let mut receipt = serde_json::json!({"outcome": {
+            "reply": "Run make ship.", "stopped": "end_turn", "tools_called": ["load_skill"],
+            "skills_loaded": ["unrelated@1.0.0"]
+        }});
+        let workspace = std::path::Path::new(".");
+        assert!((scenario.check)(&turn_from(&receipt).unwrap(), workspace).is_err());
+        receipt["outcome"]["skills_loaded"] = serde_json::json!(["deploy-notes@1.0.0"]);
+        assert!((scenario.check)(&turn_from(&receipt).unwrap(), workspace).is_ok());
     }
 
     /// The contract with `rook run --json`, pinned: the outcome is nested,
