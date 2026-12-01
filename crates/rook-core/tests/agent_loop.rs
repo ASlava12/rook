@@ -8079,12 +8079,23 @@ async fn a_cap_set_by_hand_is_the_one_asked_for() {
 /// in an answer but a wrong one.
 #[tokio::test]
 async fn a_file_a_command_wrote_is_named_in_what_the_session_changed() {
-    let f = fixture();
+    let mut f = fixture();
+    f.rook.config.agent.tool_cycle_guard = false;
     let session = f.rook.start_session("commands").unwrap();
     std::fs::write(f.workspace.path().join("config.rs"), "port = 8080\n").unwrap();
-
-    let command =
-        if cfg!(windows) { "echo port = 9000>config.rs" } else { "printf 'port = 9000\\n' > config.rs" };
+    let untouched = f.workspace.path().join("untouched.rs");
+    std::fs::write(&untouched, "// unchanged\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(untouched)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(86_400))
+        .unwrap();
+    let command = if cfg!(windows) {
+        "echo port = 9000>config.rs"
+    } else {
+        "printf 'port = 9000\\n' > config.rs && touch -t 200001010000 config.rs"
+    };
     let script = vec![call("run_command", serde_json::json!({ "command": command })), reply("changed it")];
     let mut agent = AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(script)), session);
     agent.allow_everything_not_denied();
@@ -8098,11 +8109,7 @@ async fn a_file_a_command_wrote_is_named_in_what_the_session_changed() {
 
     let changed = f.rook.changes(session, false).unwrap();
     assert!(changed.watched, "the workspace was small enough to walk");
-    assert!(
-        changed.written_by_commands.iter().any(|p| p == "config.rs"),
-        "the command's file has to be named: {:?}",
-        changed.written_by_commands
-    );
+    assert_eq!(changed.written_by_commands, ["config.rs"]);
     assert_eq!(changed.touched(), 1, "and counted as a file this session changed");
     assert!(changed.files.is_empty(), "with no diff, because nothing holds what it was");
 }
@@ -8123,6 +8130,26 @@ async fn a_command_that_writes_nothing_leaves_nothing_behind() {
     let changed = f.rook.changes(session, false).unwrap();
     assert!(changed.written_by_commands.is_empty(), "{:?}", changed.written_by_commands);
     assert_eq!(changed.touched(), 0);
+}
+
+#[tokio::test]
+async fn a_command_can_run_when_the_workspace_snapshot_is_incomplete() {
+    let f = fixture();
+    let session = f.rook.start_session("large workspace").unwrap();
+    std::fs::File::create(f.workspace.path().join("large.bin"))
+        .unwrap()
+        .set_len(rook_core::CaptureLimits::for_skill().max_file_bytes + 1)
+        .unwrap();
+    let script = vec![
+        call("run_command", serde_json::json!({ "command": "echo observed>output.txt" })),
+        reply("observed"),
+    ];
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(script)), session);
+    agent.allow_everything_not_denied();
+    agent.run("write the output").await.unwrap();
+
+    assert!(f.workspace.path().join("output.txt").is_file());
+    assert!(!f.rook.changes(session, false).unwrap().watched);
 }
 
 /// A tool that says what it touches is checkpointed and diffed, and must not

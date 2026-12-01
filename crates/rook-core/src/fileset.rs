@@ -102,6 +102,7 @@ impl FileSet {
     fn walk(
         root: &Path,
         limits: &CaptureLimits,
+        global_ignores: bool,
         mut identify: impl FnMut(&Path) -> Result<String>,
     ) -> Result<(BTreeMap<String, String>, u64)> {
         let mut files = BTreeMap::new();
@@ -111,7 +112,7 @@ impl FileSet {
         walker
             .hidden(false)
             .git_ignore(limits.respect_ignore_files)
-            .git_global(limits.respect_ignore_files)
+            .git_global(global_ignores && limits.respect_ignore_files)
             .git_exclude(limits.respect_ignore_files)
             .follow_links(false);
 
@@ -164,11 +165,27 @@ impl FileSet {
     /// skill ever offered into the store, most of which nobody installed.
     /// Hashed as it is read, so no file is ever held whole.
     pub fn content_of(root: &Path, limits: &CaptureLimits) -> Result<BTreeMap<String, String>> {
+        Self::hash_paths(root, limits, true)
+    }
+
+    pub(crate) fn command_contents(root: &Path) -> Result<BTreeMap<String, String>> {
+        Self::hash_paths(root, &CaptureLimits::for_skill(), false)
+    }
+
+    fn hash_paths(
+        root: &Path,
+        limits: &CaptureLimits,
+        global_ignores: bool,
+    ) -> Result<BTreeMap<String, String>> {
         use std::io::Read;
+        let boundary = rook_contain::files::RecoveryFiles::open(root, Path::new("."), false)
+            .map_err(|source| CoreError::Io { path: root.to_path_buf(), source })?;
         let mut actual_total = 0u64;
-        Self::walk(root, limits, |path| {
-            let file = std::fs::File::open(path)
-                .map_err(|e| CoreError::Io { path: path.to_path_buf(), source: e })?;
+        Self::walk(root, limits, global_ignores, |path| {
+            let relative = path.strip_prefix(root).map_err(|e| CoreError::Capture(e.to_string()))?;
+            let file = boundary
+                .open_regular(relative)
+                .map_err(|source| CoreError::Io { path: path.to_path_buf(), source })?;
             // Metadata admission alone does not bound a file growing while
             // hashed. The extra byte distinguishes EOF from hitting the cap.
             let allowance = limits.max_file_bytes.min(limits.max_total_bytes.saturating_sub(actual_total));
@@ -198,7 +215,7 @@ impl FileSet {
         limits: &CaptureLimits,
         note: Option<String>,
     ) -> Result<(Self, ObjectId)> {
-        let (files, total) = Self::walk(root, limits, |path| {
+        let (files, total) = Self::walk(root, limits, true, |path| {
             let data =
                 std::fs::read(path).map_err(|e| CoreError::Io { path: path.to_path_buf(), source: e })?;
             Ok(store.put(Kind::FileBlob, &data)?.to_hex())

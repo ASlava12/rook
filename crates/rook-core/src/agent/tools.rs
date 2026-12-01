@@ -679,7 +679,7 @@ impl<'a> AgentLoop<'a> {
         // A command names no paths, so nothing was checkpointed and nothing
         // can be put back. What can be had is the list of what it wrote, and
         // without it a turn that ran `sed -i` reports no files changed at all.
-        let watching = self.watching_a_command(call).then(std::time::SystemTime::now);
+        let watching = self.watch_command(call).await;
         let shell_capture = if call.name == "run_command" {
             if self.rook.config.shell_undo.enabled && self.tool_ctx.terminals.is_some() {
                 return (
@@ -795,7 +795,7 @@ impl<'a> AgentLoop<'a> {
         // A command names no paths, so what it wrote is discovered rather than
         // declared — and is checked the same way.
         let wrote = match watching {
-            Some(since) => self.note_what_was_written(since),
+            Some(watch) => self.note_what_was_written(watch).await,
             None => will_write,
         };
         if !outcome.is_error {

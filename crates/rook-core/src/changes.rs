@@ -57,8 +57,7 @@ pub struct Changes {
     /// and it is the difference between a wrong answer and a partial one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written_by_commands: Vec<String>,
-    /// False when the workspace was too large to walk, so the list above is
-    /// short for a reason that is not "nothing was written".
+    /// Whether command writes could be checked against complete snapshots.
     #[serde(default = "watched_by_default")]
     pub watched: bool,
 }
@@ -92,7 +91,7 @@ impl Changes {
             ));
         }
         if !self.watched {
-            said.push_str(", and the workspace was too large to watch for more");
+            said.push_str(", with incomplete command change detection");
         }
         said
     }

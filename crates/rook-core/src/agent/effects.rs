@@ -1,5 +1,8 @@
 //! Approval, checkpoints, write tracking and post-edit diagnostics.
 
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+
 use super::{AgentLoop, Reported, STANCE, WROTE};
 use crate::hooks::{self};
 use rook_store::EventKind;
@@ -18,6 +21,11 @@ pub(super) enum Shown<'a> {
 /// What [`AgentLoop::checkpoint_before`] hands back: the claim to hold for the
 /// duration of the call, and whatever the model has to be told.
 type ClaimedResult<'a> = std::result::Result<(Option<crate::service::Writing<'a>>, Option<String>), String>;
+
+pub(super) struct CommandWatch {
+    before: Option<BTreeMap<String, String>>,
+    started: SystemTime,
+}
 
 /// The same for the toolbox. `run_command` is deliberately absent — verifying a
 /// claim means running things — so this stops a checker editing the work it is
@@ -200,10 +208,34 @@ impl<'a> AgentLoop<'a> {
             && matches!(tool.risk(&call.arguments), rook_tools::policy::Risk::Execute(_))
     }
 
-    /// Record what the command wrote, or that the workspace was too large to
-    /// tell. Both belong in the log: the second is why the first is empty.
-    pub(super) fn note_what_was_written(&self, since: std::time::SystemTime) -> Vec<std::path::PathBuf> {
-        let (written, whole) = self.rook.written_since(since, &crate::CaptureLimits::for_skill());
+    async fn command_contents(&self) -> Option<BTreeMap<String, String>> {
+        let root = self.rook.workspace.clone();
+        tokio::task::spawn_blocking(move || crate::FileSet::command_contents(&root)).await.ok()?.ok()
+    }
+
+    pub(super) async fn watch_command(&self, call: &rook_llm::ToolCall) -> Option<CommandWatch> {
+        if !self.watching_a_command(call) {
+            return None;
+        }
+        let before = self.command_contents().await;
+        Some(CommandWatch { before, started: SystemTime::now() })
+    }
+
+    /// Compare contents because filesystem timestamps can lag the process clock.
+    /// An incomplete snapshot still permits the bounded timestamp scan.
+    pub(super) async fn note_what_was_written(&self, watch: CommandWatch) -> Vec<std::path::PathBuf> {
+        let (written, whole) = if let Some(before) = watch.before
+            && let Some(after) = self.command_contents().await
+        {
+            let written = after
+                .into_iter()
+                .filter_map(|(path, hash)| (before.get(&path) != Some(&hash)).then_some(path))
+                .collect();
+            (written, true)
+        } else {
+            let (written, _) = self.rook.written_since(watch.started, &crate::CaptureLimits::for_skill());
+            (written, false)
+        };
         if written.is_empty() && whole {
             return Vec::new();
         }

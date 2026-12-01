@@ -157,7 +157,7 @@ export async function renderSessions() {
       right.append(el('ul', {}, byCommand.map(p => el('li', { class: 'sub' }, p))));
     }
     if (changed.watched === false) {
-      right.append(el('p', { class: 'warn' }, 'the workspace was too large to walk, so more may have been written'));
+      right.append(el('p', { class: 'warn' }, 'Command change detection was incomplete. More files may have changed.'));
     }
     const session = state.session;
     right.append(worktreePanel(session, items.filter(s => String(s.parent) === String(session)),

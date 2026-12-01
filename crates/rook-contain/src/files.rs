@@ -64,7 +64,8 @@ impl RecoveryFiles {
         }
     }
 
-    pub fn read(&self, path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
+    /// Open a regular file beneath this boundary without following links.
+    pub fn open_regular(&self, path: &Path) -> io::Result<std::fs::File> {
         relative(path)?;
         let (parent, name) = self.parent(path, false)?;
         let mut options = OpenOptions::new();
@@ -76,7 +77,15 @@ impl RecoveryFiles {
             options.custom_flags(libc::O_NONBLOCK);
         }
         let file = parent.open_with(name, &options)?.into_std();
-        if !file.metadata()?.is_file() || file.metadata()?.len() > maximum as u64 {
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("recovery metadata is not a bounded regular file"));
+        }
+        Ok(file)
+    }
+
+    pub fn read(&self, path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
+        let file = self.open_regular(path)?;
+        if file.metadata()?.len() > maximum as u64 {
             return Err(io::Error::other("recovery metadata is not a bounded regular file"));
         }
         let mut bytes = Vec::new();

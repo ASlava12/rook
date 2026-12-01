@@ -794,7 +794,7 @@ fn show_changes(changes: &rook_core::changes::Changes, json: bool) -> Result<()>
         }
     }
     if !changes.watched {
-        println!("\nthe workspace was too large to walk, so more may have been written");
+        println!("\ncommand change detection was incomplete, so more may have been written");
     }
     println!("\n{}", changes.summary());
     Ok(())
