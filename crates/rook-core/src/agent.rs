@@ -932,12 +932,7 @@ impl<'a> AgentLoop<'a> {
 
         let mut request = prepare_request(Cow::Owned(messages), self.native_tools());
         let window = if self.provider.live_context_window() {
-            self.provider
-                .discover_context_window(self.rook.config.model_catalog.limits)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(self.budget.window)
+            self.rook.live_window_to_budget(self.provider.as_ref(), self.budget.window).await
         } else {
             self.budget.window
         };

@@ -1156,7 +1156,9 @@ LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
 Rook reads the loaded window at the start of each LM Studio or Ollama turn and
 before the next model request after tool execution, including the final response
-at the step limit. Later checks can tighten the current turn's budget. For Ollama,
+at the step limit. Later checks can tighten the current turn's budget. A fresh
+allocation still respects a context limit learned from an earlier refusal on
+the same route or fallback group. For Ollama,
 the budget check reads `/api/ps` directly. If the selected model is absent or
 the running list is unavailable, the selected model's Modelfile `num_ctx` from
 `/api/show` supplies the default when available. Rook caches the last confirmed

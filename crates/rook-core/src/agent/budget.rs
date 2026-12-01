@@ -154,32 +154,27 @@ impl<'a> AgentLoop<'a> {
     /// no models, or lists no window, leaves the assumption where it was, and
     /// an assumption that turns out too large is answered by the refusal.
     pub(super) async fn ask_the_window(&mut self) {
-        let live = self.provider.live_context_window();
-        if !live
-            && (self.rook.config.agent.context_window.is_some()
-                || self.provider.context_is_explicit()
-                || self.depth > 0)
+        let window = if self.provider.live_context_window() {
+            self.rook.live_window_to_budget(self.provider.as_ref(), self.budget.window).await
+        } else if self.rook.config.agent.context_window.is_some()
+            || self.provider.context_is_explicit()
+            || self.depth > 0
         {
             return;
-        }
-        if !live && let Some(window) = self.rook.learned_window(self.provider.as_ref()) {
-            self.budget = crate::compaction_policy::budget(
-                &self.rook.config,
-                self.provider.configured_source(),
-                window,
-            );
-            return;
-        }
-        let Ok(Some(window)) =
+        } else if let Some(window) = self.rook.learned_window(self.provider.as_ref()) {
+            window
+        } else if let Ok(Some(window)) =
             self.provider.discover_context_window(self.rook.config.model_catalog.limits).await
-        else {
+            && window > 0
+        {
+            self.rook.learn_window(self.provider.as_ref(), window)
+        } else {
             return;
         };
-        if window == 0 {
+        if window == self.budget.window {
             return;
         }
-        let window = if live { window } else { self.rook.learn_window(self.provider.as_ref(), window) };
-        tracing::info!("the endpoint holds {window} tokens, not the {} assumed", self.budget.window);
+        tracing::info!(window, previous = self.budget.window, "updated turn context budget");
         self.budget =
             crate::compaction_policy::budget(&self.rook.config, self.provider.configured_source(), window);
     }
@@ -187,13 +182,10 @@ impl<'a> AgentLoop<'a> {
     /// Tools can outlast the allocation checked at turn entry. A new observation
     /// can tighten the current budget while preserving an earlier refusal limit.
     pub(super) async fn refresh_live_ceiling(&self) -> usize {
-        let discovered =
-            self.provider.discover_context_window(self.rook.config.model_catalog.limits).await.ok().flatten();
-        discovered
-            .into_iter()
-            .chain(self.provider.known_context_window())
-            .filter(|window| *window > 0)
-            .fold(self.budget.window, usize::min)
+        self.rook
+            .live_window_to_budget(self.provider.as_ref(), self.budget.window)
+            .await
+            .min(self.budget.window)
     }
 
     /// Limit both automatic and configured generation to the remaining window.

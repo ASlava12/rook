@@ -1270,6 +1270,108 @@ proxy = "direct"
 }
 
 #[tokio::test]
+async fn live_fallback_windows_cannot_exceed_a_previously_learned_refusal() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    let (primary_url, primary_seen, primary) = server(vec![Reply {
+        status: 200,
+        stream: true,
+        body: "event: error\ndata: {\"error\":{\"message\":\"model failed to load\"}}\n\n".into(),
+    }])
+    .await;
+    let loaded = |window| reply(json!({"models":[{"name":"one:latest","context_length":window}]}));
+    let checker = || reply(chat(r#"{"action":"finish"}"#));
+    let (backup_url, backup_seen, backup) = server(vec![
+        loaded(6144),
+        chat_stream("Small allocation."),
+        checker(),
+        loaded(24576),
+        chat_stream("Larger allocation."),
+        checker(),
+    ])
+    .await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+[agent]
+model = "refusal-window-primary"
+install_servers = false
+plan_first = false
+max_output_tokens = 60000
+[agent.fallbacks]
+main = ["refusal-window-backup"]
+[model_catalog]
+cache_enabled = false
+[models.refusal-window-primary]
+model = "one"
+api = "openai"
+url = "{primary_url}"
+context_window = 65536
+proxy = "direct"
+[models.refusal-window-backup]
+model = "one"
+api = "openai"
+url = "{backup_url}"
+metadata_api = "ollama"
+proxy = "direct"
+"#
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, &Vault::empty(), "refusal-window-primary")
+            .unwrap()
+            .into();
+    assert_eq!(rook.learn_window(provider.as_ref(), 8192), 8192);
+    let mut budgets = Vec::new();
+    for (task, expected) in
+        [("Answer the first task.", "Small allocation."), ("Answer the second task.", "Larger allocation.")]
+    {
+        let session = rook.start_session(task).unwrap();
+        let mut budget = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            AgentLoop::new(&rook, provider.clone(), session).run_with(task, |event| {
+                if let Progress::Context { used, size } = event {
+                    budget.get_or_insert((used, size));
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.reply, expected);
+        assert_eq!(result.stopped, "end_turn");
+        budgets.push(budget.unwrap());
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::try_join!(primary, backup).unwrap() })
+        .await
+        .unwrap();
+    assert_eq!(primary_seen.lock().unwrap().len(), 1);
+    let requests = backup_seen.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    for ((input, size), (index, expected, task)) in
+        budgets.into_iter().zip([(1, 6144, "Answer the first task."), (4, 8192, "Answer the second task.")])
+    {
+        assert!(requests[index - 1]["head"].as_str().unwrap().starts_with("GET /api/ps "));
+        let wire = &requests[index]["body"];
+        assert_eq!(size, expected, "{task}");
+        assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, expected);
+        assert_eq!(wire["messages"][0]["role"], "system");
+        assert!(wire["messages"].to_string().contains(task));
+    }
+}
+
+#[tokio::test]
 async fn requests_after_tools_respect_a_reloaded_lm_studio_fallback() {
     use rook_core::agent::{AgentLoop, Progress};
     use std::time::Duration;

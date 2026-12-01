@@ -182,6 +182,26 @@ impl Rook {
         self.learned_window(provider).unwrap_or_else(|| provider.context_window())
     }
 
+    pub(crate) async fn live_window_to_budget(
+        &self,
+        provider: &dyn rook_llm::Provider,
+        fallback: usize,
+    ) -> usize {
+        let observed = provider
+            .discover_context_window(self.config.model_catalog.limits)
+            .await
+            .ok()
+            .flatten()
+            .filter(|window| *window > 0)
+            .unwrap_or(fallback);
+        provider
+            .known_context_window()
+            .into_iter()
+            .chain(self.learned_window(provider))
+            .filter(|window| *window > 0)
+            .fold(observed, usize::min)
+    }
+
     pub(crate) fn learned_window(&self, provider: &dyn rook_llm::Provider) -> Option<usize> {
         if self.config.agent.context_window.is_some() || provider.context_is_explicit() {
             return None;
@@ -195,9 +215,10 @@ impl Rook {
         }
         let position = windows.iter().position(|(held, _)| *held == key)?;
         let (_, learned) = windows.remove(position)?;
-        let effective = known.map_or(learned, |window| window.min(learned));
-        windows.push_back((key, effective));
-        Some(effective)
+        // A live allocation can grow again. Keep the learned value at its
+        // original size and apply the current limit when calculating a budget.
+        windows.push_back((key, learned));
+        Some(known.map_or(learned, |window| window.min(learned)))
     }
 
     /// Retain the smaller observation when a catalog response races a refusal

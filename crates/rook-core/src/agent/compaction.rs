@@ -565,12 +565,7 @@ impl<'a> AgentLoop<'a> {
         let request_window = if same_context {
             self.budget.window
         } else if asked.live_context_window() {
-            asked
-                .discover_context_window(self.rook.config.model_catalog.limits)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| self.rook.window_to_budget(asked.as_ref()))
+            self.rook.live_window_to_budget(asked.as_ref(), self.rook.window_to_budget(asked.as_ref())).await
         } else {
             self.rook.window_to_budget(asked.as_ref())
         };
