@@ -160,10 +160,12 @@ impl Assembler {
                 report.provider.len() + report.model.len()
             }
             Delta::Text(t) | Delta::Reasoning(t) => t.len(),
-            Delta::ReasoningDone(block) => json_bytes(block)?,
-            Delta::ToolCall(call) => {
-                call.id.len().saturating_add(call.name.len()).saturating_add(json_bytes(&call.arguments)?)
-            }
+            Delta::ReasoningDone(block) => crate::json_bytes(block, crate::MOST_REPLY_BYTES)?,
+            Delta::ToolCall(call) => call
+                .id
+                .len()
+                .saturating_add(call.name.len())
+                .saturating_add(crate::json_bytes(&call.arguments, crate::MOST_REPLY_BYTES)?),
             Delta::Done { model, .. } => model.len(),
         };
         self.bytes = self.bytes.saturating_add(bytes);
@@ -325,25 +327,6 @@ impl ToolCallBuffer {
             })
             .collect()
     }
-}
-
-pub(crate) fn json_bytes(value: &serde_json::Value) -> Result<usize> {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            if self.0 > crate::MOST_REPLY_BYTES {
-                return Err(std::io::Error::other("reply is too large"));
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value).map_err(|e| crate::LlmError::Decode(e.to_string()))?;
-    Ok(count.0)
 }
 
 #[cfg(test)]

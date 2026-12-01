@@ -26,7 +26,7 @@ impl Responses {
         Ok(Self { inner, context_key: key.finalize().into() })
     }
 
-    async fn send(&self, request: &Request, stream: bool) -> Result<reqwest::Response> {
+    async fn send(&self, request: &Request, stream: bool, bytes: usize) -> Result<reqwest::Response> {
         let config = &self.inner.config;
         let body = wire_request(&self.inner.model, &self.context_key, request, stream)?;
         let mut builder =
@@ -34,7 +34,6 @@ impl Responses {
         if let Some(key) = &config.api_key {
             builder = builder.bearer_auth(key);
         }
-        let bytes = request.prompt_bytes();
         let patience = crate::first_token_patience(config.stream_idle_timeout, bytes);
         let response = crate::once_it_answers(patience, bytes, async {
             request
@@ -122,7 +121,7 @@ impl Provider for Responses {
     }
 
     async fn complete_with_metadata(&self, request: Request) -> Result<crate::Completion> {
-        let response = self.send(&request, false).await?;
+        let response = self.send(&request, false, request.prompt_bytes()).await?;
         let text =
             crate::whole_text(response, &self.inner.config.base_url, self.inner.config.stream_idle_timeout)
                 .await?;
@@ -143,9 +142,9 @@ impl Provider for Responses {
     }
 
     async fn stream(&self, request: Request) -> Result<ResponseStream> {
-        let response = self.send(&request, true).await?;
-        let idle = self.inner.config.stream_idle_timeout;
         let prompt_bytes = request.prompt_bytes();
+        let response = self.send(&request, true, prompt_bytes).await?;
+        let idle = self.inner.config.stream_idle_timeout;
         let endpoint = self.inner.config.base_url.clone();
         let model = self.inner.model.clone();
         let scope = self.context_key;
@@ -322,7 +321,7 @@ fn replay<'a>(message: &'a Message, scope: &[u8; 32]) -> Option<&'a Vec<Value>> 
         if !crate::catalog::matches_scope(block.get("rook_responses_scope"), scope) {
             continue;
         }
-        if crate::stream::json_bytes(block).is_err() {
+        if crate::json_bytes(block, crate::MOST_REPLY_BYTES).is_err() {
             continue;
         }
         let Some(items) = block.get(REPLAY).and_then(Value::as_array) else { continue };

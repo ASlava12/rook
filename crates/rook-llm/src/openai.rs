@@ -164,7 +164,7 @@ impl Provider for OpenAiCompatible {
     }
 
     async fn complete_with_metadata(&self, request: Request) -> Result<crate::Completion> {
-        let resp = self.send(&request, false).await?;
+        let resp = self.send(&request, false, request.prompt_bytes()).await?;
         let status = resp.status();
         if !status.is_success() {
             let asked = crate::retry_after(resp.headers());
@@ -306,7 +306,8 @@ impl Provider for OpenAiCompatible {
     }
 
     async fn stream(&self, request: Request) -> Result<ResponseStream> {
-        let resp = self.send(&request, true).await?;
+        let prompt_bytes = request.prompt_bytes();
+        let resp = self.send(&request, true, prompt_bytes).await?;
         let status = resp.status();
         if !status.is_success() {
             let asked = crate::retry_after(resp.headers());
@@ -316,7 +317,6 @@ impl Provider for OpenAiCompatible {
         }
 
         let idle = self.config.stream_idle_timeout;
-        let prompt_bytes = request.prompt_bytes();
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
         let trace = request.trace;
@@ -516,7 +516,7 @@ impl OpenAiCompatible {
         }
     }
 
-    async fn send(&self, request: &Request, stream: bool) -> Result<reqwest::Response> {
+    async fn send(&self, request: &Request, stream: bool, bytes: usize) -> Result<reqwest::Response> {
         let messages = crate::images::for_wire(&request.messages);
         let declared = crate::reasoning::effort(request)
             .and_then(|effort| request.model_capabilities.reasoning_override.as_ref()?.parameter(effort));
@@ -561,7 +561,6 @@ impl OpenAiCompatible {
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
         }
-        let bytes = request.prompt_bytes();
         let patience = crate::first_token_patience(self.config.stream_idle_timeout, bytes);
         let base = self.config.base_url.clone();
         let response = crate::once_it_answers(patience, bytes, async move {

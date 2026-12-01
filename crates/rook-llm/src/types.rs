@@ -345,22 +345,28 @@ impl CacheTtl {
 }
 
 impl Request {
-    /// Roughly how much this asks a model to read, in bytes.
-    ///
-    /// Roughly is enough: it decides how long to wait for a first token, and the
-    /// difference between a good estimate and an exact count is a wait somebody
-    /// can see rather than a failure they cannot.
+    /// Approximate input size for the first-token allowance. Tool definitions
+    /// and calls count as JSON. Images use their estimated model cost.
     pub fn prompt_bytes(&self) -> usize {
-        let said: usize = self
+        let history = self
             .messages
             .iter()
-            .map(|m| {
-                m.content.len()
-                    + m.images.iter().map(|i| i.estimated_tokens().saturating_mul(4)).sum::<usize>()
+            .map(|message| {
+                let images = message
+                    .images
+                    .iter()
+                    .map(|image| image.estimated_tokens().saturating_mul(crate::BYTES_A_TOKEN_ROUGHLY))
+                    .fold(0, usize::saturating_add);
+                let calls = crate::json_bytes(&message.tool_calls, usize::MAX).unwrap_or_default();
+                message
+                    .content
+                    .len()
+                    .saturating_add(message.tool_call_id.as_ref().map_or(0, String::len))
+                    .saturating_add(calls)
+                    .saturating_add(images)
             })
-            .sum();
-        let tools: usize = self.tools.iter().map(|t| t.name.len() + t.description.len()).sum();
-        said + tools
+            .fold(0, usize::saturating_add);
+        history.saturating_add(crate::json_bytes(&self.tools, usize::MAX).unwrap_or_default())
     }
 
     pub fn new(messages: Vec<Message>) -> Self {

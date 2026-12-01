@@ -982,7 +982,8 @@ outright: a paid gateway should not become what the agent reaches for because th
 desk machine is asleep.
 
 `[agent] stream_idle_timeout_secs` bounds the time between signs of model
-generation. The first wait includes an allowance for reading the prompt.
+generation. The first wait includes an allowance for reading the prompt,
+including native tool schemas and tool arguments from the conversation.
 Generated text, reasoning and tool arguments renew the timer. SSE keepalives
 and lifecycle events leave the current deadline in place.
 

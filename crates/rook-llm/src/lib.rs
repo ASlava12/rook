@@ -620,6 +620,32 @@ fn required_key(names: &[&str]) -> Result<String> {
 /// smaller than this — so reaching it means the provider is broken.
 pub(crate) const MOST_REPLY_BYTES: usize = 32 << 20;
 
+/// Measure compact JSON without allocating a second copy of the value.
+pub(crate) fn json_bytes(value: &impl serde::Serialize, limit: usize) -> Result<usize> {
+    struct Count {
+        bytes: usize,
+        limit: usize,
+    }
+
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes = self.bytes.saturating_add(bytes.len());
+            if self.bytes > self.limit {
+                return Err(std::io::Error::other("JSON value exceeds the byte limit"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count { bytes: 0, limit };
+    serde_json::to_writer(&mut count, value).map_err(|error| LlmError::Decode(error.to_string()))?;
+    Ok(count.bytes)
+}
+
 /// How much of a failing endpoint's body is worth repeating back.
 const MOST_QUOTED_BYTES: usize = 2000;
 

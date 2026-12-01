@@ -120,10 +120,9 @@ impl Anthropic {
         request.header("x-api-key", &self.config.api_key).header("anthropic-version", API_VERSION)
     }
 
-    async fn send(&self, request: &Request, stream: bool) -> Result<reqwest::Response> {
+    async fn send(&self, request: &Request, stream: bool, bytes: usize) -> Result<reqwest::Response> {
         let body = wire_request(&self.model, request, stream);
         let req = self.authorized(self.http.post(self.endpoint("v1/messages")).json(&body));
-        let bytes = request.prompt_bytes();
         let patience = crate::first_token_patience(self.config.stream_idle_timeout, bytes);
         let base = self.config.base_url.clone();
         let response = crate::once_it_answers(patience, bytes, async move {
@@ -256,7 +255,7 @@ impl Provider for Anthropic {
     }
 
     async fn complete_with_metadata(&self, request: Request) -> Result<crate::Completion> {
-        let response = self.send(&request, false).await?;
+        let response = self.send(&request, false, request.prompt_bytes()).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(LlmError::Status {
@@ -324,7 +323,8 @@ impl Provider for Anthropic {
     }
 
     async fn stream(&self, request: Request) -> Result<ResponseStream> {
-        let response = self.send(&request, true).await?;
+        let prompt_bytes = request.prompt_bytes();
+        let response = self.send(&request, true, prompt_bytes).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(LlmError::Status {
@@ -335,7 +335,6 @@ impl Provider for Anthropic {
         }
 
         let idle = self.config.stream_idle_timeout;
-        let prompt_bytes = request.prompt_bytes();
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
         let scope = self.context_key;

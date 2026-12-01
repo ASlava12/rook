@@ -732,6 +732,46 @@ async fn a_model_still_reading_a_long_prompt_is_not_given_up_on() {
     assert_eq!(text, "ready", "it waited out the reading and got the answer");
 }
 
+#[tokio::test]
+async fn prefill_patience_counts_native_schemas_and_replayed_tool_arguments() {
+    let task = Message::user("Continue.");
+    let properties = serde_json::json!({
+        "type":"object","properties":{"path":{"type":"string","description":"field content ".repeat(120)}}
+    });
+    let mut advertised = Request::new(vec![task.clone()]);
+    advertised.tools.push(rook_llm::ToolSpec {
+        name: "read_file".into(),
+        description: "Read a file.".into(),
+        parameters: properties,
+    });
+
+    let mut call = Message::assistant("");
+    call.tool_calls.push(rook_llm::ToolCall {
+        id: "call".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path":"path content ".repeat(120)}),
+    });
+    let replayed =
+        Request::new(vec![Message::user("Read."), call, Message::tool_result("call", "Done."), task]);
+
+    let mut replies = Vec::new();
+    for (case, request) in [("schema", advertised), ("tool history", replayed)] {
+        let url = serve_after(
+            Some("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"),
+            Duration::from_millis(750),
+            READY.to_vec(),
+        )
+        .await;
+        let mut stream = provider(url, Duration::from_millis(300)).stream(request).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap();
+        replies.push((case, first));
+    }
+    assert!(
+        replies.iter().all(|(_, first)| matches!(first, Some(Ok(Delta::Text(text))) if text == "ready")),
+        "{replies:?}"
+    );
+}
+
 /// And the allowance is what saved it: the same pause, a short prompt, and the
 /// stream is cut off as before. Silence after a small prompt is a stall, not a
 /// model reading.
