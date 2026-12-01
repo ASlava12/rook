@@ -31,6 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # A scheduled run may wait behind the previous release.
+          ref: refs/heads/main
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - id: prepare
