@@ -1341,6 +1341,7 @@ impl<'a> AgentLoop<'a> {
         // meet the same wall.
         let mut shrunk = false;
         let mut checked_live_window = false;
+        let mut tools_since_window_check = false;
         // How much the last trustworthy provider count exceeded our estimate
         // of the same request. Calibrate until the request prefix changes.
         let mut input_overhead = 0;
@@ -1438,7 +1439,18 @@ impl<'a> AgentLoop<'a> {
             if live_window && !checked_live_window {
                 self.ask_the_window().await;
                 checked_live_window = true;
+            } else if live_window && tools_since_window_check {
+                let window = self.refresh_live_ceiling().await;
+                if window < self.budget.window {
+                    self.budget = crate::compaction_policy::budget(
+                        &self.rook.config,
+                        self.provider.configured_source(),
+                        window,
+                    );
+                    worth_compacting = true;
+                }
             }
+            tools_since_window_check = false;
             // Prompted tools wrap calls and observations as JSON. Measure the
             // finished messages and reuse them unless the history changes.
             let request = prepare_request(Cow::Borrowed(&messages), native_tools);
@@ -1552,7 +1564,7 @@ impl<'a> AgentLoop<'a> {
                 request.tools = std::mem::take(&mut advertised);
             }
             request.effort = Some(self.effort);
-            let output_budget = self.room_for_output(used)?;
+            let output_budget = self.room_for_output(self.budget.window, used)?;
             request.max_output_tokens = output_budget;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             // How long this endpoint may be silent before it is given up on —
@@ -2252,6 +2264,7 @@ impl<'a> AgentLoop<'a> {
                     break 'turn;
                 }
             }
+            tools_since_window_check = true;
 
             // Told three times that it is asking the same thing again, and
             // asking it again. The refusal was written for a model that would
@@ -2327,8 +2340,13 @@ impl<'a> AgentLoop<'a> {
             self.rook.log(self.session, EventKind::Note, why, told).ok();
             let mut request = prepare_request(Cow::Owned(messages), self.native_tools());
             let used = measure(&request.messages);
+            let mut window = self.budget.window;
+            if self.provider.live_context_window() {
+                window = self.refresh_live_ceiling().await;
+                on_progress(Progress::Context { used, size: window });
+            }
             request.effort = Some(self.effort);
-            request.max_output_tokens = self.room_for_output(used)?;
+            request.max_output_tokens = self.room_for_output(window, used)?;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             let started = std::time::Instant::now();
             let stream = self

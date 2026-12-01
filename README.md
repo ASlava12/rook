@@ -1156,10 +1156,11 @@ JSON `context_window` is the active or configured context, while
 unloaded model's maximum does not become the agent's operating budget. For an
 LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
-Rook reads the loaded window at the start of each LM Studio turn and caches
-successful observations. If that check cannot confirm the allocation, Rook
-uses the latest confirmed loaded window it has for the route. A configured
-window can lower that limit. For
+Rook reads the loaded window at the start of each LM Studio turn and before
+the next model request after tool execution, including the final response at
+the step limit. Later checks can tighten the current turn's budget. Rook
+caches successful observations and keeps the last confirmed window available
+when a refresh is incomplete. A configured window can lower that limit. For
 every provider, the input estimate includes the advertised tool schemas from
 the first request. The generation cap fits
 the remaining room. With `max_output_tokens = 0`, generation is capped at

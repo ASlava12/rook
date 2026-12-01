@@ -905,6 +905,129 @@ proxy = "direct"
 }
 
 #[tokio::test]
+async fn requests_after_tools_respect_a_reloaded_lm_studio_fallback() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    for (steps, window) in [(1, 8192), (1, 128), (2, 8192)] {
+        let (primary_url, primary_seen, primary) = server(vec![Reply {
+            status: 200,
+            stream: true,
+            body: "event: error\ndata: {\"error\":{\"message\":\"model failed to load\"}}\n\n".into(),
+        }])
+        .await;
+        let compatible = || reply(json!({"data":[{"id":"one","context_length":65536}]}));
+        let loaded = |window| {
+            reply(json!({"models":[{"key":"one","max_context_length":65536,
+            "loaded_instances":[{"id":"one","config":{"context_length":window}}]}]}))
+        };
+        let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}
+        }]},"finish_reason":"tool_calls"}]});
+        let mut replies = vec![
+            compatible(),
+            loaded(16_384),
+            Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") },
+            compatible(),
+            loaded(window),
+        ];
+        if window > 128 {
+            replies.push(chat_stream("Saved final answer."));
+        }
+        if steps > 1 {
+            replies.push(reply(chat(r#"{"action":"finish"}"#)));
+        }
+        let (backup_url, backup_seen, backup) = server(replies).await;
+        let primary_name = format!("after-tools-live-primary-{steps}-{window}");
+        let backup_name = format!("after-tools-live-backup-{steps}-{window}");
+        let config: Config = toml::from_str(&format!(
+            r#"
+[agent]
+model = '{primary_name}'
+install_servers = false
+plan_first = false
+one_script = false
+max_steps = {steps}
+max_output_tokens = 60000
+[agent.fallbacks]
+main = ['{backup_name}']
+[model_catalog]
+cache_enabled = false
+[models.{primary_name}]
+api = 'openai'
+model = 'one'
+url = '{primary_url}'
+context_window = 65536
+[models.{backup_name}]
+api = 'openai'
+model = 'one'
+url = '{backup_url}'
+metadata_api = 'lmstudio'
+"#
+        ))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("fixture.txt"), b"RESULT_FROM_PRIOR_TOOL").unwrap();
+        let rook = rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path()).unwrap(),
+            config,
+            rook_skills::Environment::bare("test", "test", "1"),
+            Default::default(),
+            workspace.path().into(),
+        );
+        let session = rook.start_session("final live context").unwrap();
+        let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), &primary_name).unwrap();
+        let mut budgets = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            AgentLoop::new(&rook, provider.into(), session).run_with(
+                "Read fixture.txt and report the contents.",
+                |event| {
+                    if let Progress::Context { used, size } = event {
+                        budgets.push((used, size));
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        {
+            let requests = backup_seen.lock().unwrap();
+            let posts: Vec<_> = requests.iter().filter(|row| !row["body"].is_null()).collect();
+            assert_eq!(budgets[0].1, 16_384);
+            assert_eq!(budgets[0].0 + posts[0]["body"]["max_tokens"].as_u64().unwrap() as usize, 16_384);
+            assert_eq!(primary_seen.lock().unwrap().len(), 1);
+            if window > 128 {
+                let followup = &posts[1]["body"];
+                let cap = followup["max_tokens"].as_u64().unwrap() as usize;
+                assert!(cap < window, "sent a {cap}-token request to a {window}-token allocation");
+                assert_eq!(budgets.iter().find(|(_, size)| *size == window), Some(&(window - cap, window)));
+                let verdict = usize::from(steps > 1);
+                assert_eq!(posts.len(), 2 + verdict);
+                assert_eq!(requests.len(), 6 + verdict);
+                assert_eq!(followup.get("tools").is_some(), steps > 1);
+                let messages = followup["messages"].to_string();
+                assert!(messages.contains("Read fixture.txt and report the contents."));
+                assert!(messages.contains("RESULT_FROM_PRIOR_TOOL"), "{messages}");
+                let outcome = result.unwrap();
+                assert_eq!(outcome.tools_called, ["read_file"]);
+                assert_eq!(outcome.reply, "Saved final answer.");
+            } else {
+                assert_eq!(posts.len(), 1);
+                assert_eq!(requests.len(), 5);
+                assert!(
+                    matches!(result, Err(rook_core::CoreError::Llm(rook_llm::LlmError::ContextOverflow { used, window: 128 })) if used > 128)
+                );
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::try_join!(primary, backup).unwrap() })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn context_budget_includes_cached_tokens_of_the_answering_fallback_once() {
     use rook_core::agent::{AgentLoop, Progress};
     use std::time::Duration;

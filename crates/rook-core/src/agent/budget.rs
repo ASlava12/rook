@@ -168,11 +168,23 @@ impl<'a> AgentLoop<'a> {
             crate::compaction_policy::budget(&self.rook.config, self.provider.configured_source(), window);
     }
 
+    /// Tools can outlast the allocation checked at turn entry. A new observation
+    /// can tighten the current budget while preserving an earlier refusal limit.
+    pub(super) async fn refresh_live_ceiling(&self) -> usize {
+        let discovered =
+            self.provider.discover_context_window(self.rook.config.model_catalog.limits).await.ok().flatten();
+        discovered
+            .into_iter()
+            .chain(self.provider.known_context_window())
+            .filter(|window| *window > 0)
+            .fold(self.budget.window, usize::min)
+    }
+
     /// Limit both automatic and configured generation to the remaining window.
-    pub(super) fn room_for_output(&self, used: usize) -> crate::Result<u32> {
+    pub(super) fn room_for_output(&self, window: usize, used: usize) -> crate::Result<u32> {
         const AUTOMATIC_OUTPUT_LIMIT: u32 = 16_384;
         let asked = self.rook.config.agent.max_output_tokens;
         let cap = if asked == 0 { AUTOMATIC_OUTPUT_LIMIT } else { asked };
-        cap_output(self.budget.window, used, cap)
+        cap_output(window, used, cap)
     }
 }
