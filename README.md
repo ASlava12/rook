@@ -847,6 +847,9 @@ route metadata. A configured source can declare an implemented reasoning control
 for an unfamiliar alias; see the [R17 guide](docs/reference-r17-adoption.md#usage).
 If a route answers 400 naming the effort field, the effort is dropped and the
 request made once more, then omitted for the rest of the provider lifetime.
+For configured custom fields, an HTTP or SSE 400/422 can identify the field by
+name or by a structured validation path. The refusal applies to the route that
+sent that field, including when a fallback uses a different mapping.
 
 The effort control is a **requested** level. After a streaming request is accepted,
 Rook also reports what was sent on the answering route: for example, requested

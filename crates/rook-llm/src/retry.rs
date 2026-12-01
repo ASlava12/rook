@@ -148,6 +148,57 @@ fn names_the_effort(error: &LlmError) -> bool {
     *status == 400 && ["reasoning", "thinking", "effort"].iter().any(|word| said.contains(word))
 }
 
+fn names_custom_effort(error: &LlmError, path: &str) -> bool {
+    use serde_json::Value;
+
+    let LlmError::Status { status: 400 | 422, body, .. } = error else { return false };
+    let names_path = |named: &str| {
+        let named = named.strip_prefix("body.").unwrap_or(named);
+        path == named || path.strip_prefix(named).is_some_and(|suffix| suffix.starts_with('.'))
+    };
+    let rejects_in_text = |text: &str| {
+        if !text
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+            .any(|token| token.trim_matches('.') == path)
+        {
+            return false;
+        }
+        let said = text.to_ascii_lowercase();
+        [
+            "unsupported",
+            "not support",
+            "unrecognized",
+            "unknown",
+            "invalid",
+            "reject",
+            "not permitted",
+            "unexpected",
+            "must be",
+            "expected",
+        ]
+        .iter()
+        .any(|marker| said.contains(marker))
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(body) else { return rejects_in_text(body) };
+    let reported = payload.get("error").unwrap_or(&payload);
+    if let Some(named) = reported.get("param").and_then(Value::as_str) {
+        return names_path(named);
+    }
+    if let Some(details) = reported.get("detail").and_then(Value::as_array) {
+        return details.iter().filter_map(|detail| detail.get("loc")?.as_array()).any(|loc| {
+            let loc = loc.as_slice();
+            let loc = if loc.first().and_then(Value::as_str) == Some("body") { &loc[1..] } else { loc };
+            !loc.is_empty() && loc.iter().map(Value::as_str).eq(path.split('.').map(Some).take(loc.len()))
+        });
+    }
+    reported
+        .get("message")
+        .or_else(|| reported.get("detail"))
+        .unwrap_or(reported)
+        .as_str()
+        .is_some_and(rejects_in_text)
+}
+
 /// Whether a refusal is the prompt being longer than the model will take.
 ///
 /// Every dialect words it differently — "context length exceeded", "maximum
@@ -448,6 +499,7 @@ impl Retrying {
         error: &LlmError,
         request: &mut Request,
         recovery: &mut RequestRecovery,
+        effort: &crate::EffortUse,
     ) -> bool {
         let error = error.terminal_cause();
         if let Some(limit) = reported_output_limit(error, request.max_output_tokens) {
@@ -462,7 +514,7 @@ impl Retrying {
             self.reduce_output(error, request, limit);
             return true;
         }
-        self.drop_the_effort(error, request)
+        self.drop_the_effort(error, request, effort)
             || self.ask_for_less_output(error, request)
             || use_credit_limit(error, request, &mut recovery.credit)
     }
@@ -470,18 +522,13 @@ impl Retrying {
     /// Whether this refusal is one to answer by dropping the effort and asking
     /// again. Having an effort to drop is half the test, so a 400 that says
     /// "reasoning" for its own reasons cannot loop here.
-    fn drop_the_effort(&self, error: &LlmError, request: &mut Request) -> bool {
-        let names_custom = match error {
-            LlmError::Status { status: 400 | 422, body, .. } => request
-                .model_capabilities
-                .reasoning_override
-                .as_ref()
-                .and_then(|settings| settings.parameter.as_deref())
-                .is_some_and(|path| body.contains(path)),
-            _ => false,
+    fn drop_the_effort(&self, error: &LlmError, request: &mut Request, effort: &crate::EffortUse) -> bool {
+        let refused = match effort {
+            crate::EffortUse::CustomParameter { name, .. } => names_custom_effort(error, name),
+            crate::EffortUse::Omitted { .. } => false,
+            crate::EffortUse::Parameter { .. } | crate::EffortUse::Unknown => names_the_effort(error),
         };
-        if request.effort.is_none() || names_the_context(error) || !(names_the_effort(error) || names_custom)
-        {
+        if !refused || names_the_context(error) {
             return false;
         }
         tracing::info!(
@@ -655,6 +702,13 @@ impl Provider for Retrying {
 }
 
 impl Retrying {
+    fn attempt_effort(&self, request: &Request) -> crate::EffortUse {
+        match request.effort {
+            Some(effort) => self.inner.effort_use_for(effort, request),
+            None => crate::EffortUse::Omitted { reason: "endpoint refused the effort parameter" },
+        }
+    }
+
     async fn complete_attempts(
         &self,
         request: Request,
@@ -664,6 +718,7 @@ impl Retrying {
         let mut attempt = 1;
         let mut recovery = RequestRecovery::default();
         loop {
+            let effort = self.attempt_effort(&request);
             let answer = match &observer {
                 Some(observer) => self.inner.complete_observed(request.clone(), observer.clone()).await,
                 None => self.inner.complete_with_metadata(request.clone()).await,
@@ -675,7 +730,9 @@ impl Retrying {
                     recovery.remember(&e);
                     attempt += 1;
                 }
-                Err(e) if self.adjust_request(&e, &mut request, &mut recovery) => recovery.remember(&e),
+                Err(e) if self.adjust_request(&e, &mut request, &mut recovery, &effort) => {
+                    recovery.remember(&e)
+                }
                 Err(e) => return Err(recovery.failed(e)),
                 Ok(answer) => return Ok(answer),
             }
@@ -692,7 +749,7 @@ impl Retrying {
         let mut request = self.as_accepted(request);
         let mut attempt = 1;
         let mut recovery = RequestRecovery::default();
-        let mut stream =
+        let (mut stream, mut effort) =
             self.open_stream(&mut request, requested, &observer, &mut attempt, &mut recovery).await?;
         let owner = self.clone();
         Ok(Box::pin(async_stream::try_stream! {
@@ -718,7 +775,7 @@ impl Retrying {
                             yield delta;
                         }
                         Err(error) => {
-                            if !delivered && owner.adjust_request(&error, &mut request, &mut recovery) {
+                            if !delivered && owner.adjust_request(&error, &mut request, &mut recovery, &effort) {
                                 refused = Some((error, false));
                                 break;
                             }
@@ -747,7 +804,7 @@ impl Retrying {
                     attempt += 1;
                 }
                 recovery.remember(&error);
-                stream = owner.open_stream(&mut request, requested, &observer, &mut attempt, &mut recovery).await?;
+                (stream, effort) = owner.open_stream(&mut request, requested, &observer, &mut attempt, &mut recovery).await?;
             }
         }))
     }
@@ -759,9 +816,11 @@ impl Retrying {
         observer: &Option<std::sync::Arc<dyn crate::AttemptObserver>>,
         attempt: &mut u32,
         recovery: &mut RequestRecovery,
-    ) -> Result<ResponseStream> {
+    ) -> Result<(ResponseStream, crate::EffortUse)> {
         use futures_util::StreamExt;
         loop {
+            // Both the retry decision and accepted report belong to this physical request.
+            let effort = self.attempt_effort(request);
             let answer = match observer {
                 Some(observer) => self.inner.stream_observed(request.clone(), observer.clone()).await,
                 None => self.inner.stream(request.clone()).await,
@@ -775,16 +834,18 @@ impl Retrying {
                         ),
                         None => stream,
                     };
-                    let Some(requested) = requested else { return Ok(stream) };
-                    // Use this attempt's request, not shared refusal state: a
-                    // concurrent call could have learned a different answer.
-                    let applied = match request.effort {
-                        Some(effort) => self.inner.effort_use_for(effort, request),
-                        None => crate::EffortUse::Omitted { reason: "endpoint refused the effort parameter" },
+                    let Some(requested) = requested else { return Ok((stream, effort)) };
+                    let report = crate::EffortReport {
+                        provider: self.inner.id().into(),
+                        requested,
+                        applied: effort.clone(),
                     };
-                    let report = crate::EffortReport { provider: self.inner.id().into(), requested, applied };
-                    return Ok(Box::pin(
-                        futures_util::stream::once(async { Ok(crate::Delta::Effort(report)) }).chain(stream),
+                    return Ok((
+                        Box::pin(
+                            futures_util::stream::once(async { Ok(crate::Delta::Effort(report)) })
+                                .chain(stream),
+                        ),
+                        effort,
                     ));
                 }
                 Err(e)
@@ -794,7 +855,7 @@ impl Retrying {
                     recovery.remember(&e);
                     *attempt += 1;
                 }
-                Err(e) if self.adjust_request(&e, request, recovery) => recovery.remember(&e),
+                Err(e) if self.adjust_request(&e, request, recovery, &effort) => recovery.remember(&e),
                 Err(e) => return Err(recovery.failed(e)),
             }
         }

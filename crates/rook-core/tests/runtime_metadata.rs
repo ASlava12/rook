@@ -621,6 +621,193 @@ async fn unconfirmed_fallback_keeps_the_causes_of_the_previous_attempts() {
 }
 
 #[tokio::test]
+async fn configured_custom_effort_retries_only_the_route_whose_field_was_refused() {
+    use std::time::Duration;
+
+    let (primary_url, primary_seen, primary) = server(vec![
+        Reply {
+            status: 200,
+            stream: true,
+            body: "event: error\ndata: {\"error\":{\"message\":\"primary model failed to load\"}}\n\n".into(),
+        },
+        chat_stream("primary available"),
+    ])
+    .await;
+    let (backup_url, backup_seen, backup) = server(vec![
+        Reply {
+            status: 200,
+            stream: true,
+            body: format!(
+                "event: error\ndata: {}\n\n",
+                json!({"error":{
+                    "status":422,"param":"chat_template_kwargs.reasoning_mode","message":"value rejected"
+                }})
+            ),
+        },
+        chat_stream("accepted"),
+        chat_stream("accepted again"),
+    ])
+    .await;
+    let mut config: Config = toml::from_str(&format!(
+        r#"
+[agent]
+model = 'custom-effort-primary'
+[agent.fallbacks]
+main = ['custom-effort-backup']
+[models.custom-effort-primary]
+api = 'openai'
+model = 'opaque-primary'
+url = '{primary_url}'
+[models.custom-effort-primary.reasoning]
+control = 'custom'
+parameter = 'chat_template_kwargs.enable_thinking'
+values = {{ high = true }}
+[models.custom-effort-backup]
+api = 'openai'
+model = 'opaque-backup'
+url = '{backup_url}'
+[models.custom-effort-backup.reasoning]
+control = 'custom'
+parameter = 'chat_template_kwargs.reasoning_mode'
+values = {{ high = 'deep' }}
+"#
+    ))
+    .unwrap();
+    config.model_catalog.cache_enabled = false;
+    let provider =
+        rook_core::models::provider_for(&config, &Vault::empty(), "custom-effort-primary").unwrap();
+    let mut request = Request::new(vec![
+        Message::system("preserve system"),
+        Message::user("preserve earlier request"),
+        Message::assistant("preserve earlier answer"),
+        Message::user("preserve task"),
+    ]);
+    request.effort = Some(Effort::High);
+    request.tools.push(ToolSpec {
+        name: "inspect".into(),
+        description: "inspect the fixture".into(),
+        parameters: json!({"type":"object"}),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (expected, endpoint) in [
+            ("accepted", "custom-effort-backup"),
+            ("accepted again", "custom-effort-backup"),
+            ("primary available", "custom-effort-primary"),
+        ] {
+            if endpoint == "custom-effort-primary" {
+                rook_llm::answering_again(Some(endpoint));
+            }
+            let mut stream = provider.stream(request.clone()).await.unwrap();
+            let mut reports = Vec::new();
+            let mut text = String::new();
+            while let Some(delta) = stream.next().await {
+                match delta.unwrap() {
+                    rook_llm::Delta::Effort(report) => reports.push(report),
+                    rook_llm::Delta::Text(fragment) => text.push_str(&fragment),
+                    _ => {}
+                }
+            }
+            assert_eq!(text, expected);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].requested, Effort::High);
+            assert_eq!(reports[0].provider, endpoint);
+            if endpoint == "custom-effort-backup" {
+                assert!(matches!(reports[0].applied, EffortUse::Omitted { .. }));
+            } else {
+                assert_eq!(
+                    reports[0].applied,
+                    EffortUse::CustomParameter {
+                        name: "chat_template_kwargs.enable_thinking".into(),
+                        value: "true".into(),
+                    }
+                );
+            }
+        }
+        primary.await.unwrap();
+        backup.await.unwrap();
+    })
+    .await
+    .unwrap();
+    let from_primary = primary_seen.lock().unwrap();
+    assert_eq!(from_primary.len(), 2);
+    for row in from_primary.iter() {
+        assert_eq!(row["body"]["chat_template_kwargs"], json!({"enable_thinking":true}));
+    }
+    let from_backup = backup_seen.lock().unwrap();
+    assert_eq!(from_backup.len(), 3);
+    assert_eq!(from_backup[0]["body"]["chat_template_kwargs"], json!({"reasoning_mode":"deep"}));
+    for row in &from_backup[1..] {
+        let body = &row["body"];
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert_eq!(body["messages"], from_backup[0]["body"]["messages"]);
+        assert_eq!(body["tools"], from_backup[0]["body"]["tools"]);
+    }
+}
+
+#[tokio::test]
+async fn configured_custom_effort_recognizes_validation_locations_and_keeps_unrelated_errors() {
+    use std::time::Duration;
+
+    let validation = |path: &[&str]| {
+        json!({"detail":[{
+            "loc":path,"msg":"Extra inputs are not permitted"
+        }]})
+    };
+    for (status, error, unrelated) in [
+        (422, validation(&["body", "chat_template_kwargs", "enable_thinking"]), None),
+        (422, validation(&["body", "chat_template_kwargs"]), None),
+        (
+            422,
+            validation(&["body", "chat_template_kwargs", "enable_thinking_mode"]),
+            Some("enable_thinking_mode"),
+        ),
+        (400, json!({"error":{"message":"Unknown parameter chat_template_kwargs.enable_thinking."}}), None),
+        (
+            400,
+            json!({"error":{"param":"messages","message":"Invalid request while chat_template_kwargs.enable_thinking is enabled"}}),
+            Some("messages"),
+        ),
+    ] {
+        let (url, seen, served) =
+            server(vec![Reply { status, stream: false, body: error.to_string() }, reply(chat("accepted"))])
+                .await;
+        let mut config = configuration(&url, "openai", "opaque-test");
+        config.model_catalog.cache_enabled = false;
+        config.models.get_mut("desk").unwrap().reasoning = Some(
+            toml::from_str(
+                r#"
+control = 'custom'
+parameter = 'chat_template_kwargs.enable_thinking'
+values = { high = true }
+"#,
+            )
+            .unwrap(),
+        );
+        let provider = rook_core::models::provider_for(&config, &Vault::empty(), "desk").unwrap();
+        let mut request = Request::new(vec![Message::user("preserve task")]);
+        request.effort = Some(Effort::High);
+        let first =
+            tokio::time::timeout(Duration::from_secs(5), provider.complete(request.clone())).await.unwrap();
+        if let Some(marker) = unrelated {
+            assert!(first.unwrap_err().to_string().contains(marker));
+            let next =
+                tokio::time::timeout(Duration::from_secs(5), provider.complete(request)).await.unwrap();
+            assert_eq!(next.unwrap().message.content, "accepted");
+        } else {
+            assert_eq!(first.unwrap().message.content, "accepted");
+        }
+        tokio::time::timeout(Duration::from_secs(5), served).await.unwrap().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0]["body"]["chat_template_kwargs"], json!({"enable_thinking":true}));
+        assert_eq!(
+            seen[1]["body"].get("chat_template_kwargs"),
+            unrelated.map(|_| &seen[0]["body"]["chat_template_kwargs"])
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_catalog_timeout_keeps_the_loaded_window_on_the_actual_fallback_request() {
     use std::time::Duration;
 
