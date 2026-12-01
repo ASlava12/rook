@@ -267,6 +267,42 @@ async fn a_completed_response_carries_text_tool_calls_and_usage() {
 }
 
 #[tokio::test]
+async fn an_anthropic_completion_without_a_stop_reason_does_not_release_replayable_blocks() {
+    let body = r#"{"content":[
+        {"type":"text","text":"partial"},
+        {"type":"thinking","thinking":"private thought","signature":"fixture"},
+        {"type":"tool_use","id":"call","name":"read_file","input":{}}
+    ],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":4}}"#;
+    let (url, _) = serve("200 OK", "application/json", body).await;
+    let result = provider(url).complete_with_metadata(Request::new(vec![Message::user("go")])).await.unwrap();
+    assert!(!result.completion_confirmed);
+    assert!(result.usage_reported);
+    assert_eq!(result.response.message.content, "partial");
+    assert_eq!(result.response.usage.output_tokens, 4);
+    assert!(result.response.message.tool_calls.is_empty());
+    assert!(result.response.message.reasoning.is_empty());
+}
+
+#[tokio::test]
+async fn a_stream_interrupted_before_message_stop_does_not_release_replayable_blocks() {
+    let events = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"fixture\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
+    );
+    let (url, _) = serve("200 OK", "text/event-stream", events).await;
+    let stream = provider(url).stream(Request::new(vec![Message::user("go")])).await.unwrap();
+    let deltas = stream.collect::<Vec<_>>().await.into_iter().collect::<rook_llm::Result<Vec<_>>>().unwrap();
+    assert!(matches!(deltas.as_slice(), [
+        Delta::Text(text),
+        Delta::ResponseMetadata { usage_reported: true, completion_confirmed: false },
+        Delta::Done { usage, .. },
+    ] if text == "partial" && usage.input_tokens == 20 && usage.output_tokens == 7));
+}
+
+#[tokio::test]
 async fn a_stream_assembles_text_thinking_and_a_tool_call() {
     let events = concat!(
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":20}}}\n\n",

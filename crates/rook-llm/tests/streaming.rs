@@ -192,6 +192,37 @@ async fn a_tool_call_is_emitted_once_whole_not_in_fragments() {
     assert_eq!(stop, Some(StopReason::ToolUse));
 }
 
+#[tokio::test]
+async fn only_a_confirmed_chat_stream_releases_buffered_tool_calls() {
+    let call = concat!(
+        r#"data: {"choices":[{"delta":{"content":"partial","tool_calls":[{"index":0,"id":"call","function":{"name":"read_file","arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+        "\n\n",
+    );
+    for (ending, confirmed) in [
+        ("", false),
+        ("event: ping\ndata: [DONE]\n\n", false),
+        ("data: [DONE]\n\n", true),
+        ("event: message\r\ndata: [DONE]", true),
+        ("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n", true),
+    ] {
+        let url = serve(vec![call, ending], Duration::ZERO, false).await;
+        let stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
+        let deltas =
+            stream.collect::<Vec<_>>().await.into_iter().collect::<rook_llm::Result<Vec<_>>>().unwrap();
+        let calls = deltas.iter().filter(|delta| matches!(delta, Delta::ToolCall(_))).count();
+        assert_eq!(calls, usize::from(confirmed), "terminator {ending:?}");
+        let mut assembled = rook_llm::Assembler::default();
+        for delta in deltas {
+            assembled.push(delta).unwrap();
+        }
+        let result = assembled.finish_with_metadata();
+        assert_eq!(result.completion_confirmed, confirmed, "terminator {ending:?}");
+        assert!(result.usage_reported);
+        assert_eq!(result.response.message.content, "partial");
+        assert_eq!(result.response.usage.output_tokens, 2);
+    }
+}
+
 /// Some gateways repeat `id` and `name` on every continuation chunk with
 /// nothing in them. Taken at face value the name is wiped, and a call with no
 /// name is dropped — so the model asked for a tool and nothing happened, with

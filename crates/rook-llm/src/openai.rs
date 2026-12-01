@@ -186,11 +186,12 @@ impl Provider for OpenAiCompatible {
             .next()
             .ok_or_else(|| LlmError::Decode("provider returned no choices".into()))?;
 
+        let completion_confirmed = choice.finish_reason.is_some();
         let stop_reason = choice.finish_reason.as_deref().map_or(StopReason::Other, finish_reason);
         let tool_calls: Vec<ToolCall> = choice
             .message
             .tool_calls
-            .filter(|_| stop_reason.allows_tool_calls())
+            .filter(|_| completion_confirmed && stop_reason.allows_tool_calls())
             .unwrap_or_default()
             .into_iter()
             .map(|c| ToolCall {
@@ -205,7 +206,6 @@ impl Provider for OpenAiCompatible {
 
         let usage_reported =
             wire.usage.as_ref().is_some_and(|u| u.prompt_tokens.is_some() && u.completion_tokens.is_some());
-        let completion_confirmed = choice.finish_reason.is_some();
         Ok(crate::Completion {
             dispatch: self.dispatch_identity(),
             usage_reported,
@@ -371,7 +371,7 @@ impl Provider for OpenAiCompatible {
                 for frame in frames.ready() {
                     let (event, data) = crate::sse_event(&frame);
                     if event == "error" { Err(crate::provider_error_payload(&data))?; }
-                    if data.trim() == "[DONE]" {
+                    if chat_stream_done(event, &data) {
                         completion_confirmed = true;
                         break 'outer;
                     }
@@ -426,16 +426,18 @@ impl Provider for OpenAiCompatible {
                 // Only the literal terminal marker can finish a pending frame.
                 completion_confirmed = frames.trailing_frame().is_some_and(|frame| {
                     let (event, data) = crate::sse_event(frame);
-                    matches!(event, "" | "message") && data.trim() == "[DONE]"
+                    chat_stream_done(event, &data)
                 });
             }
-            let stop_reason = stop.unwrap_or(StopReason::EndTurn).with_tool_calls(!tools.is_empty());
-            if stop_reason.allows_tool_calls() {
+            let completion_confirmed = completion_confirmed || stop.is_some();
+            let stop_reason = stop.unwrap_or(StopReason::EndTurn)
+                .with_tool_calls(completion_confirmed && !tools.is_empty());
+            if completion_confirmed && stop_reason.allows_tool_calls() {
                 for call in tools.drain()? {
                     yield Delta::ToolCall(call);
                 }
             }
-            yield Delta::ResponseMetadata { usage_reported, completion_confirmed: completion_confirmed || stop.is_some() };
+            yield Delta::ResponseMetadata { usage_reported, completion_confirmed };
             yield Delta::Done {
                 stop_reason,
                 usage,
@@ -580,6 +582,10 @@ impl OpenAiCompatible {
         request.trace.response(response.headers(), self.config.api_key.as_deref());
         Ok(response)
     }
+}
+
+fn chat_stream_done(event: &str, data: &str) -> bool {
+    matches!(event, "" | "message") && data.trim() == "[DONE]"
 }
 
 fn finish_reason(raw: &str) -> StopReason {

@@ -275,7 +275,9 @@ impl Provider for Anthropic {
             return Err(crate::provider_error_payload(&text));
         }
 
+        let completion_confirmed = wire.stop_reason.is_some();
         let stop_reason = stop_reason(wire.stop_reason.as_deref());
+        let admit_state = completion_confirmed && stop_reason.allows_tool_calls();
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let mut reasoning = Vec::new();
@@ -283,14 +285,14 @@ impl Provider for Anthropic {
             match block.get("type").and_then(serde_json::Value::as_str) {
                 Some("text") => content
                     .push_str(block.get("text").and_then(serde_json::Value::as_str).unwrap_or_default()),
-                Some("tool_use") if stop_reason.allows_tool_calls() => tool_calls.push(ToolCall {
+                Some("tool_use") if admit_state => tool_calls.push(ToolCall {
                     id: block.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().into(),
                     name: block.get("name").and_then(serde_json::Value::as_str).unwrap_or_default().into(),
                     arguments: block.get("input").cloned().unwrap_or(serde_json::Value::Null),
                 }),
                 // Carried, not read: the signature covers these bytes, and the
                 // next request of this turn is refused without them.
-                Some("thinking" | "redacted_thinking") if stop_reason.allows_tool_calls() => {
+                Some("thinking" | "redacted_thinking") if admit_state => {
                     let mut block = block;
                     block["rook_anthropic_scope"] = serde_json::json!(self.context_key);
                     reasoning.push(block);
@@ -301,7 +303,6 @@ impl Provider for Anthropic {
 
         let stop_reason = stop_reason.with_tool_calls(!tool_calls.is_empty());
         let usage_reported = wire.usage.reported();
-        let completion_confirmed = wire.stop_reason.is_some();
         Ok(crate::Completion {
             dispatch: self.dispatch_identity(),
             usage_reported,
@@ -464,8 +465,9 @@ impl Provider for Anthropic {
             }
 
             if !completion_confirmed && let Some(error) = frames.trailing_error() { Err(error)?; }
-            let stop_reason = stop.unwrap_or(StopReason::EndTurn).with_tool_calls(!building.is_empty());
-            if stop_reason.allows_tool_calls() {
+            let stop_reason = stop.unwrap_or(StopReason::EndTurn)
+                .with_tool_calls(completion_confirmed && !building.is_empty());
+            if completion_confirmed && stop_reason.allows_tool_calls() {
                 // Send replayable reasoning before calls, in provider order.
                 for (_, block) in thinking {
                     match block {

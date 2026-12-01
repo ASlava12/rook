@@ -182,12 +182,9 @@ impl Assembler {
     }
 
     pub fn finish(mut self) -> Response {
-        let (stop_reason, usage, model) = self.finished.unwrap_or((
-            if self.tool_calls.is_empty() { StopReason::EndTurn } else { StopReason::ToolUse },
-            Usage::default(),
-            String::new(),
-        ));
-        if !stop_reason.allows_tool_calls() {
+        let (stop_reason, usage, model) =
+            self.finished.unwrap_or((StopReason::EndTurn, Usage::default(), String::new()));
+        if !self.completion.confirmed() || !stop_reason.allows_tool_calls() {
             self.tool_calls.clear();
             self.reasoning_blocks.clear();
         }
@@ -303,4 +300,46 @@ pub(crate) fn json_bytes(value: &serde_json::Value) -> Result<usize> {
     let mut count = Count(0);
     serde_json::to_writer(&mut count, value).map_err(|e| crate::LlmError::Decode(e.to_string()))?;
     Ok(count.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_releases_calls_and_reasoning_only_after_confirmed_completion() {
+        for (done, reported, expected) in
+            [(false, Some(true), false), (true, Some(false), false), (true, None, true)]
+        {
+            let mut assembled = Assembler::default();
+            assembled.push(Delta::Text("partial".into())).unwrap();
+            assembled.push(Delta::ReasoningDone(serde_json::json!({"signature":"fixture"}))).unwrap();
+            assembled
+                .push(Delta::ToolCall(ToolCall {
+                    id: "call".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({}),
+                }))
+                .unwrap();
+            if let Some(completion_confirmed) = reported {
+                assembled
+                    .push(Delta::ResponseMetadata { usage_reported: false, completion_confirmed })
+                    .unwrap();
+            }
+            if done {
+                assembled
+                    .push(Delta::Done {
+                        stop_reason: StopReason::ToolUse,
+                        usage: Usage::default(),
+                        model: "fixture".into(),
+                    })
+                    .unwrap();
+            }
+            let result = assembled.finish_with_metadata();
+            assert_eq!(result.completion_confirmed, expected);
+            assert_eq!(result.response.message.tool_calls.len(), usize::from(expected));
+            assert_eq!(result.response.message.reasoning.len(), usize::from(expected));
+            assert_eq!(result.response.message.content, "partial");
+        }
+    }
 }

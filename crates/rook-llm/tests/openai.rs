@@ -81,6 +81,19 @@ async fn a_buffered_call_cannot_override_a_content_filter() {
     assert_eq!(result.response.usage.output_tokens, 1);
 }
 
+#[tokio::test]
+async fn a_chat_completion_without_a_finish_reason_preserves_text_and_usage_only() {
+    let reply = r#"{"choices":[{"message":{"content":"partial","tool_calls":[{"id":"call","function":{"name":"read_file","arguments":"{}"}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+    let (url, _) = serve_with(reply).await;
+    let model = OpenAiCompatible::new("test/model", "model", Config::new(url, None, 8192)).unwrap();
+    let result = model.complete_with_metadata(Request::new(vec![Message::user("hello")])).await.unwrap();
+    assert!(!result.completion_confirmed);
+    assert!(result.usage_reported);
+    assert_eq!(result.response.usage.output_tokens, 1);
+    assert_eq!(result.response.message.content, "partial");
+    assert!(result.response.message.tool_calls.is_empty());
+}
+
 async fn sent(model: &str, effort: Option<Effort>) -> serde_json::Value {
     let (url, seen) = serve().await;
     let mut request = Request::new(vec![Message::user("hi")]);
