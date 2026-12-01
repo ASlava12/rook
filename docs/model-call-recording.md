@@ -85,7 +85,8 @@ eligibility still depend on the attempt's existing terminal evidence.
 When a provider gives exact input and window counts and the input fits, Rook
 can retry an early output refusal with the remaining tokens. This limit applies
 to that request. An explicit model output ceiling applies to later requests
-while the same provider instance is active. A limit reported to the user after
+while the same provider instance is active. A numeric parameter bound without
+model scope also applies to the current request. A limit reported to the user after
 generation comes from the completed attempt's request, including any reduction
 during a retry.
 

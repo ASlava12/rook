@@ -738,3 +738,94 @@ async fn an_explicit_model_output_ceiling_can_be_below_the_heuristic_floor() {
         assert_eq!(body["max_tokens"], expected);
     }
 }
+
+#[tokio::test]
+async fn a_416_with_an_explicit_completion_limit_sets_the_model_ceiling() {
+    let (url, sent) = recording(vec![(
+        "416 Range Not Satisfiable",
+        r#"{"error":{"message":"max_completion_tokens is limited to 16384 for gpt-5-mini"}}"#,
+    )])
+    .await;
+    let provider = reasoning_provider(url);
+    let mut request = thinking_hard();
+    request.max_output_tokens = 20_000;
+    provider.complete(request.clone()).await.unwrap();
+    provider.complete(request).await.unwrap();
+    assert_eq!(provider.model_output_limit(), Some(16_384));
+
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    for (raw, expected) in sent.iter().zip([20_000, 16_384, 16_384]) {
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["max_completion_tokens"], expected);
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+}
+
+#[tokio::test]
+async fn a_numeric_parameter_bound_without_model_scope_is_request_local() {
+    for (status, message) in [
+        ("400 Bad Request", "max_tokens exceeds the limit of 3072"),
+        ("400 Bad Request", "Range of max_tokens should be [ 1 , 3072 ]"),
+        ("422 Unprocessable Content", "'max_tokens' must be at most 3072 tokens."),
+    ] {
+        let body = serde_json::json!({"error":{"message":message}}).to_string();
+        let (url, sent) = recording(vec![(status, body)]).await;
+        let provider = provider(url);
+        let mut request = Request::new(Vec::new());
+        request.max_output_tokens = 20_000;
+        provider.complete(request.clone()).await.unwrap();
+        provider.complete(request).await.unwrap();
+        assert_eq!(provider.model_output_limit(), None);
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3, "{message}");
+        for (raw, expected) in sent.iter().zip([20_000, 3072, 20_000]) {
+            let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(body["max_tokens"], expected, "{message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_416_without_a_numeric_completion_limit_only_reduces_the_refused_request() {
+    let (url, sent) = recording(vec![(
+        "416 Range Not Satisfiable",
+        r#"{"error":{"message":"max_completion_tokens is limited for this model"}}"#,
+    )])
+    .await;
+    let provider = reasoning_provider(url);
+    let mut request = thinking_hard();
+    request.max_output_tokens = 20_000;
+    provider.complete(request.clone()).await.unwrap();
+    provider.complete(request).await.unwrap();
+    assert_eq!(provider.model_output_limit(), None);
+
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    for (raw, expected) in sent.iter().zip([20_000, 10_000, 20_000]) {
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["max_completion_tokens"], expected);
+    }
+}
+
+#[tokio::test]
+async fn unrelated_ranges_and_incompatible_numeric_bounds_preserve_the_refusal() {
+    for (status, code, message) in [
+        ("416 Range Not Satisfiable", 416, "requested byte range is invalid"),
+        ("416 Range Not Satisfiable", 416, "max_completion_tokens is limited to 0 for gpt-5-mini"),
+        ("400 Bad Request", 400, "max_tokens exceeds the limit of 2048 tokens per minute"),
+        ("400 Bad Request", 400, "max_tokens exceeds the limit of 4096"),
+        ("400 Bad Request", 400, "Range of max_tokens should be [2048, 1024]"),
+    ] {
+        let body = serde_json::json!({"error":{"message":message}}).to_string();
+        let (url, sent) = recording(vec![(status, body.clone())]).await;
+        let provider = reasoning_provider(url);
+        let refused = provider.complete(thinking_hard()).await.unwrap_err();
+        assert!(
+            matches!(refused, LlmError::Status { status, body: original, .. } if status == code && original == body)
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1, "{message}");
+        assert_eq!(provider.model_output_limit(), None);
+    }
+}

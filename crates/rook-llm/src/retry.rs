@@ -331,33 +331,30 @@ fn use_credit_limit(error: &LlmError, request: &mut Request, retried: &mut bool)
     true
 }
 
-/// Whether a refusal is about how much output was asked for.
-///
-/// A refusal can point to the output field without stating a usable numeric
-/// limit. This is the fallback when the precise formats are absent.
-fn names_the_output(error: &LlmError) -> bool {
-    let LlmError::Status { status: 400 | 422, body, .. } = error else { return false };
-    let Some(message) = provider_message(body) else { return false };
-    let Some((field, tail)) =
-        message.trim_start_matches(['\'', '"', '`']).split_once([' ', '\'', '"', '`', ':'])
-    else {
-        return false;
-    };
-    let tail = tail.trim_start_matches([' ', '\'', '"', '`', ':']);
+fn output_parameter_detail(message: &str) -> Option<&str> {
+    let (field, tail) =
+        message.trim_start_matches(['\'', '"', '`']).split_once([' ', '\'', '"', '`', ':'])?;
     matches!(
         field,
         "max_tokens" | "max_completion_tokens" | "max_output_tokens" | "maxtokens" | "maxoutputtokens"
-    ) && [
-        "is too large",
-        "is too high",
-        "exceeds the model output limit",
-        "exceeds the limit",
-        "must be at most ",
-        "must be less than or equal to ",
-    ]
-    .iter()
-    .any(|prefix| tail.starts_with(prefix))
-        && !names_the_context(error)
+    )
+    .then(|| tail.trim_start_matches([' ', '\'', '"', '`', ':']))
+}
+
+/// A refusal that identifies an oversized output allowance without a number.
+fn names_the_output(error: &LlmError) -> bool {
+    let LlmError::Status { status, body, .. } = error else { return false };
+    let Some(message) = provider_message(body) else { return false };
+    let message = message.trim_end_matches('.');
+    match status {
+        416 => message == "max_completion_tokens is limited for this model",
+        400 | 422 if !names_the_context(error) => output_parameter_detail(message).is_some_and(|detail| {
+            matches!(detail, "exceeds the model output limit" | "exceeds the limit")
+                || detail.starts_with("is too large")
+                || detail.starts_with("is too high")
+        }),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -420,9 +417,31 @@ pub fn reported_context_window(error: &LlmError) -> Option<usize> {
     Some(window as usize)
 }
 
+fn parameter_upper_bound(message: &str) -> Option<u32> {
+    if let Some(range) = message.strip_prefix("range of max_tokens should be [") {
+        let (minimum, maximum) = range.strip_suffix(']')?.split_once(',')?;
+        let maximum = maximum.trim().parse::<u32>().ok()?;
+        return (minimum.trim().parse::<u32>().ok()? <= maximum).then_some(maximum);
+    }
+    let detail = output_parameter_detail(message)?;
+    let limit = ["exceeds the limit of ", "must be at most ", "must be less than or equal to "]
+        .into_iter()
+        .find_map(|prefix| detail.strip_prefix(prefix))?;
+    limit.strip_suffix(" tokens").unwrap_or(limit).parse().ok()
+}
+
 fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit> {
-    let LlmError::Status { status: 400 | 422, body, .. } = error else { return None };
+    let LlmError::Status { status: status @ (400 | 416 | 422), body, .. } = error else { return None };
     let message = provider_message(body)?;
+    if *status == 416 {
+        // Scaleway returns an explicit model-specific completion ceiling.
+        let (limit, model) =
+            message.strip_prefix("max_completion_tokens is limited to ")?.split_once(" for ")?;
+        let model = model.trim_end_matches('.');
+        let limit = limit.parse::<u32>().ok()?;
+        return (model.split_ascii_whitespace().next() == Some(model) && (1..requested).contains(&limit))
+            .then_some(OutputLimit::ForModel(limit));
+    }
     if let Some((sent, tail)) = message.strip_prefix("max_tokens: ").and_then(|s| s.split_once(" > ")) {
         let (limit, scope) = tail.split_once(", which is ")?;
         let scope = scope.trim_end_matches('.');
@@ -434,6 +453,10 @@ fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit
         let limit = limit.parse::<u32>().ok()?;
         return (sent.parse::<u32>().ok()? == requested && (1..requested).contains(&limit))
             .then_some(OutputLimit::ForModel(limit));
+    }
+    if let Some(limit) = parameter_upper_bound(message.trim_end_matches('.')) {
+        return ((1..requested).contains(&limit) && !names_the_context(error))
+            .then_some(OutputLimit::ForRequest(limit));
     }
 
     // Both vLLM formats give the window and the prompt size for this request.
