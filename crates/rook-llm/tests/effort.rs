@@ -474,7 +474,7 @@ async fn model_specific_levels_and_reports_match_the_http_contract() {
 }
 
 #[tokio::test]
-async fn google_output_refusal_reduces_the_limit_without_losing_the_thinking_level() {
+async fn google_output_refusal_reduces_only_the_refused_request_and_keeps_thinking() {
     let (url, seen) = server(vec![
         (400, r#"{"error":{"message":"maxOutputTokens exceeds output limit"}}"#),
         (200, GOOGLE),
@@ -503,11 +503,12 @@ async fn google_output_refusal_reduces_the_limit_without_losing_the_thinking_lev
     let bodies = seen.lock().unwrap();
     assert_eq!(bodies.len(), 3);
     let initial = Request::new(Vec::new()).max_output_tokens;
-    for (body, expected) in bodies.iter().zip([initial, initial / 2, initial / 2]) {
+    for (body, expected) in bodies.iter().zip([initial, initial / 2, initial]) {
         assert_eq!(body["generationConfig"]["maxOutputTokens"], expected);
         assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
         assert!(body["generationConfig"]["thinkingConfig"].get("thinkingBudget").is_none());
     }
+    assert_eq!(provider.model_output_limit(), None);
 }
 
 #[tokio::test]

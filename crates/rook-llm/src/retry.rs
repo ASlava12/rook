@@ -349,8 +349,13 @@ fn names_the_output(error: &LlmError) -> bool {
     match status {
         416 => message == "max_completion_tokens is limited for this model",
         400 | 422 if !names_the_context(error) => output_parameter_detail(message).is_some_and(|detail| {
-            matches!(detail, "exceeds the model output limit" | "exceeds the limit")
-                || detail.starts_with("is too large")
+            matches!(
+                detail,
+                "exceeds output limit"
+                    | "exceeds the output limit"
+                    | "exceeds the model output limit"
+                    | "exceeds the limit"
+            ) || detail.starts_with("is too large")
                 || detail.starts_with("is too high")
         }),
         _ => false,
