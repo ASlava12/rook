@@ -12,7 +12,10 @@ use rook_llm::{
     Response, ResponseStream,
 };
 
-use super::{Entry, LiveProbe, LoadedWindow, Settings, credential, decode_cache, now, read, remember};
+use super::{
+    Entry, LiveProbe, LoadedWindow, Settings, credential, decode_cache, now, read, read_loaded_window,
+    remember,
+};
 use crate::{Config, Vault};
 
 pub(crate) struct Snapshot {
@@ -102,10 +105,22 @@ struct Observed {
 }
 
 impl Observed {
+    fn cached_loaded_window(&self) -> Option<LoadedWindow> {
+        if !self.settings.cache_enabled {
+            return None;
+        }
+        read_loaded_window(&self.directory, self.settings, &self.scope, &self.credential, &self.model, now())
+    }
+
+    fn retain_loaded_window(&self, candidate: Option<LoadedWindow>) -> bool {
+        let mut live = self.live_window.lock().unwrap_or_else(|error| error.into_inner());
+        *live = LoadedWindow::latest(*live, candidate);
+        live.is_some()
+    }
+
     fn record_models(&self, models: &[ModelInfo], live_probe: Option<LiveProbe<'_>>, observed_at: u64) {
         let received = live_probe.and_then(|probe| probe.window(models, observed_at));
-        let mut candidate = received;
-        if self.settings.cache_enabled {
+        let retained = if self.settings.cache_enabled {
             match remember(
                 &self.directory,
                 self.settings,
@@ -115,13 +130,18 @@ impl Observed {
                 models,
                 live_probe,
             ) {
-                Ok(retained) => candidate = LoadedWindow::latest(received, retained),
-                Err(error) => tracing::debug!(kind=?error.kind(),"model observations could not be cached"),
+                Ok(retained) => retained,
+                Err(error) => {
+                    tracing::debug!(kind=?error.kind(),"model observations could not be cached");
+                    live_probe.and_then(|_| self.cached_loaded_window())
+                }
             }
-        }
+        } else {
+            None
+        };
+        let candidate = LoadedWindow::latest(received, retained);
         if candidate.is_some() {
-            let mut live = self.live_window.lock().unwrap_or_else(|error| error.into_inner());
-            *live = LoadedWindow::latest(*live, candidate);
+            self.retain_loaded_window(candidate);
         }
     }
 
@@ -339,17 +359,22 @@ impl Provider for Observed {
         {
             return Ok(Some(window));
         }
-        let models = self.inner.models_with(limits).await?;
+        let reply = self.inner.models_with(limits).await;
         let observed_at = now();
         if let Some(probe) = probe {
-            // A live listing without the selected allocation leaves the last
-            // confirmed allocation available to the next provider instance.
-            if probe.window(&models, observed_at).is_none() {
-                return Ok(None);
+            if let Ok(models) = &reply
+                && probe.window(models, observed_at).is_some()
+            {
+                self.record_models(models, Some(probe), observed_at);
+                return Ok(self.known_context_window());
             }
-            self.record_models(&models, Some(probe), observed_at);
-            return Ok(self.known_context_window());
+            // This provider may predate a confirmation published by another turn.
+            if self.retain_loaded_window(self.cached_loaded_window()) {
+                return Ok(self.known_context_window());
+            }
+            return reply.map(|_| None);
         }
+        let models = reply?;
         self.record_models(&models, None, observed_at);
         Ok(models
             .iter()
@@ -391,12 +416,15 @@ mod tests {
             panic!("this fixture only lists models")
         }
         async fn models_with(&self, _: CatalogLimits) -> rook_llm::Result<Vec<ModelInfo>> {
-            let window = if self.0.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                self.0.first_started.notify_one();
-                self.0.release_first.notified().await;
-                32768
-            } else {
-                8192
+            let window = match self.0.calls.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    self.0.first_started.notify_one();
+                    self.0.release_first.notified().await;
+                    32768
+                }
+                1 => 8192,
+                2 => return Ok(Vec::new()),
+                _ => return Err(LlmError::Other("fixture catalog unavailable".into())),
             };
             Ok(vec![ModelInfo {
                 id: "one".into(),
@@ -413,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_delayed_live_probe_cannot_replace_the_newer_window() {
-        for cache_enabled in [false, true] {
+        for (cache_enabled, busy) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let probes = Arc::new(Probes::default());
             let provider = || {
@@ -432,6 +460,8 @@ mod tests {
             };
             let first = provider();
             let second = if cache_enabled { provider() } else { first.clone() };
+            let missing = if cache_enabled { provider() } else { first.clone() };
+            let unavailable = if cache_enabled { provider() } else { first.clone() };
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 let waiting = first.clone();
                 let earlier = tokio::spawn(async move {
@@ -442,18 +472,37 @@ mod tests {
                     second.discover_context_window(CatalogLimits::default()).await.unwrap(),
                     Some(8192)
                 );
+                let _writer = busy.then(|| {
+                    let file =
+                        rook_contain::files::lock_file(dir.path(), std::path::Path::new(super::super::LOCK))
+                            .unwrap();
+                    file.try_lock().unwrap();
+                    super::super::CacheLock(file)
+                });
                 probes.release_first.notify_one();
                 assert_eq!(
                     earlier.await.unwrap(),
                     Some(8192),
-                    "stale probe; cache enabled = {cache_enabled}"
+                    "stale probe; cache enabled = {cache_enabled}, writer busy = {busy}"
                 );
                 assert_eq!(first.known_context_window(), Some(8192));
+                for (provider, catalog) in [(missing, "missing model"), (unavailable, "unavailable")] {
+                    assert_eq!(
+                        provider.discover_context_window(CatalogLimits::default()).await.unwrap(),
+                        Some(8192),
+                        "{catalog}; cache enabled = {cache_enabled}, writer busy = {busy}"
+                    );
+                    assert_eq!(provider.known_context_window(), Some(8192));
+                }
                 if cache_enabled {
                     let entries = read(dir.path(), first.settings).unwrap();
                     assert_eq!(entries[0].loaded_window.unwrap().tokens, 8192);
                     let listing = decode_cache(&entries[0], now(), first.settings, true).unwrap();
                     assert_eq!(listing.models[0].context_window, Some(8192));
+                } else {
+                    let error =
+                        provider().discover_context_window(CatalogLimits::default()).await.unwrap_err();
+                    assert_eq!(error.to_string(), "fixture catalog unavailable");
                 }
             })
             .await

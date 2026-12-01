@@ -158,6 +158,15 @@ impl<'a> LiveProbe<'a> {
 }
 
 impl Entry {
+    fn fresh_loaded_window_for(&self, id: &str, current: u64, settings: Settings) -> Option<LoadedWindow> {
+        let legacy_model = if self.loaded_window.is_none() {
+            decode_cache(self, current, settings, true).ok()?.models.into_iter().find(|model| model.id == id)
+        } else {
+            None
+        };
+        self.fresh_loaded_window(legacy_model.as_ref(), current, settings)
+    }
+
     fn fresh_loaded_window(
         &self,
         model: Option<&ModelInfo>,
@@ -367,6 +376,28 @@ fn read(directory: &Path, settings: Settings) -> io::Result<Vec<Entry>> {
     rook_llm::catalog::entries(&text, "entries", settings.cache_max_entries).map_err(io::Error::other)
 }
 
+fn read_loaded_window(
+    directory: &Path,
+    settings: Settings,
+    scope: &str,
+    credential: &str,
+    model: &str,
+    current: u64,
+) -> Option<LoadedWindow> {
+    // The catalog file is replaced atomically. Read the last published value
+    // even when a different writer holds the separate update lock.
+    read(directory, settings)
+        .ok()?
+        .into_iter()
+        .find(|entry| {
+            entry.scope == scope
+                && entry.credential == credential
+                && entry.complete
+                && entry.observed_at <= current
+        })?
+        .fresh_loaded_window_for(model, current, settings)
+}
+
 /// A bounded serializer does not first allocate an oversize JSON string and
 /// check it afterward. The same cap covers escaped model names and metadata.
 pub(crate) fn encode(value: &impl Serialize, maximum: usize) -> io::Result<Vec<u8>> {
@@ -436,16 +467,7 @@ fn remember(
         if previous.credential != credential {
             return None;
         }
-        let legacy_model = if previous.loaded_window.is_none() {
-            decode_cache(previous, observed_at, settings, true)
-                .ok()?
-                .models
-                .into_iter()
-                .find(|model| model.id == id)
-        } else {
-            None
-        };
-        previous.fresh_loaded_window(legacy_model.as_ref(), observed_at, settings)
+        previous.fresh_loaded_window_for(id, observed_at, settings)
     });
     let loaded_window = LoadedWindow::latest(previous_window, confirmed);
     let probe_started_at = live_probe.map(|probe| probe.started_at);
@@ -518,6 +540,10 @@ mod tests {
         let lm_studio = Some(LiveProbe { model: "one", started_at: 1 });
         // Simulate the old file format without the independent observation.
         remember(dir.path(), settings, "route", "account", 10, std::slice::from_ref(&loaded), None).unwrap();
+        let read_window = |scope, credential, current| {
+            read_loaded_window(dir.path(), settings, scope, credential, "one", current)
+        };
+        assert_eq!(read_window("route", "account", 11).unwrap().tokens, 8192);
         remember(dir.path(), settings, "route", "account", 12, std::slice::from_ref(&unloaded), lm_studio)
             .unwrap();
         remember(dir.path(), settings, "route", "account", 19, &[model("another")], lm_studio).unwrap();
@@ -526,6 +552,10 @@ mod tests {
         assert_eq!(cached.observed_at, 19);
         let window = cached.fresh_loaded_window(None, 19, settings).unwrap();
         assert_eq!((window.tokens, window.observed_at), (8192, 10));
+        assert_eq!(read_window("route", "account", 19), Some(window));
+        assert_eq!(read_window("route", "another-account", 19), None);
+        assert_eq!(read_window("another-route", "account", 19), None);
+        assert_eq!(read_window("route", "account", 20), None);
         assert!(cached.fresh_loaded_window(None, 20, settings).is_none());
         assert!(cached.fresh_loaded_window(None, 9, settings).is_none());
         remember(dir.path(), settings, "route", "account", 20, std::slice::from_ref(&unloaded), lm_studio)

@@ -1162,7 +1162,9 @@ the step limit. Later checks can tighten the current turn's budget. The cache
 keeps the last confirmed window until its original expiry, even if a newer
 catalog lists the model as unloaded. The catalog still shows the latest
 reported load state. When probes overlap, Rook uses their start order so a
-delayed reply cannot replace a newer confirmed window. A configured window can
+delayed reply cannot replace a newer confirmed window. If a probe cannot
+confirm the window or the cache is busy, Rook can still use the latest
+confirmed window already published for the route. A configured window can
 lower the budget. For
 every provider, the input estimate includes the advertised tool schemas from
 the first request. The generation cap fits
