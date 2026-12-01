@@ -4,8 +4,11 @@
 //! dispatch, skill loading, what reaches the session log, and what the system
 //! prompt actually contains.
 
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+#[path = "../../../tests/support/cargo_fixture.rs"]
+mod cargo_fixture;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use rook_core::agent::AgentLoop;
@@ -638,30 +641,9 @@ async fn a_turn_reports_what_it_wrote() {
     assert!(note.starts_with("wrote 2 files:"), "{note}");
 }
 
-/// The mock language server from `rook-lsp`, which no other crate can name
-/// through `CARGO_BIN_EXE_`: found beside this test binary, and built here.
-///
-/// Built every run rather than only when missing. Nothing in this crate's
-/// build touches it, so a change to the mock would otherwise be tested
-/// against the copy the last full build left — which is the same trap the
-/// daemon tests document, and it caught this test on its first run.
-fn lsp_mock() -> PathBuf {
-    static BUILT: std::sync::Once = std::sync::Once::new();
-    let path = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .and_then(|deps| deps.parent())
-        .unwrap()
-        .join(if cfg!(windows) { "lsp-mock.exe" } else { "lsp-mock" });
-    BUILT.call_once(|| {
-        let built = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-p", "rook-lsp", "--bin", "lsp-mock"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status();
-        assert!(built.is_ok_and(|s| s.success()), "could not build lsp-mock");
-    });
-    assert!(path.exists(), "{} is still not there after building it", path.display());
-    path
+fn lsp_mock() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    cargo_fixture::fixture_binary(&BUILT, "rook-lsp", "lsp-mock")
 }
 
 /// A model has to think to ask `diagnostics`; it never has to think to read
@@ -11373,10 +11355,8 @@ async fn transient_connection_secrets_remain_redacted_in_actual_delegated_tool_h
 }
 
 fn external_acp_fixture(mode: &str, receipt: &std::path::Path) -> Fixture {
-    let exe = std::env::current_exe().unwrap();
-    let debug = exe.parent().unwrap().parent().unwrap();
-    let binary = debug.join(if cfg!(windows) { "mcp-mock.exe" } else { "mcp-mock" });
-    assert!(binary.is_file(), "build the owned fixture first: cargo build -p rook-mcp --bin mcp-mock");
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    let binary = cargo_fixture::fixture_binary(&BUILT, "rook-mcp", "mcp-mock");
     let mut config = Config::default();
     config.acp_executor.profiles.insert(
         "owned".into(),

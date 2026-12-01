@@ -4,6 +4,11 @@
 //! about a symbol, and the first configured server was a `rust-analyzer` shim
 //! that cannot start. rustup installs one whether or not the component is.
 
+#[path = "../../../tests/support/cargo_fixture.rs"]
+mod cargo_fixture;
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rook_core::lsp::Servers;
@@ -17,9 +22,8 @@ fn mock(
     log: &std::path::Path,
     gate: Option<&std::path::Path>,
 ) -> ServerConfig {
-    let debug = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf();
-    let binary = debug.join(if cfg!(windows) { "lsp-mock.exe" } else { "lsp-mock" });
-    assert!(binary.is_file(), "build the owned fixture first: cargo build -p rook-lsp --bin lsp-mock");
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    let binary = cargo_fixture::fixture_binary(&BUILT, "rook-lsp", "lsp-mock");
     let mut args = vec![format!("--initialize-log={}", log.display())];
     if let Some(gate) = gate {
         args.push(format!("--initialize-gate={}", gate.display()));

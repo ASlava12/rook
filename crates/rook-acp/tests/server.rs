@@ -4,7 +4,11 @@
 //! which is where a wrong field name silently produces an editor that renders
 //! nothing.
 
-use std::path::PathBuf;
+#[path = "../../../tests/support/cargo_fixture.rs"]
+mod cargo_fixture;
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rook_core::{Config, Rook};
@@ -19,6 +23,11 @@ struct Editor {
     rook: std::sync::Arc<Rook>,
     serve: tokio::task::JoinHandle<std::io::Result<()>>,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+fn mcp_mock() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    cargo_fixture::fixture_binary(&BUILT, "rook-mcp", "mcp-mock")
 }
 
 impl Editor {
@@ -1766,10 +1775,7 @@ async fn stdio_mcp_runs_in_the_selected_project_reuses_its_owned_process_and_sto
     let _turn = provider_lock().await;
     let project = tempfile::tempdir().unwrap();
     let receipts = tempfile::tempdir().unwrap();
-    let executable = std::env::current_exe().unwrap();
-    let target = executable.parent().unwrap().parent().unwrap();
-    let mock = target.join("mcp-mock");
-    assert!(mock.is_file(), "build the existing MCP fixture before this focused test: {mock:?}");
+    let mock = mcp_mock();
     let receipt = receipts.path().join("mcp-owner.json");
     let declaration = serde_json::json!({"name":"stdio-owned","command":mock,"args":["workspace-probe"],"env":[{"name":"MCP_MOCK_RECEIPT","value":receipt},{"name":"MCP_MOCK_TOKEN","value":"stdio-ephemeral-secret-value"}]});
     let mut config = Config::default();
@@ -1900,10 +1906,7 @@ async fn an_external_executor_reads_the_child_editors_buffer_with_bounded_copy_a
             scripted_call("delegate", serde_json::json!({"task":"read selected lines","executor":"owned"}))
                 .await;
         unsafe { std::env::set_var("OLLAMA_HOST", &base) };
-        let exe = std::env::current_exe().unwrap();
-        let debug = exe.parent().unwrap().parent().unwrap();
-        let mock = debug.join(if cfg!(windows) { "mcp-mock.exe" } else { "mcp-mock" });
-        assert!(mock.is_file(), "build mcp-mock first");
+        let mock = mcp_mock();
         let receipts = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.agent.model = "ollama/scripted".into();
