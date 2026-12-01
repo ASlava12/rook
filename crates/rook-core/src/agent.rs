@@ -1343,6 +1343,7 @@ impl<'a> AgentLoop<'a> {
         let mut stuck = false;
         let mut checked_goal = false;
         let mut open_goal_check: Option<checks::GoalRejection> = None;
+        let mut latest_user_instruction = None;
         let mut completion_retries = 0;
         let mut worth_compacting = true;
         // Once per turn: an endpoint that refuses the length twice is not
@@ -1399,10 +1400,11 @@ impl<'a> AgentLoop<'a> {
             // one place a user message may go, and it is what makes a turn
             // steerable instead of only stoppable.
             let incoming = self.incoming()?;
-            if self.hear_all(incoming, &mut messages, &mut on_progress)?
-                && let Some(rejection) = &mut open_goal_check
-            {
-                rejection.draft = None;
+            if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
+                latest_user_instruction = Some(instruction);
+                if let Some(rejection) = &mut open_goal_check {
+                    rejection.draft = None;
+                }
             }
             self.hear_agents(&mut messages)?;
             if self.managed_stopped()? {
@@ -2133,12 +2135,7 @@ impl<'a> AgentLoop<'a> {
                         let decision = self
                             .completion_check(
                                 prompt,
-                                messages
-                                    .iter()
-                                    .rev()
-                                    .find(|m| m.role == Role::User)
-                                    .map(|m| m.content.as_str())
-                                    .unwrap_or(prompt),
+                                latest_user_instruction.as_deref().unwrap_or(prompt),
                                 &response.message.content,
                                 &mut outcome,
                                 did_something,
@@ -2154,10 +2151,11 @@ impl<'a> AgentLoop<'a> {
                         }
                         if !said.is_empty() {
                             messages.push(carried.clone());
-                            if self.hear_all(said, &mut messages, &mut on_progress)?
-                                && let Some(rejection) = &mut open_goal_check
-                            {
-                                rejection.draft = None;
+                            if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
+                                latest_user_instruction = Some(instruction);
+                                if let Some(rejection) = &mut open_goal_check {
+                                    rejection.draft = None;
+                                }
                             }
                             continue;
                         }
@@ -2249,10 +2247,11 @@ impl<'a> AgentLoop<'a> {
                     return Ok((outcome, false));
                 }
                 messages.push(carried.clone());
-                if self.hear_all(said, &mut messages, &mut on_progress)?
-                    && let Some(rejection) = &mut open_goal_check
-                {
-                    rejection.draft = None;
+                if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
+                    latest_user_instruction = Some(instruction);
+                    if let Some(rejection) = &mut open_goal_check {
+                        rejection.draft = None;
+                    }
                 }
                 continue;
             }

@@ -122,12 +122,12 @@ impl AgentLoop<'_> {
         incoming: Vec<Incoming>,
         messages: &mut Vec<rook_llm::Message>,
         progress: &mut impl FnMut(Progress<'_>),
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let before = messages.len();
         for entry in incoming {
             self.hear(&entry, messages, progress)?;
         }
-        Ok(messages.len() > before)
+        Ok(messages.get(before..).and_then(|accepted| accepted.last()).map(|message| message.content.clone()))
     }
 
     pub(super) fn prepare_recipe(&mut self, prompt: &str) -> Result<Option<String>> {

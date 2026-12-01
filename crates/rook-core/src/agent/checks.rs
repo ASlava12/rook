@@ -161,6 +161,7 @@ impl GoalEvidence {
         limit: usize,
         base_used: usize,
     ) -> Option<(rook_llm::Request, String)> {
+        const OMITTED: &str = "[Recorded entries omitted to fit the checker request.]";
         let available = limit.checked_sub(base_used)?;
         let at = messages.iter().rposition(|message| message.role == rook_llm::Role::User)? + 1;
         let mut with_source = messages.to_vec();
@@ -169,11 +170,7 @@ impl GoalEvidence {
             self.span_limit.min(available.saturating_sub(crate::context::estimate_tokens(&self.guidance)));
         loop {
             let span = render_span(&self.entries, budget);
-            let text = if span.is_empty() && !self.entries.is_empty() {
-                "[Recorded entries omitted to fit the checker request.]"
-            } else {
-                &span
-            };
+            let text = if span.is_empty() && !self.entries.is_empty() { OMITTED } else { &span };
             let record = crate::sources::data("transcript", "this turn; recorded evidence", text);
             let source = format!("{}\n\n{record}", self.guidance);
             with_source[at].content.clone_from(&source);
@@ -183,10 +180,17 @@ impl GoalEvidence {
                 return Some((request, source));
             }
             if budget == 0 {
-                return None;
+                break;
             }
             budget /= 2;
         }
+        if self.entries.is_empty() {
+            return None;
+        }
+        // The full transcript guidance may also exceed the remaining room.
+        with_source[at].content = OMITTED.into();
+        let request = super::budget::prepare_request(std::borrow::Cow::Borrowed(&with_source), native_tools);
+        (super::budget::measure(&request.messages) <= limit).then(|| (request, OMITTED.into()))
     }
 }
 
@@ -584,6 +588,7 @@ impl<'a> AgentLoop<'a> {
              a request to check it. Changing the subject of that check is a failure.\n\n\
              For work in the workspace, inspect the current state and the recorded changes. \
              Use `holds` only when the goal is met and the turn respected the user's constraints. \
+             If the user required a command, use the checked turn's records to establish that it ran and what it printed. \
              For `fails`, identify the discrepancy and the evidence that shows it.\n{written}\n\n\
              For earlier evidence use session_recall {{\"session\":\"{parent}\",\"around\":{first}}}."
         );

@@ -26,7 +26,7 @@ impl Tool for RunCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_command".into(),
-            description: "Run a command (omit output by default). \
+            description: "Run a shell command, returning exit status and output in the foreground (omit output option for normal capture). \
                           The command runs in the workspace with time and output limits."
                 .into(),
             parameters: json!({

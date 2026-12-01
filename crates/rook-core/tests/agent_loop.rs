@@ -5141,7 +5141,10 @@ async fn default_requests_keep_the_delegate_command_and_edit_requirements() {
     assert_eq!(output["enum"], serde_json::json!(["auto", "raw"]));
     assert!(output.get("description").is_none());
     assert!(command.description.contains("omit output"));
+    assert!(command.description.contains("exit status and output"));
     assert_eq!(command.parameters["required"], serde_json::json!(["command"]));
+    assert!(requests[0].messages.iter().any(|message| message.role == Role::System
+        && message.content.contains("Follow the method the user explicitly requests")));
     let edit = tools.iter().find(|tool| tool.name == "edit_file").unwrap();
     assert!(edit.description.contains("edits[{old,new}]"), "{}", edit.description);
 }
@@ -9166,6 +9169,7 @@ async fn the_goal_checker_gets_the_exact_answer_to_compare_with_the_file() {
     assert_eq!(candidate["rook_source"]["content"], "1443");
     assert_eq!(candidate["rook_source"]["authority"], "data");
     assert!(instruction.contains("Compare the proposed reply directly with the evidence"));
+    assert!(instruction.contains("use the checked turn's records to establish that it ran"));
     assert!(requests[4].messages.last().unwrap().content.contains("the proposed reply says 1443"));
 }
 
@@ -9990,6 +9994,54 @@ async fn input_arriving_during_completion_is_delivered_before_the_turn_ends() {
     let checks = provider.checks.lock().unwrap();
     assert!(checks[1].messages.last().unwrap().content.contains("only give a plan"));
     assert!(saying.take().is_empty());
+}
+
+#[tokio::test]
+async fn completion_retries_keep_the_latest_user_command_above_harness_reminders() {
+    let f = fixture();
+    let session = f.rook.start_session("completion method").unwrap();
+    let command = "echo ROOK_COMMAND_OUTPUT";
+    let instruction = "Run `echo ROOK_COMMAND_OUTPUT` and report what it printed.";
+    let provider = Arc::new(CompletionProvider::new(
+        vec![
+            reply("Inspection done."),
+            reply("I will run it now."),
+            call("run_command", serde_json::json!({"command":command})),
+            reply("ROOK_COMMAND_OUTPUT"),
+        ],
+        vec![
+            reply(r#"{"action":"finish"}"#),
+            reply(r#"{"action":"continue"}"#),
+            reply(r#"{"action":"finish"}"#),
+        ],
+    ));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    agent.policy = Arc::new(
+        rook_tools::policy::Policy::compile(rook_tools::policy::Stance::Assist, &[command.into()], &[], &[])
+            .0,
+    );
+    let steer = agent.interjections.clone();
+    let outcome = agent
+        .run_with("Inspect the workspace.", |event| {
+            if matches!(event, rook_core::agent::Progress::Spent { input: 200, .. }) {
+                steer.say(instruction);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    assert_eq!(outcome.reply, "ROOK_COMMAND_OUTPUT");
+    let checks = provider.checks.lock().unwrap();
+    assert_eq!(checks.len(), 3);
+    for (check, expected) in checks.iter().zip(["Inspect the workspace.", instruction, instruction]) {
+        let body: serde_json::Value = serde_json::from_str(&check.messages[1].content).unwrap();
+        assert_eq!(body["latest_instruction"], expected, "{body}");
+    }
+    assert!(f.rook.transcript(session, 0, 100, 4096).unwrap().iter().any(|entry| entry.kind
+        == "tool-result"
+        && entry.label == "run_command"
+        && entry.body.starts_with("exit 0\n")
+        && entry.body.contains("ROOK_COMMAND_OUTPUT")));
 }
 
 #[tokio::test]
