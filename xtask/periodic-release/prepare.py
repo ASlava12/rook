@@ -1,6 +1,8 @@
 """Select a stable release from main and prepare a patch version if needed."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -97,14 +99,50 @@ def check_draft(tag):
     return True
 
 
+def fallback_due(source, head, published_at):
+    if source != head:
+        print("The successful CI revision is no longer the head of main")
+        return False
+    published = datetime.fromisoformat(published_at)
+    if datetime.now(timezone.utc) < published + timedelta(hours=3):
+        print("Less than three hours have passed since the previous release")
+        return False
+    return True
+
+
+def dispatch_fallback(source):
+    runs = json.loads(
+        run("gh", "run", "list", "--workflow", "periodic-release.yml", "--limit", "50", "--json", "status")
+    )
+    if any(entry["status"] != "completed" for entry in runs):
+        print("A periodic release is already running or queued")
+        return
+    url = run("gh", "workflow", "run", "periodic-release.yml", "--ref", "main",
+              "-f", "dry_run=false", "-f", f"ci_source={source}")
+    print(url)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--dispatch-if-due", action="store_true")
+    parser.add_argument("--ci-source", default="")
     args = parser.parse_args()
-    latest = run("gh", "release", "view", "--json", "tagName", "--jq", ".tagName")
+    if args.dispatch_if_due and not args.ci_source:
+        parser.error("--dispatch-if-due requires --ci-source")
+
+    recent_release = json.loads(run("gh", "release", "view", "--json", "tagName,publishedAt"))
+    latest = recent_release["tagName"]
+    sha = run("git", "rev-parse", "HEAD")
+    if args.ci_source and not fallback_due(args.ci_source, sha, recent_release["publishedAt"]):
+        return
+    if args.dispatch_if_due:
+        dispatch_fallback(sha)
+        return
+
     published = version(latest.removeprefix("v"))
     run("git", "merge-base", "--is-ancestor", f"{latest}^{{commit}}", "HEAD")
-    sha = run("git", "rev-parse", "HEAD")
     if sha == run("git", "rev-parse", f"{latest}^{{commit}}"):
         print(f"main already has {latest}")
         return

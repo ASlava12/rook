@@ -1,5 +1,7 @@
 """Exercise release preparation with temporary Git repositories."""
 
+from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import sys
@@ -45,6 +47,7 @@ class PrepareTests(unittest.TestCase):
         Path("agent.txt").write_text("first change\n", encoding="utf-8")
         self.commit("fix: preserve provider errors")
         self.output = root / "outputs"
+        self.dispatches = []
 
     def manifest(self, value):
         Path("Cargo.toml").write_text(
@@ -70,21 +73,31 @@ class PrepareTests(unittest.TestCase):
         GIT("git", "config", "user.email", BOT)
         return candidate
 
-    def invoke(self, *, dry_run=False):
+    def invoke(self, *, dry_run=False, ci_source="", dispatch=False, published_hours=4, runs=()):
         def commands(*args):
-            if args[0] == "gh":
-                self.assertEqual(args, ("gh", "release", "view", "--json", "tagName", "--jq", ".tagName"))
-                return "v1.2.3"
-            return GIT(*args)
+            if args[0] == "git":
+                return GIT(*args)
+            if args == ("gh", "release", "view", "--json", "tagName,publishedAt"):
+                published = datetime.now(timezone.utc) - timedelta(hours=published_hours)
+                return json.dumps({"tagName": "v1.2.3", "publishedAt": published.isoformat().replace("+00:00", "Z")})
+            if args == ("gh", "run", "list", "--workflow", "periodic-release.yml", "--limit", "50", "--json", "status"):
+                return json.dumps([{"status": status} for status in runs])
+            self.assertEqual(args, ("gh", "workflow", "run", "periodic-release.yml", "--ref", "main",
+                                    "-f", "dry_run=false", "-f", f"ci_source={ci_source}"))
+            self.dispatches.append(ci_source)
+            return "https://example.test/workflow/1"
 
         self.output.unlink(missing_ok=True)
-        argv = ["prepare.py", "--dry-run"] if dry_run else ["prepare.py"]
+        argv = ["prepare.py", f"--ci-source={ci_source}"]
+        if dry_run:
+            argv.append("--dry-run")
+        if dispatch:
+            argv.append("--dispatch-if-due")
         with patch.object(prepare, "run", commands), patch.object(sys, "argv", argv), patch.dict(
             os.environ, GITHUB_OUTPUT=str(self.output), CARGO_NET_OFFLINE="true"
         ):
             prepare.main()
-        if dry_run:
-            self.assertFalse(self.output.exists())
+        if not self.output.exists():
             return None
         return dict(line.split("=", 1) for line in self.output.read_text(encoding="utf-8").splitlines())
 
@@ -104,7 +117,7 @@ class PrepareTests(unittest.TestCase):
     def test_retry_refreshes_generated_notes_and_is_idempotent(self):
         self.setup_generated_candidate()
         original = GIT("git", "rev-parse", "HEAD")
-        self.invoke(dry_run=True)
+        self.assertIsNone(self.invoke(dry_run=True))
         self.assertEqual(GIT("git", "rev-parse", "HEAD"), original)
         self.assertEqual(GIT("git", "status", "--porcelain"), "")
         output = self.invoke()
@@ -132,6 +145,27 @@ class PrepareTests(unittest.TestCase):
         with patch.object(prepare, "check_draft", return_value=True):
             self.assertEqual(self.invoke(), {"tag": "v1.2.4", "source": candidate, "has_draft": "true"})
         self.assertEqual(GIT("git", "status", "--porcelain"), "")
+
+    def test_fallback_only_dispatches_a_current_source_when_due_and_idle(self):
+        source = GIT("git", "rev-parse", "HEAD")
+        self.invoke(ci_source=GIT("git", "rev-parse", "HEAD^"), dispatch=True)
+        self.invoke(ci_source=source, dispatch=True, published_hours=2)
+        self.invoke(ci_source=source, dispatch=True, runs=("completed", "queued"))
+        self.assertEqual(self.dispatches, [])
+        self.assertIsNone(self.invoke(ci_source=source, dispatch=True, published_hours=3, runs=("completed",)))
+        self.assertEqual(self.dispatches, [source])
+        self.assertEqual(GIT("git", "rev-parse", "HEAD"), source)
+        self.assertEqual(GIT("git", "status", "--porcelain"), "")
+
+    def test_fallback_planner_rechecks_the_revision_and_publication_time(self):
+        source = GIT("git", "rev-parse", "HEAD")
+        self.assertIsNone(self.invoke(ci_source=GIT("git", "rev-parse", "HEAD^")))
+        self.assertIsNone(self.invoke(ci_source=source, published_hours=2))
+        self.assertEqual(GIT("git", "rev-parse", "HEAD"), source)
+        self.assertEqual(GIT("git", "status", "--porcelain"), "")
+        output = self.invoke(ci_source=source, published_hours=3)
+        self.assertEqual(output["tag"], "v1.2.4")
+        self.assert_pushed(output["source"])
 
 
 if __name__ == "__main__":

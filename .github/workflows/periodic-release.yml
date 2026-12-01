@@ -9,6 +9,10 @@ on:
         description: Check which version would be released without changing Git or GitHub
         default: true
         type: boolean
+      ci_source:
+        description: Revision checked by CI when using the release fallback
+        default: ''
+        type: string
 
 concurrency:
   group: periodic-release-${{ github.repository }}
@@ -39,15 +43,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          CI_SOURCE: ${{ inputs.ci_source }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if [ "$DRY_RUN" = true ]; then
-            python3 xtask/periodic-release/prepare.py --dry-run
-          else
-            python3 xtask/periodic-release/prepare.py
-          fi
+          options=("--ci-source=$CI_SOURCE")
+          if [ "$DRY_RUN" = true ]; then options+=(--dry-run); fi
+          python3 xtask/periodic-release/prepare.py "${options[@]}"
 
   ci:
     needs: plan

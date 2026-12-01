@@ -18,6 +18,11 @@ precedence. Existing manual tags stay with the manual release process.
 Run the workflow manually with `dry_run` to check the selected version without
 changing Git or GitHub.
 
+A successful push CI run for the current `main` also checks the release cadence.
+After three hours without a publication, it can request a periodic release
+when no release run is active. The planner checks the CI revision and the
+publication time again before preparing the candidate.
+
 The source must pass formatting, workspace/all-target clippy and workspace
 tests. Inspect all ten required platform and standalone-web CI jobs on the release revision;
 the optional model smoke is separate evidence, including its failures.
