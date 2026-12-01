@@ -7086,6 +7086,55 @@ async fn a_verdict_reached_without_touching_anything_is_not_a_check() {
     assert_eq!(outcome.delegated.len(), 1);
 }
 
+#[tokio::test]
+async fn a_checker_distinguishes_a_missing_read_from_a_completed_command() {
+    for (observation, claim, answer, expected) in [
+        (
+            call("read_file", serde_json::json!({"path":"missing.txt"})),
+            "the missing file contains this value",
+            "The file agrees.\nVERDICT: holds",
+            "unproven",
+        ),
+        (
+            call("read_file", serde_json::json!({"path":"missing.txt"})),
+            "the missing file contains this value",
+            "The file contradicts it.\nVERDICT: fails",
+            "unproven",
+        ),
+        (
+            call("run_command", serde_json::json!({"command":"exit 7"})),
+            "the command succeeds",
+            "It exited with 7.\nVERDICT: fails",
+            "fails",
+        ),
+    ] {
+        let f = fixture();
+        let session = f.rook.start_session("check observations").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call("verify", serde_json::json!({"claim":claim})),
+            observation,
+            reply(answer),
+            reply("done"),
+        ]));
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        agent.run("Check the claim.").await.unwrap();
+
+        let said = f
+            .rook
+            .transcript(session, 0, usize::MAX, 4096)
+            .unwrap()
+            .into_iter()
+            .rfind(|event| event.kind == "tool-result" && event.label == "verify")
+            .unwrap()
+            .body;
+        assert!(said.contains(&format!("VERDICT: {expected}")), "{said}");
+        if expected == "unproven" {
+            assert!(!said.contains(answer), "the unsupported verdict should be removed: {said}");
+        }
+    }
+}
+
 /// Ids here are all the same shape, so "checked by 01M1N5…" reads as a fact —
 /// and a model handed that id to `forget`, twice in one turn, before going
 /// back to the claim. What the id names costs a word to say.

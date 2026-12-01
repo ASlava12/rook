@@ -48,6 +48,15 @@ fn without_verdict(reply: &str) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
+fn command_exited(rook: &crate::Rook, session: u128, seq: u64) -> bool {
+    let result = rook.store.events(session, seq, 1).ok().and_then(|events| events.into_iter().next());
+    let details = result.and_then(|event| crate::tool_details::load(rook, &event).ok().flatten());
+    matches!(
+        details.map(|details| details.result),
+        Some(crate::transcript::ToolResultDetails::Command { exit_code: Some(_), .. })
+    )
+}
+
 /// What a checker may spend before it must answer.
 ///
 /// It reads what the turn changed and perhaps runs one thing; it does not do
@@ -261,25 +270,27 @@ impl<'a> AgentLoop<'a> {
             .map(|since| since.join(", "));
 
         match checked {
-            Ok((id, child)) => {
+            Ok((id, child, observed)) => {
                 outcome.delegated.push(id.clone());
                 outcome.input_tokens += child.input_tokens;
                 outcome.output_tokens += child.output_tokens;
                 outcome.cached_tokens += child.cached_tokens;
                 match verdict_in(&child.reply) {
-                    // A verdict from a checker that ran nothing and read nothing
-                    // is the model's memory with a label on it, which is exactly
-                    // what asking a second agent was supposed to get past. It is
-                    // reported as unproven whatever it said.
-                    Some(verdict) if verdict != "unproven" && child.tools_called.is_empty() => (
-                        format!(
-                            "checked in session {id}, which reached for nothing — no command, no file, \
-                             no page — so its `{verdict}` is recollection rather than a check:\n{}\n\n\
-                             VERDICT: unproven — nothing was run or read to settle it",
-                            without_verdict(&child.reply)
-                        ),
-                        Some("unproven"),
-                    ),
+                    Some(verdict) if verdict != "unproven" && !observed => {
+                        let missing = if child.tools_called.is_empty() {
+                            "reached for nothing — no command, no file, no page"
+                        } else {
+                            "got no usable result from its tool calls"
+                        };
+                        (
+                            format!(
+                                "checked in session {id}, which {missing}:\n{}\n\n\
+                                 VERDICT: unproven — nothing was run or read to settle it",
+                                without_verdict(&child.reply)
+                            ),
+                            Some("unproven"),
+                        )
+                    }
                     // "checked by <ULID>" reads as a fact: ids here are the
                     // same shape, and a model twice handed this one to `forget`
                     // before going back to the claim. Naming what the id is
@@ -620,13 +631,14 @@ impl<'a> AgentLoop<'a> {
         evidence: Option<GoalEvidence>,
         doing: super::delegation_progress::Sender,
         tokens: u64,
-    ) -> Result<(String, TurnOutcome)> {
+    ) -> Result<(String, TurnOutcome, bool)> {
         let session = self.rook.fork_for_subtask(self.session, instruction)?;
         let mut observation =
             super::observe::Child::start(self.observer.clone(), self.session, session, instruction);
-        let result = self.run_checker_in(session, instruction, evidence, doing, tokens).await;
+        let mut observed = false;
+        let result = self.run_checker_in(session, instruction, evidence, doing, tokens, &mut observed).await;
         observation.finish(&result);
-        result
+        result.map(|(id, outcome)| (id, outcome, observed))
     }
 
     // As in delegation, the explicit Send boundary stops recursive future
@@ -639,6 +651,7 @@ impl<'a> AgentLoop<'a> {
         evidence: Option<GoalEvidence>,
         doing: super::delegation_progress::Sender,
         tokens: u64,
+        observed: &'b mut bool,
     ) -> impl std::future::Future<Output = Result<(String, TurnOutcome)>> + Send + 'b {
         async move {
             let mut accounting = crate::model_delegation::Guard::start(self.rook, self.session, session)?;
@@ -687,10 +700,17 @@ impl<'a> AgentLoop<'a> {
             // Cloned out before the closure: a phrase names a path relative to the
             // workspace, and the closure outlives this borrow of `self`.
             let where_it_runs = self.rook.workspace.clone();
-            let mut relay = |progress: Progress<'_>| {
-                if let Progress::Delta(Delta::ToolCall(call)) = progress {
+            let mut relay = |progress: Progress<'_>| match progress {
+                Progress::Delta(Delta::ToolCall(call)) => {
                     doing.send(0, &crate::calls::doing(&call.name, Some(&call.arguments), &where_it_runs));
                 }
+                Progress::ToolDone { name, failed, result_seq: Some(seq) } if !*observed => {
+                    // A real nonzero exit can refute a claim. A denied or
+                    // unfinished command has no recorded exit to judge.
+                    *observed =
+                        if name == "run_command" { command_exited(self.rook, session, seq) } else { !failed };
+                }
+                _ => {}
             };
             let mut outcome = accounting.returned(Box::pin(child.run_with(instruction, &mut relay)).await)?;
             // A small model narrates what it would run and stops, or reasons its

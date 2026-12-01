@@ -611,10 +611,10 @@ a rule the model weighs and a tool it does not have.
 
 The same tool checks a claim about the world, when `[web]` is on: find where it
 is said, quote it with its address, and keep what a page states apart from what
-its writer argues. And the rule that makes either of them worth anything — a
-verdict from a checker that ran nothing and read nothing is reported as unproven
-however sure it sounded. Reaching for nothing is what a fabricated check looks
-like, and it is what asking a second agent was supposed to get past.
+its writer argues. Rook requires a recorded tool result that the checker could
+use as evidence for `holds` or `fails`. A failed read or a command without a
+recorded exit leaves the verdict `unproven` if the checker gathered no other
+evidence. A completed command can provide evidence even when it exits nonzero.
 
 A claim that failed, and holds once the turn has written something, is reported
 `unproven` too, naming the file that changed. Asked to verify that `add` returns
