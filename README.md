@@ -1,7 +1,6 @@
 # Rook
 
-[Rook 0.22.5](docs/releases/0.22.5.md): preserve provider errors and fit
-compacted conversations to the active model's context window.
+[Rook 0.22.6](docs/releases/0.22.6.md): periodic patch release
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
