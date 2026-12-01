@@ -32,6 +32,12 @@ and later receive PNG, JPEG and WebP images inside the corresponding function
 response. Older models and other image formats use a separate media message
 after the result batch. [Gemini function calling](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling)
 
+After confirmed completion, Rook preserves signed Gemini parts and native
+function IDs with the saved assistant message. Continuation on the same
+route sends those parts and correlates each result with its native ID when
+available. A new user turn lets another route use the visible tool history
+while the signed parts stay with the original route. [Gemini thought signatures](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking/thought-signatures)
+
 The socket tests exercise real ordinary and streaming HTTP requests against an
 owned loopback server, with nested constraints and literal-data controls:
 

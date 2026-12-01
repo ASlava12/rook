@@ -76,7 +76,7 @@ impl AgentLoop<'_> {
                             if !matches!(delta, rook_llm::Delta::Effort(_) | rook_llm::Delta::Dispatch(_) | rook_llm::Delta::ResponseMetadata { .. } | rook_llm::Delta::IncompleteDetails(_)) {
                                 nothing_yet = false;
                             }
-                            if !matches!(delta, rook_llm::Delta::ToolCall(_) | rook_llm::Delta::IncompleteDetails(_)) {
+                            if !matches!(delta, rook_llm::Delta::ToolCall(_) | rook_llm::Delta::ReasoningDone(_) | rook_llm::Delta::IncompleteDetails(_)) {
                                 on_progress(Progress::Delta(&delta));
                             }
                             if let Err(e) = assembler.push(delta) {

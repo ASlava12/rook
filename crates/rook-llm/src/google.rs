@@ -4,9 +4,8 @@
 //! differs in four ways that matter. There are two roles, `user` and `model`,
 //! and no system one — the system prompt is a separate top-level field. Tool
 //! calls and their results are `parts` of a message rather than a parallel
-//! array. A result goes back inside a *user* message. And a call carries no id,
-//! only the function's name, so answering one means knowing which call it
-//! belonged to.
+//! array. A result goes back inside a *user* message. Calls without native
+//! IDs are matched by function name and order.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -25,6 +24,7 @@ use crate::{
 mod schema;
 
 const MAX_FRAME_BYTES: usize = 8 << 20;
+const REPLAY: &str = "rook_google_parts_v1";
 
 pub struct Config {
     pub base_url: String,
@@ -102,7 +102,12 @@ impl Google {
             true => format!("models/{}:streamGenerateContent?alt=sse", self.model),
             false => format!("models/{}:generateContent", self.model),
         };
-        let body = wire_request(&self.model, request)?;
+        if !self.can_replay_reasoning(&request.messages) {
+            return Err(LlmError::Decode(
+                "Gemini cannot replay provider state for the current turn on this route".into(),
+            ));
+        }
+        let body = wire_request(&self.model, request, &self.context_key)?;
         let req = self.authorized(self.http.post(self.endpoint(&path)).json(&body));
         let bytes = request.prompt_bytes();
         let patience = crate::first_token_patience(self.config.stream_idle_timeout, bytes);
@@ -157,6 +162,10 @@ impl Provider for Google {
 
     fn supports_streaming(&self) -> bool {
         true
+    }
+
+    fn can_replay_reasoning(&self, messages: &[Message]) -> bool {
+        required_reasoning(messages).all(|(message, _)| replay_parts(message, &self.context_key).is_some())
     }
 
     fn takes_effort(&self) -> bool {
@@ -252,9 +261,7 @@ impl Provider for Google {
         }
         let candidate = wire.candidates.into_iter().next();
         let finish = candidate.as_ref().and_then(|c| c.finish_reason.clone());
-        let called = candidate
-            .as_ref()
-            .is_some_and(|candidate| candidate.content.parts.iter().any(|part| part.function_call.is_some()));
+        let called = candidate.as_ref().is_some_and(|candidate| candidate.content.parts.iter().any(has_call));
         if let Some((reason, retryable)) = invalid_finish(finish.as_deref(), called) {
             return Err(LlmError::IncompleteResponse {
                 provider: "google",
@@ -267,20 +274,27 @@ impl Provider for Google {
         }
 
         let stop_reason = stop_reason(finish.as_deref(), called);
+        let completion_confirmed = finish.is_some();
+        let admit_state = completion_confirmed && stop_reason.allows_tool_calls();
         let mut content = String::new();
         let mut tool_calls = Vec::new();
-        for part in candidate.into_iter().flat_map(|c| c.content.parts) {
-            match part.into_piece(tool_calls.len()) {
+        let parts = candidate.map(|candidate| candidate.content.parts).unwrap_or_default();
+        for part in &parts {
+            match Part::project(part, tool_calls.len())? {
                 Piece::Text(text) => content.push_str(&text),
                 Piece::Thought(_) => {}
-                Piece::Call(call) if stop_reason.allows_tool_calls() => tool_calls.push(call),
+                Piece::Call(call) if admit_state => {
+                    if tool_calls.len() >= crate::stream::MAX_TOOL_CALLS {
+                        return Err(LlmError::Decode("Gemini response exceeded the tool call limit".into()));
+                    }
+                    tool_calls.push(call);
+                }
                 Piece::Call(_) => {}
             }
         }
 
         let usage_reported =
             wire.usage.prompt_token_count.is_some() && wire.usage.candidates_token_count.is_some();
-        let completion_confirmed = finish.is_some();
         Ok(crate::Completion {
             dispatch: self.dispatch_identity(),
             usage_reported,
@@ -294,7 +308,11 @@ impl Provider for Google {
                     tool_call_id: None,
                     cache: false,
                     images: Vec::new(),
-                    reasoning: Vec::new(),
+                    reasoning: if admit_state {
+                        replay_block(parts, self.context_key).into_iter().collect()
+                    } else {
+                        Vec::new()
+                    },
                 },
                 usage: wire.usage.into(),
                 model: wire.model_version.unwrap_or_else(|| self.model.clone()),
@@ -322,6 +340,7 @@ impl Provider for Google {
         let asked_to_read = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
+        let scope = self.context_key;
         let trace = request.trace;
 
         Ok(Box::pin(async_stream::try_stream! {
@@ -338,6 +357,7 @@ impl Provider for Google {
             let mut output_reported = false;
             let mut finish = None;
             let mut calls = Vec::new();
+            let mut parts = Vec::new();
 
             loop {
                 let patience = match said_anything {
@@ -389,7 +409,7 @@ impl Provider for Google {
                         usage.cache_read_tokens = cached;
                     }
                     for candidate in wire.candidates {
-                        let called = !calls.is_empty() || candidate.content.parts.iter().any(|part| part.function_call.is_some());
+                        let called = !calls.is_empty() || candidate.content.parts.iter().any(has_call);
                         if let Some((reason, retryable)) = invalid_finish(candidate.finish_reason.as_deref(), called) {
                             Err(LlmError::IncompleteResponse {
                                 provider: "google",
@@ -405,7 +425,7 @@ impl Provider for Google {
                         // Gemini can send whole calls before the final candidate
                         // reports a limit or refusal. Hold them until the end.
                         for part in candidate.content.parts {
-                            match part.into_piece(calls.len()) {
+                            match Part::project(&part, calls.len())? {
                                 Piece::Text(text) if !text.is_empty() => yield Delta::Text(text),
                                 Piece::Thought(text) if !text.is_empty() => {
                                     yield Delta::Reasoning(text)
@@ -418,6 +438,7 @@ impl Provider for Google {
                                 }
                                 _ => {}
                             }
+                            retain_part(&mut parts, part);
                         }
                     }
                 }
@@ -426,6 +447,9 @@ impl Provider for Google {
             if let Some(error) = frames.trailing_error() { Err(error)?; }
             let stop_reason = stop_reason(finish.as_deref(), !calls.is_empty());
             if finish.is_some() && stop_reason.allows_tool_calls() {
+                if let Some(state) = replay_block(parts, scope) {
+                    yield Delta::ReasoningDone(state);
+                }
                 for call in calls {
                     yield Delta::ToolCall(call);
                 }
@@ -483,10 +507,10 @@ fn invalid_finish(raw: Option<&str>, called_tools: bool) -> Option<(&'static str
     }
 }
 
-fn wire_request(model: &str, request: &Request) -> Result<Value> {
+fn wire_request(model: &str, request: &Request, scope: &[u8; 32]) -> Result<Value> {
     let mut system = String::new();
     let mut contents: Vec<Value> = Vec::new();
-    let mut called: HashMap<&str, (usize, &str)> = HashMap::new();
+    let mut called: HashMap<&str, (usize, &str, Option<&str>)> = HashMap::new();
     let mut results = Vec::new();
     let family = model.strip_prefix("models/").unwrap_or(model);
     let native_tool_images = family
@@ -517,12 +541,21 @@ fn wire_request(model: &str, request: &Request) -> Result<Value> {
                 append_user_parts(&mut contents, parts);
             }
             Role::Assistant => {
+                if let Some(parts) = replay_parts(message, scope) {
+                    for (index, (part, call)) in
+                        parts.iter().filter(|part| has_call(part)).zip(&message.tool_calls).enumerate()
+                    {
+                        called.insert(&call.id, (index, &call.name, native_call_id(part)));
+                    }
+                    contents.push(json!({"role":"model", "parts":parts}));
+                    continue;
+                }
                 let mut parts: Vec<Value> = Vec::new();
                 if !message.content.is_empty() {
                     parts.push(json!({ "text": message.content }));
                 }
                 for (index, call) in message.tool_calls.iter().enumerate() {
-                    called.insert(&call.id, (index, &call.name));
+                    called.insert(&call.id, (index, &call.name, None));
                     parts.push(json!({
                         "functionCall": { "name": call.name, "args": call.arguments }
                     }));
@@ -532,13 +565,16 @@ fn wire_request(model: &str, request: &Request) -> Result<Value> {
                 }
             }
             Role::Tool => {
-                let (index, name) =
+                let (index, name, native_id) =
                     message.tool_call_id.as_deref().and_then(|id| called.remove(id)).ok_or_else(|| {
                         LlmError::Decode(
                             "Gemini tool result has no matching call in the current batch".into(),
                         )
                     })?;
                 let mut response = json!({"name":name,"response":{"result":message.content}});
+                if let Some(id) = native_id {
+                    response["id"] = json!(id);
+                }
                 if !message.images.is_empty() {
                     response["parts"] = Value::Array(message.images.iter().map(inline_image).collect());
                 }
@@ -706,7 +742,7 @@ struct Candidate {
 #[derive(Default, Deserialize)]
 struct Content {
     #[serde(default)]
-    parts: Vec<Part>,
+    parts: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -725,6 +761,8 @@ struct FunctionCall {
     name: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    id: Option<String>,
 }
 
 enum Piece {
@@ -734,19 +772,106 @@ enum Piece {
 }
 
 impl Part {
-    /// The protocol gives a call no id, and the loop needs one to pair a result
-    /// with the call it answers, so the position in the turn stands in.
-    fn into_piece(self, index: usize) -> Piece {
-        match (self.function_call, self.thought) {
+    fn project(part: &Value, index: usize) -> Result<Piece> {
+        let part =
+            Self::deserialize(part).map_err(|_| LlmError::Decode("invalid Gemini candidate part".into()))?;
+        Ok(match (part.function_call, part.thought) {
             (Some(call), _) => Piece::Call(ToolCall {
-                id: format!("{}-{index}", call.name),
+                id: call.id.filter(|id| !id.is_empty()).unwrap_or_else(|| format!("{}-{index}", call.name)),
                 name: call.name,
                 arguments: call.args,
             }),
-            (None, true) => Piece::Thought(self.text.unwrap_or_default()),
-            (None, false) => Piece::Text(self.text.unwrap_or_default()),
+            (None, true) => Piece::Thought(part.text.unwrap_or_default()),
+            (None, false) => Piece::Text(part.text.unwrap_or_default()),
+        })
+    }
+}
+
+fn has_call(part: &Value) -> bool {
+    part.get("functionCall").is_some_and(|call| !call.is_null())
+}
+
+fn native_call_id(part: &Value) -> Option<&str> {
+    part.pointer("/functionCall/id").and_then(Value::as_str).filter(|id| !id.is_empty())
+}
+
+fn retain_part(parts: &mut Vec<Value>, part: Value) {
+    if let Some(fields) = part.as_object().filter(|fields| fields.len() == 1)
+        && let Some(text) = fields.get("text").and_then(Value::as_str)
+    {
+        if text.is_empty() {
+            return;
+        }
+        // Streaming can send many tiny text fragments. Signed parts and every
+        // boundary adjacent to one retain their original JSON shape.
+        if let Some(previous) =
+            parts.last_mut().and_then(Value::as_object_mut).filter(|fields| fields.len() == 1)
+            && let Some(Value::String(previous)) = previous.get_mut("text")
+        {
+            previous.push_str(text);
+            return;
         }
     }
+    parts.push(part);
+}
+
+fn replay_block(parts: Vec<Value>, scope: [u8; 32]) -> Option<Value> {
+    if !parts.iter().any(|part| {
+        part.get("thoughtSignature")
+            .or_else(|| part.get("thought_signature"))
+            .and_then(Value::as_str)
+            .is_some_and(|signature| !signature.is_empty())
+            || native_call_id(part).is_some()
+    }) {
+        return None;
+    }
+    let mut state = json!({"type":REPLAY, "scope":scope});
+    state["parts"] = Value::Array(parts);
+    Some(state)
+}
+
+fn is_google_replay(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some(REPLAY)
+}
+
+/// A new user prompt closes the Gemini turn. A different provider can use
+/// its canonical text and tool history without replaying the old signatures.
+pub(crate) fn required_reasoning(messages: &[Message]) -> impl Iterator<Item = (&Message, &Value)> {
+    let current_turn = messages.iter().rposition(|message| message.role == Role::User).unwrap_or(0);
+    messages.iter().enumerate().flat_map(move |(at, message)| {
+        message
+            .reasoning
+            .iter()
+            .filter(move |block| at >= current_turn || !is_google_replay(block))
+            .map(move |block| (message, block))
+    })
+}
+
+fn replay_parts<'a>(message: &'a Message, scope: &[u8; 32]) -> Option<&'a Vec<Value>> {
+    let [block] = message.reasoning.as_slice() else { return None };
+    if message.role != Role::Assistant
+        || !is_google_replay(block)
+        || !crate::catalog::matches_scope(block.get("scope"), scope)
+    {
+        return None;
+    }
+    let parts = block.get("parts")?.as_array()?;
+    let mut content = message.content.as_str();
+    let mut index = 0;
+    for part in parts {
+        match Part::project(part, index).ok()? {
+            Piece::Text(text) => content = content.strip_prefix(&text)?,
+            Piece::Thought(_) => {}
+            Piece::Call(call) => {
+                let current = message.tool_calls.get(index)?;
+                if call.id != current.id || call.name != current.name || call.arguments != current.arguments {
+                    return None;
+                }
+                index += 1;
+            }
+        }
+    }
+    (content.is_empty() && index == message.tool_calls.len()).then_some(parts)
 }
 
 #[derive(Default, Deserialize)]

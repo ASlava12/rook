@@ -79,11 +79,10 @@ impl Provider for Responses {
     }
 
     fn can_replay_reasoning(&self, messages: &[crate::Message]) -> bool {
-        messages.iter().all(|message| {
-            message.reasoning.is_empty()
-                || (message.role == Role::Assistant
-                    && message.reasoning.len() == 1
-                    && replay(message, &self.context_key).is_some())
+        crate::google::required_reasoning(messages).all(|(message, _)| {
+            message.role == Role::Assistant
+                && message.reasoning.len() == 1
+                && replay(message, &self.context_key).is_some()
         })
     }
     fn context_is_explicit(&self) -> bool {

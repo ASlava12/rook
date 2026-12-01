@@ -90,6 +90,85 @@ fn claude_stream() -> Reply {
 }
 
 #[tokio::test]
+async fn gemini_reuses_signed_tool_parts_after_execution_and_session_resume() {
+    use rook_core::agent::{AgentLoop, Progress};
+
+    let signed = json!({
+        "functionCall":{"id":"fixture-call","name":"read_file","args":{"path":"fixture.txt"}},
+        "thoughtSignature":"fixture-opaque-signature"
+    });
+    let frame = |value: Value| Reply { status: 200, stream: true, body: format!("data: {value}\n\n") };
+    let answer = |message| {
+        json!({"candidates":[{
+        "content":{"role":"model","parts":[{"text":message}]},"finishReason":"STOP"
+    }], "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}})
+    };
+    let (url, seen, served) = server(vec![
+        Reply { status: 200, stream: true, body: format!("data: {}\n\ndata: {}\n\n",
+            json!({"candidates":[{"content":{"parts":[{"text":"Reading ","thought":true}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"text":"I am reading the file."},signed.clone()]},"finishReason":"STOP"}]}),
+        ) },
+        frame(answer("The file contains the fixture.")),
+        reply(answer(r#"{"action":"finish"}"#)),
+        frame(answer("Resumed answer.")),
+        reply(answer(r#"{"action":"finish"}"#)),
+    ]).await;
+    let mut config = configuration(&url, "google", "gemini-3.1-pro-preview");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.one_script = false;
+    config.model_catalog.cache_enabled = false;
+    config.models.get_mut("desk").unwrap().key = "fixture-key".into();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("fixture.txt"), b"RESULT_FROM_LOCAL_FIXTURE").unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("windows", "x86_64", "test"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("signed Gemini fixture").unwrap();
+    let provider = || rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap().into();
+    let run = async {
+        let first = AgentLoop::new(&rook, provider(), session)
+            .run_with("Read fixture.txt and report.", |event| {
+                assert!(!matches!(event, Progress::Delta(rook_llm::Delta::ReasoningDone(_))));
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.tools_called, ["read_file"]);
+        assert_eq!(first.reply, "The file contains the fixture.");
+        let resumed =
+            AgentLoop::new(&rook, provider(), session).run("Resume with a short summary.").await.unwrap();
+        assert_eq!(resumed.reply, "Resumed answer.");
+        served.await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), run).await.unwrap();
+    let requests = seen.lock().unwrap();
+    for index in [1, 3] {
+        let contents = requests[index]["body"]["contents"].as_array().unwrap();
+        let (position, parts) = contents
+            .iter()
+            .enumerate()
+            .find_map(|(position, message)| {
+                let parts = message["parts"].as_array()?;
+                parts.iter().any(|part| part.get("functionCall").is_some()).then_some((position, parts))
+            })
+            .unwrap();
+        assert!(parts.contains(&signed), "missing original signed call in request {index}: {parts:?}");
+        assert_eq!(parts[0], json!({"text":"Reading ","thought":true}));
+        assert_eq!(parts[1], json!({"text":"I am reading the file."}));
+        let result = &contents[position + 1]["parts"][0]["functionResponse"];
+        assert_eq!(result["id"], "fixture-call");
+        assert!(result["response"]["result"].as_str().unwrap().contains("RESULT_FROM_LOCAL_FIXTURE"));
+    }
+    let transcript = rook.transcript(session, 0, 100, 4096).unwrap();
+    assert!(transcript.iter().all(|entry| !entry.body.contains("fixture-opaque-signature")));
+}
+
+#[tokio::test]
 async fn gemini_fallback_preserves_the_next_user_turn_after_parallel_tool_results() {
     let (primary_url, primary_seen, primary) = server(vec![Reply {
         status: 400,

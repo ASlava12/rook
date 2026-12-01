@@ -803,9 +803,9 @@ pub trait Provider: Send + Sync {
         None
     }
 
-    /// Whether every provider-owned block would survive this transport unchanged.
+    /// Whether this transport can replay every provider-owned block required by the history.
     fn can_replay_reasoning(&self, messages: &[Message]) -> bool {
-        messages.iter().all(|message| message.reasoning.is_empty())
+        crate::google::required_reasoning(messages).next().is_none()
     }
 
     /// Replay on the configured primary, including legacy state without origin

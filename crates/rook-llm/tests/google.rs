@@ -173,6 +173,55 @@ async fn a_turn_that_called_a_tool_is_not_reported_as_finished() {
 }
 
 #[tokio::test]
+async fn signed_buffered_parts_stay_bound_to_the_route_and_to_the_original_call() {
+    let (url, _) = serve(r#"{"candidates":[{"content":{"parts":[
+        {"text":"visible"}, {"text":"","thoughtSignature":"fixture-signed-empty-text"},
+        {"functionCall":{"id":"native-id","name":"look","args":{"path":"first"}},"thoughtSignature":"fixture-signed-call"},
+        {"functionCall":{"name":"look","args":{"path":"second"}}}
+    ]},"finishReason":"STOP"}]}"#).await;
+    let original = provider(url);
+    let message = original.complete(Request::new(vec![Message::user("start")])).await.unwrap().message;
+    assert_eq!(message.content, "visible");
+    assert_eq!(
+        (message.tool_calls[0].id.as_str(), message.tool_calls[1].id.as_str()),
+        ("native-id", "look-1")
+    );
+    let state = message.reasoning[0]["parts"].as_array().unwrap();
+    assert_eq!(state[1], serde_json::json!({"text":"","thoughtSignature":"fixture-signed-empty-text"}));
+    assert_eq!(state[2]["thoughtSignature"], "fixture-signed-call");
+    assert!(state[3].get("thoughtSignature").is_none());
+
+    let mut history = vec![
+        Message::user("start"),
+        message,
+        Message::tool_result("native-id", "first result"),
+        Message::tool_result("look-1", "second result"),
+    ];
+    assert!(original.can_replay_reasoning(&history));
+    let mut edited = history.clone();
+    edited[1].tool_calls[0].arguments["path"] = serde_json::json!("changed");
+    assert!(!original.can_replay_reasoning(&edited));
+
+    let (foreign_url, seen) = serve(ANSWERED).await;
+    let foreign = provider(foreign_url.clone());
+    let chat = rook_llm::openai::OpenAiCompatible::new(
+        "chat",
+        "local",
+        rook_llm::openai::Config::new(foreign_url, None, 8192),
+    )
+    .unwrap();
+    assert!(!foreign.can_replay_reasoning(&history));
+    assert!(!chat.can_replay_reasoning(&history));
+    history.push(Message::user("new turn"));
+    assert!(foreign.can_replay_reasoning(&history));
+    assert!(chat.can_replay_reasoning(&history));
+    foreign.complete(Request::new(history)).await.unwrap();
+    let bytes = seen.await.unwrap();
+    assert!(!bytes.contains("thoughtSignature"));
+    assert!(bytes.contains("first result") && bytes.contains("new turn"));
+}
+
+#[tokio::test]
 async fn thinking_is_asked_for_only_when_an_effort_is() {
     let (url, sent_body) = serve(ANSWERED).await;
     provider(url).complete(Request::new(vec![Message::user("go")])).await.unwrap();
@@ -317,25 +366,26 @@ async fn a_stream_yields_text_as_it_arrives_and_calls_whole() {
 #[tokio::test]
 async fn a_tool_call_in_an_earlier_frame_does_not_override_max_tokens() {
     use futures_util::StreamExt;
-    const CALL_AND_LIMIT: &str = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}}}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#;
+    const CALL_AND_LIMIT: &str = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}},"thoughtSignature":"unconfirmed"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#;
     let request = Request::new(vec![Message::user("go")]);
     let (url, _) = serve(CALL_AND_LIMIT).await;
     let buffered = provider(url).complete(request.clone()).await.unwrap();
     let url = serve_sse(&[
-        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}}}]}}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}},"thoughtSignature":"unconfirmed"}]}}]}"#,
         r#"{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
     ]).await;
     let mut stream = provider(url).stream(request).await.unwrap();
     let mut assembler = rook_llm::Assembler::default();
     while let Some(delta) = stream.next().await {
         let delta = delta.unwrap();
-        assert!(!matches!(delta, rook_llm::Delta::ToolCall(_)));
+        assert!(!matches!(delta, rook_llm::Delta::ToolCall(_) | rook_llm::Delta::ReasoningDone(_)));
         assembler.push(delta).unwrap();
     }
     assert!(assembler.completion_confirmed() && assembler.usage_reported());
     for response in [buffered, assembler.finish()] {
         assert_eq!(response.stop_reason, StopReason::MaxTokens);
         assert!(response.message.tool_calls.is_empty());
+        assert!(response.message.reasoning.is_empty());
         assert_eq!((response.usage.input_tokens, response.usage.output_tokens), (9, 3));
     }
 }

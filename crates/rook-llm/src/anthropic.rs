@@ -77,26 +77,23 @@ enum RetainedThinking {
 
 impl Anthropic {
     fn replays(&self, messages: &[Message], legacy: bool) -> bool {
-        messages.iter().all(|message| {
-            (message.reasoning.is_empty() || message.role == Role::Assistant)
-                && message.reasoning.iter().all(|block| {
-                    let scope = block.get("rook_anthropic_scope");
-                    (crate::catalog::matches_scope(scope, &self.context_key) || (legacy && scope.is_none()))
-                        && match block.get("type").and_then(serde_json::Value::as_str) {
-                            Some("thinking") => {
-                                block.get("thinking").and_then(serde_json::Value::as_str).is_some()
-                                    && block
-                                        .get("signature")
-                                        .and_then(serde_json::Value::as_str)
-                                        .is_some_and(|s| !s.is_empty())
-                            }
-                            Some("redacted_thinking") => block
-                                .get("data")
+        crate::google::required_reasoning(messages).all(|(message, block)| {
+            let scope = block.get("rook_anthropic_scope");
+            message.role == Role::Assistant
+                && (crate::catalog::matches_scope(scope, &self.context_key) || (legacy && scope.is_none()))
+                && match block.get("type").and_then(serde_json::Value::as_str) {
+                    Some("thinking") => {
+                        block.get("thinking").and_then(serde_json::Value::as_str).is_some()
+                            && block
+                                .get("signature")
                                 .and_then(serde_json::Value::as_str)
-                                .is_some_and(|s| !s.is_empty()),
-                            _ => false,
-                        }
-                })
+                                .is_some_and(|s| !s.is_empty())
+                    }
+                    Some("redacted_thinking") => {
+                        block.get("data").and_then(serde_json::Value::as_str).is_some_and(|s| !s.is_empty())
+                    }
+                    _ => false,
+                }
         })
     }
 
