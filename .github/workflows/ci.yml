@@ -285,10 +285,13 @@ jobs:
           # Python runs the browser MCP protocol fixtures on Unix.
           prepare: pkg install -y rust git python3
           run: |
-            # As the gate does: one run names every failure rather than the
-            # first, which on a VM that takes ten minutes to come up is the
-            # difference between one round trip and four.
-            cargo test --workspace --no-fail-fast
+            # The 6 GiB VM saw concurrent rustc test links killed by SIGKILL.
+            export CARGO_PROFILE_TEST_DEBUG=0
+            cargo test --locked --workspace --jobs 1 --no-fail-fast || {
+              status=$?
+              dmesg | grep -Ei 'killed|out of swap|out of memory' | tail -n 12 || :
+              exit "$status"
+            }
 
   # Architectures with no hosted runner, but no C sysroot problem either.
   cross:
