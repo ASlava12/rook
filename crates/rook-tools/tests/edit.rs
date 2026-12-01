@@ -30,6 +30,25 @@ impl File {
     }
 }
 
+#[tokio::test]
+async fn an_edit_requires_explicit_string_replacement_even_for_deletion() {
+    let f = File::with("Keep this line.\nRemove this line.\n");
+    for replacement in [serde_json::Value::Null, serde_json::json!(42), serde_json::json!(false)] {
+        let args = serde_json::json!({"path":"f.rs","old":"Remove this line.\n","new":replacement});
+        let error = EditFile.call(&f.ctx, &args).await.unwrap_err();
+        assert!(error.to_string().contains("required argument \"new\""), "{error}");
+        assert_eq!(f.contents(), "Keep this line.\nRemove this line.\n");
+    }
+    let args = serde_json::json!({"path":"f.rs","edits":[{"old":"Remove this line.\n"}]});
+    let error = EditFile.call(&f.ctx, &args).await.unwrap_err();
+    assert!(error.to_string().contains("string fields `old` and `new`"), "{error}");
+    assert_eq!(f.contents(), "Keep this line.\nRemove this line.\n");
+
+    let removed = f.edit(serde_json::json!({"old":"Remove this line.\n","new":""})).await;
+    assert!(!removed.is_error, "{}", removed.content);
+    assert_eq!(f.contents(), "Keep this line.\n");
+}
+
 /// A model that could not see the result of its edit read the whole file back
 /// to check it — twice in one turn on this machine, and a file is many times
 /// the size of the lines around what moved.

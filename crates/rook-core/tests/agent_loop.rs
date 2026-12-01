@@ -5118,7 +5118,7 @@ fn a_lazily_advertised_tool_can_still_be_called() {
 }
 
 #[tokio::test]
-async fn default_requests_keep_the_delegate_tasks_and_command_output_constraints() {
+async fn default_requests_keep_the_delegate_command_and_edit_requirements() {
     let f = fixture();
     let session = f.rook.start_session("tool constraints").unwrap();
     let provider = ScriptedProvider::new(vec![reply("Done.")]);
@@ -5144,6 +5144,8 @@ async fn default_requests_keep_the_delegate_tasks_and_command_output_constraints
     assert!(output.get("description").is_none());
     assert!(command.description.contains("omit output"));
     assert_eq!(command.parameters["required"], serde_json::json!(["command"]));
+    let edit = tools.iter().find(|tool| tool.name == "edit_file").unwrap();
+    assert!(edit.description.contains("edits[{old,new}]"), "{}", edit.description);
 }
 
 /// Every disclosure flag must change what goes on the wire. `lazy_tools` and

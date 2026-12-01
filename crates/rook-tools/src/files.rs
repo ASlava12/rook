@@ -536,7 +536,7 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Replace exact strings in files. Every edit to one file goes in one \
+            description: "Replace text via edits[{old,new}]. Every edit to one file goes in one \
                           call, and a refactor across several in one `files`: they apply in order \
                           and either all land or none do. Each `old` is matched literally, \
                           indentation included, and must match exactly once against the text as \
@@ -789,7 +789,10 @@ fn parse_edits(args: &serde_json::Value) -> Result<Vec<Edit>> {
                     "an edit replaces `old` with `new`, and `{field}` with no `old` is the whole \
                      file — that is `write_file`, with `path` and `content`"
                 )),
-                None => invalid(format!("`edits` must be an array of {{old, new}}: {e}")),
+                None => invalid(format!(
+                    "`edits` must be an array of objects with string fields `old` and `new` ({e}). \
+                     Use an empty string in `new` to delete the matched text."
+                )),
             }
         })?;
         if edits.is_empty() {
@@ -798,9 +801,9 @@ fn parse_edits(args: &serde_json::Value) -> Result<Vec<Edit>> {
         return Ok(edits);
     }
     match (args.get("old"), args.get("new")) {
-        (Some(old), Some(new)) => Ok(vec![Edit {
-            old: old.as_str().unwrap_or_default().to_string(),
-            new: new.as_str().unwrap_or_default().to_string(),
+        (Some(_), Some(_)) => Ok(vec![Edit {
+            old: arg_str(args, "edit_file", "old")?,
+            new: arg_str(args, "edit_file", "new")?,
             replace_all: args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
         }]),
         _ => Err(invalid("no edits given — pass `edits: [{old, new}]`".into())),
