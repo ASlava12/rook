@@ -329,6 +329,10 @@ impl Provider for Failover {
         self.candidates.iter().filter_map(|p| p.known_context_window()).min()
     }
 
+    fn refresh_cached_context_window(&self) -> Option<usize> {
+        self.candidates.iter().filter_map(|p| p.refresh_cached_context_window()).min()
+    }
+
     fn context_key(&self) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
@@ -377,6 +381,20 @@ impl Provider for Failover {
         // A partial scan can lower the budget. Require a completed scan to
         // raise it, so a timed-out route cannot pin a larger learned window.
         let can_raise = tokio::time::Instant::now() < deadline;
+        if !can_raise {
+            drop(probes);
+            // Confirmations published while the probes were in flight are
+            // still available locally after cancellation.
+            for (candidate, window) in self.candidates.iter().zip(&mut windows) {
+                if let Some(known) = candidate.refresh_cached_context_window()
+                    && known > 0
+                    && known < *window
+                {
+                    *window = known;
+                    reported = true;
+                }
+            }
+        }
         Ok(windows.into_iter().min().filter(|window| reported && (can_raise || *window < assumed)))
     }
 

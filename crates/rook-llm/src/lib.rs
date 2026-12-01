@@ -756,6 +756,12 @@ pub trait Provider: Send + Sync {
         self.context_is_explicit().then(|| self.context_window())
     }
 
+    /// Recheck the known window from local observations only. A routing
+    /// deadline can cancel network probes before they read shared metadata.
+    fn refresh_cached_context_window(&self) -> Option<usize> {
+        self.known_context_window()
+    }
+
     /// Known generation ceiling of a single route, independent of input size.
     /// Multi-route providers apply the answering route's ceiling at dispatch.
     fn model_output_limit(&self) -> Option<u32> {

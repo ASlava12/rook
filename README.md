@@ -1164,8 +1164,9 @@ catalog lists the model as unloaded. The catalog still shows the latest
 reported load state. When probes overlap, Rook uses their start order so a
 delayed reply cannot replace a newer confirmed window. If a probe cannot
 confirm the window or the cache is busy, Rook can still use the latest
-confirmed window already published for the route. A configured window can
-lower the budget. For
+confirmed window already published for the route. At the shared fallback
+deadline, network probes stop and Rook can still apply a smaller confirmed
+window published during the scan. A configured window can lower the budget. For
 every provider, the input estimate includes the advertised tool schemas from
 the first request. The generation cap fits
 the remaining room. With `max_output_tokens = 0`, generation is capped at

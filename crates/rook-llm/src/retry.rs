@@ -657,6 +657,10 @@ impl Provider for Retrying {
         self.inner.known_context_window()
     }
 
+    fn refresh_cached_context_window(&self) -> Option<usize> {
+        self.inner.refresh_cached_context_window()
+    }
+
     fn model_output_limit(&self) -> Option<u32> {
         let learned = self.output_ceiling.load(std::sync::atomic::Ordering::Relaxed);
         self.inner.model_output_limit().into_iter().chain([learned]).filter(|limit| *limit != 0).min()

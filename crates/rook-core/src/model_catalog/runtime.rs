@@ -254,6 +254,12 @@ impl Provider for Observed {
             configured.or_else(|| self.observed.as_ref()?.context_window.filter(|window| *window > 0))
         }
     }
+    fn refresh_cached_context_window(&self) -> Option<usize> {
+        if self.live_context_window() {
+            self.retain_loaded_window(self.cached_loaded_window());
+        }
+        self.known_context_window()
+    }
     fn model_output_limit(&self) -> Option<u32> {
         [self.inner.model_output_limit(), self.observed.as_ref().and_then(|model| model.max_output_tokens)]
             .into_iter()
@@ -436,6 +442,82 @@ mod tests {
                 quantization: None,
                 capabilities: Default::default(),
             }])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failover_deadline_keeps_a_smaller_window_published_during_the_stalled_probe() {
+        use std::time::Duration;
+
+        let config: Config = toml::from_str(
+            r#"
+[models.deadline-primary]
+api = 'openai'
+model = 'one'
+url = 'http://127.0.0.1:1/v1'
+context_window = 65536
+[models.deadline-backup]
+api = 'openai'
+model = 'one'
+url = 'http://127.0.0.1:2/v1'
+metadata_api = 'lmstudio'
+"#,
+        )
+        .unwrap();
+        let vault = Vault::empty();
+        let primary = crate::models::endpoint_for(&config, &vault, "deadline-primary").unwrap().unwrap();
+        let backup = crate::models::endpoint_for(&config, &vault, "deadline-backup").unwrap().unwrap();
+        let scope = crate::models::catalog_scope(&config, &vault, &backup.name).unwrap();
+        let account = credential(&scope, &backup);
+
+        for (window, expected) in [(8192, Some(8192)), (65536, None)] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = Settings::default();
+            let snapshot =
+                Snapshot { settings, directory: dir.path().into(), current: now(), entries: Vec::new() };
+            let probes = Arc::new(Probes::default());
+            let provider = rook_llm::from_endpoints_configured(
+                vec![primary.clone(), backup.clone()],
+                Duration::from_secs(3),
+                rook_llm::Prefer::AsConfigured,
+                |endpoint, inner| {
+                    let inner: Box<dyn Provider> =
+                        if endpoint.name == backup.name { Box::new(Local(probes.clone())) } else { inner };
+                    snapshot.decorate(&config, &vault, endpoint, inner)
+                },
+            )
+            .unwrap();
+            assert_eq!(provider.context_window(), 32768);
+            let publish = async {
+                probes.first_started.notified().await;
+                let model = ModelInfo {
+                    id: backup.model.clone(),
+                    owned_by: None,
+                    context_window: Some(window),
+                    max_context_window: None,
+                    max_output_tokens: None,
+                    loaded: Some(true),
+                    quantization: None,
+                    capabilities: Default::default(),
+                };
+                remember(
+                    dir.path(),
+                    settings,
+                    &scope,
+                    &account,
+                    now(),
+                    &[model],
+                    Some(LiveProbe::start(&backup.model)),
+                )
+                .unwrap();
+            };
+            let limits = CatalogLimits { timeout_secs: 1, ..CatalogLimits::default() };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(provider.discover_context_window(limits), publish)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap(), expected, "published window {window}");
         }
     }
 

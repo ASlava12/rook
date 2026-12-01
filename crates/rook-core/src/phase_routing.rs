@@ -105,6 +105,9 @@ impl Provider for Selected {
     fn known_context_window(&self) -> Option<usize> {
         self.inner.known_context_window()
     }
+    fn refresh_cached_context_window(&self) -> Option<usize> {
+        self.inner.refresh_cached_context_window()
+    }
     fn model_output_limit(&self) -> Option<u32> {
         self.inner.model_output_limit()
     }
