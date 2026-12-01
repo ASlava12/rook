@@ -2,6 +2,9 @@
 //! the one most likely to fail, and "transport error: error sending request for
 //! url (…)" told them nothing they could act on.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use rook_llm::LlmError;
 
 fn message(endpoint: &str) -> String {
@@ -84,16 +87,21 @@ fn an_empty_api_key_is_reported_as_unset_rather_than_sent() {
 
 /// A server that answers by path and keeps answering, because finding out what
 /// a refusal meant takes a second request to the same server.
-async fn serve(routes: &'static [(&'static str, &'static str, &'static str)]) -> String {
+async fn serve(routes: &'static [(&'static str, &'static str, &'static str)]) -> (String, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let catalog_reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&catalog_reads);
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut scratch = [0u8; 8192];
             let read = socket.read(&mut scratch).await.unwrap_or(0);
             let head = String::from_utf8_lossy(&scratch[..read]).to_string();
+            if head.starts_with("GET /v1/models ") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
             let (status, body) = routes
                 .iter()
                 .find(|(path, _, _)| head.contains(path))
@@ -106,14 +114,14 @@ async fn serve(routes: &'static [(&'static str, &'static str, &'static str)]) ->
             let _ = socket.write_all(response.as_bytes()).await;
         }
     });
-    format!("http://{addr}/v1")
+    (format!("http://{addr}/v1"), catalog_reads)
 }
 
-async fn ask(url: String, model: &str) -> LlmError {
+async fn ask(url: String, model: &str, provider_id: &str) -> LlmError {
     use rook_llm::openai::{Config, OpenAiCompatible};
     use rook_llm::{Provider, Request};
 
-    let provider = OpenAiCompatible::new("test/model", model, Config::new(url, None, 8192)).unwrap();
+    let provider = OpenAiCompatible::new(provider_id, model, Config::new(url, None, 8192)).unwrap();
     provider.complete(Request::new(Vec::new())).await.unwrap_err()
 }
 
@@ -121,39 +129,87 @@ async fn ask(url: String, model: &str) -> LlmError {
 /// failure a new user with Ollama running actually hits.
 #[tokio::test]
 async fn a_model_the_server_does_not_have_is_told_what_it_does_have() {
-    let url = serve(&[
-        ("/chat/completions", "404 Not Found", r#"{"error":"model not found"}"#),
+    const ORIGINAL: &str =
+        r#"{"error":{"message":"model 'qwen3-coder:30b' not found","type":"invalid_request_error"}}"#;
+    let (url, catalog_reads) = serve(&[
+        ("/chat/completions", "404 Not Found", ORIGINAL),
         ("/models", "200 OK", r#"{"data":[{"id":"llama3.2"},{"id":"qwen2.5-coder:7b"}]}"#),
     ])
     .await;
 
-    let said = ask(url, "qwen3-coder:30b").await.to_string();
+    let error = ask(url, "qwen3-coder:30b", "ollama/qwen3-coder:30b").await;
+    assert!(matches!(error.terminal_cause(), LlmError::Status { status: 404, body, .. } if body == ORIGINAL));
+    let said = error.to_string();
     assert!(said.contains("qwen3-coder:30b"), "names the one that is missing: {said}");
     assert!(said.contains("llama3.2") && said.contains("qwen2.5-coder:7b"), "and the ones present: {said}");
     assert!(said.contains("`[agent] model`"), "and what to change: {said}");
+    assert!(said.contains(ORIGINAL), "the original provider error survives the diagnosis: {said}");
+    assert_eq!(catalog_reads.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
 async fn a_server_with_nothing_pulled_says_so_rather_than_listing_nothing() {
-    let url = serve(&[
+    let (url, _) = serve(&[
         ("/chat/completions", "404 Not Found", r#"{"error":"model not found"}"#),
         ("/models", "200 OK", r#"{"data":[]}"#),
     ])
     .await;
 
-    let said = ask(url, "qwen3-coder:30b").await.to_string();
+    let said = ask(url, "qwen3-coder:30b", "test/model").await.to_string();
     assert!(said.contains("it has none"), "{said}");
 }
 
 #[tokio::test]
 async fn a_base_url_that_serves_nothing_is_not_reported_as_a_missing_model() {
-    // Both requests 404, which is what a wrong base URL looks like — the model
-    // may be perfectly fine and guessing otherwise sends the user after it.
-    let url = serve(&[]).await;
+    let (url, catalog_reads) = serve(&[]).await;
 
-    let said = ask(url, "qwen3-coder:30b").await.to_string();
+    let said = ask(url, "qwen3-coder:30b", "test/model").await.to_string();
     assert!(!said.contains("no model"), "a guess dressed as a diagnosis: {said}");
     assert!(said.contains("404"), "{said}");
+    assert_eq!(catalog_reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_failed_catalog_read_leaves_the_original_model_error_intact() {
+    const ORIGINAL: &str = r#"{"error":{"code":"model_not_found","message":"Model not available."}}"#;
+    let (url, catalog_reads) = serve(&[
+        ("/chat/completions", "404 Not Found", ORIGINAL),
+        ("/models", "403 Forbidden", r#"{"error":"Listing models is forbidden."}"#),
+    ])
+    .await;
+
+    let error = ask(url, "one", "test/model").await;
+    assert!(matches!(error, LlmError::Status { status: 404, body, .. } if body == ORIGINAL));
+    assert_eq!(catalog_reads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_missing_chat_route_preserves_the_original_error_without_querying_models() {
+    const ORIGINAL: &str = r#"{"error":{"code":"route_not_found","message":"Chat is disabled. See model_not_found troubleshooting."}}"#;
+    let (url, catalog_reads) = serve(&[
+        ("/chat/completions", "404 Not Found", ORIGINAL),
+        ("/models", "200 OK", r#"{"data":[{"id":"other"}]}"#),
+    ])
+    .await;
+
+    let error = ask(url, "one", "test/model").await;
+    assert!(matches!(error, LlmError::Status { status: 404, body, .. } if body == ORIGINAL));
+    assert_eq!(catalog_reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn an_advertised_ollama_alias_keeps_the_providers_model_error() {
+    const ORIGINAL: &str =
+        r#"{"error":{"code":"model_not_found","message":"Model temporarily unavailable to this route."}}"#;
+    let (url, catalog_reads) = serve(&[
+        ("/chat/completions", "404 Not Found", ORIGINAL),
+        ("/models", "200 OK", r#"{"data":[{"id":"one:latest"}]}"#),
+    ])
+    .await;
+
+    let error = ask(url, "one", "ollama/one").await;
+    assert!(matches!(error, LlmError::Status { status: 404, body, .. } if body == ORIGINAL));
+    assert_eq!(catalog_reads.load(Ordering::Relaxed), 1);
 }
 
 #[test]

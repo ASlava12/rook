@@ -411,8 +411,14 @@ pub enum LlmError {
          loading a model, overloaded, or gone"
     )]
     NeverAnswered { secs: u64, tokens: usize },
-    #[error("no model {model:?} on the server at {endpoint} — {}", offers(available))]
-    NoSuchModel { model: String, endpoint: String, available: Vec<String> },
+    #[error("no model {model:?} on the server at {endpoint} — {}\n{error}", offers(available))]
+    NoSuchModel {
+        model: String,
+        endpoint: String,
+        available: Vec<String>,
+        #[source]
+        error: Box<LlmError>,
+    },
     #[error("Request failed on {endpoint}\n{error}\nEarlier failed or skipped endpoints\n  {earlier}")]
     Failover {
         endpoint: String,
@@ -434,7 +440,9 @@ impl LlmError {
     /// The error that ended the request, for status-based recovery.
     pub fn terminal_cause(&self) -> &Self {
         match self {
-            Self::Failover { error, .. } | Self::RetryFailed { error, .. } => error.terminal_cause(),
+            Self::Failover { error, .. }
+            | Self::RetryFailed { error, .. }
+            | Self::NoSuchModel { error, .. } => error.terminal_cause(),
             other => other,
         }
     }

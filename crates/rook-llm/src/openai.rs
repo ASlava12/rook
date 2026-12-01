@@ -258,21 +258,7 @@ impl Provider for OpenAiCompatible {
         }
 
         let mut budget = crate::catalog::Budget::new(limits);
-        let entries: Vec<Entry> = budget
-            .list(
-                |_| {
-                    let mut request =
-                        self.http.get(format!("{}/models", self.config.base_url.trim_end_matches('/')));
-                    if let Some(key) = &self.config.api_key {
-                        request = request.bearer_auth(key);
-                    }
-                    request
-                },
-                &self.config.base_url,
-                crate::catalog::Paging::Single,
-                |entry: &Entry| &entry.id,
-            )
-            .await?;
+        let entries = self.compatible_model_index(&mut budget, |entry: &Entry| &entry.id).await?;
         let mut models: Vec<crate::ModelInfo> = entries
             .into_iter()
             .map(|e| crate::ModelInfo {
@@ -460,27 +446,82 @@ impl Provider for OpenAiCompatible {
 }
 
 impl OpenAiCompatible {
-    /// A 404 from a server that is otherwise answering means the model is not
-    /// there — the common first-run failure, because the default spec names a
-    /// model nobody has pulled yet. The server knows which it does have.
+    async fn compatible_model_index<T: serde::de::DeserializeOwned>(
+        &self,
+        budget: &mut crate::catalog::Budget,
+        id: impl Fn(&T) -> &str,
+    ) -> Result<Vec<T>> {
+        budget
+            .list(
+                |_| {
+                    let mut request =
+                        self.http.get(format!("{}/models", self.config.base_url.trim_end_matches('/')));
+                    if let Some(key) = &self.config.api_key {
+                        request = request.bearer_auth(key);
+                    }
+                    request
+                },
+                &self.config.base_url,
+                crate::catalog::Paging::Single,
+                id,
+            )
+            .await
+    }
+
+    fn reports_missing_model(&self, body: &str) -> bool {
+        use serde_json::Value;
+
+        let payload = serde_json::from_str::<Value>(body).ok();
+        let error = payload.as_ref().map(|value| value.get("error").unwrap_or(value));
+        if error.is_some_and(|error| {
+            ["code", "type"]
+                .into_iter()
+                .any(|key| error.get(key).and_then(Value::as_str) == Some("model_not_found"))
+        }) {
+            return true;
+        }
+        let message = error.map_or(Some(body), |error| {
+            error.as_str().or_else(|| error.get("message").and_then(Value::as_str))
+        });
+        message.is_some_and(|message| {
+            let message = message.trim();
+            message.eq_ignore_ascii_case("model not found")
+                || message
+                    .strip_prefix("model '")
+                    .and_then(|name| name.strip_suffix("' not found"))
+                    .is_some_and(|name| self.config.metadata_api.matches_model(&self.id, name, &self.model))
+        })
+    }
+
     async fn refused(
         &self,
         status: reqwest::StatusCode,
         retry_after: Option<std::time::Duration>,
         body: &str,
     ) -> LlmError {
-        if status != reqwest::StatusCode::NOT_FOUND {
-            return LlmError::Status { status: status.as_u16(), body: truncate(body, 2000), retry_after };
+        let error = LlmError::Status { status: status.as_u16(), body: truncate(body, 2000), retry_after };
+        if status != reqwest::StatusCode::NOT_FOUND || !self.reports_missing_model(body) {
+            return error;
         }
-        // If the listing does not answer either, the base URL is the likelier
-        // fault and "the model is missing" would be a guess: say what happened.
-        let Ok(models) = self.models().await else {
-            return LlmError::Status { status: status.as_u16(), body: truncate(body, 2000), retry_after };
+        // A missing model hint needs both the refusal and the model index.
+        // Only IDs matter here, so don't probe native details or capabilities.
+        #[derive(Deserialize)]
+        struct ModelId {
+            id: String,
+        }
+        let mut budget = crate::catalog::Budget::new(Default::default());
+        let Ok(models) = self.compatible_model_index(&mut budget, |model: &ModelId| &model.id).await else {
+            return error;
         };
+        if models.iter().any(|model| self.config.metadata_api.matches_model(&self.id, &model.id, &self.model))
+        {
+            return error;
+        }
         LlmError::NoSuchModel {
             model: self.model.clone(),
             endpoint: crate::origin(&self.config.base_url),
             available: models.into_iter().map(|m| m.id).collect(),
+            error: Box::new(error),
         }
     }
 
