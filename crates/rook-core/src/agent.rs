@@ -1335,7 +1335,7 @@ impl<'a> AgentLoop<'a> {
         // refusing an assumption, and summarising again would spend a call to
         // meet the same wall.
         let mut shrunk = false;
-        let mut checked_live_window = false;
+        let mut checked_window = false;
         let mut tools_since_window_check = false;
         // How much the last trustworthy provider count exceeded our estimate
         // of the same request. Calibrate until the request prefix changes.
@@ -1416,7 +1416,7 @@ impl<'a> AgentLoop<'a> {
             if self.apply_phase_route(&messages, &mut on_progress)? {
                 input_overhead = 0;
                 worth_compacting = true;
-                checked_live_window = false;
+                checked_window = false;
                 // Tool mode, context sources and cache marks belong to the
                 // selected physical model, so rebuild before budgeting it.
                 (messages, source_manifest) = self.request_messages(prompt)?;
@@ -1431,9 +1431,9 @@ impl<'a> AgentLoop<'a> {
             } else {
                 0
             };
-            if live_window && !checked_live_window {
+            if live_window && !checked_window {
                 self.ask_the_window().await;
-                checked_live_window = true;
+                checked_window = true;
             } else if live_window && tools_since_window_check {
                 let window = self.refresh_live_ceiling().await;
                 if window < self.budget.window {
@@ -1459,7 +1459,7 @@ impl<'a> AgentLoop<'a> {
             // ask again, and the step after that — spending a summarisation
             // call each time to stay exactly as full as it already is.
             if worth_compacting
-                && !checked_live_window
+                && !checked_window
                 && (self.budget.needs_compaction(used_before_compaction) || too_many_images)
             {
                 // Before summarising anything: the window is a guess for
@@ -1672,22 +1672,26 @@ impl<'a> AgentLoop<'a> {
                 // nobody chose, which is what a wrong guess used to do.
                 Err(CoreError::Llm(e)) if rook_llm::retry::names_the_context(&e) && !shrunk => {
                     shrunk = true;
+                    // Catalog metadata cannot undo the smaller budget for this route's retry.
+                    checked_window = true;
                     let assumed = self.budget.window;
-                    let reported = rook_llm::retry::reported_context_window(&e);
-                    let smaller =
-                        reported.unwrap_or_else(|| (used.saturating_mul(3) / 4).max(4096)).min(assumed);
-                    let smaller = self.rook.learn_window(self.provider.as_ref(), smaller);
+                    let (smaller, reason) = match rook_llm::retry::reported_context_window(&e) {
+                        Some(window) => (
+                            self.rook.learn_window(self.provider.as_ref(), window.min(assumed)),
+                            format!("The endpoint reported a context window of {window} tokens."),
+                        ),
+                        None => (
+                            (used.saturating_mul(3) / 4).max(4096).min(assumed),
+                            format!("The endpoint refused a request with about {used} input tokens."),
+                        ),
+                    };
                     self.budget = crate::compaction_policy::budget(
                         &self.rook.config,
                         self.provider.configured_source(),
                         smaller,
                     );
-                    let reason = match reported {
-                        Some(window) => format!("The endpoint reported a context window of {window} tokens."),
-                        None => format!("The endpoint refused a request with about {used} input tokens."),
-                    };
                     let said = format!(
-                        "{reason} Budgeting {smaller} tokens and summarising the history to fit. \
+                        "{reason} Budgeting {smaller} tokens for this turn and summarising the history to fit. \
                          `[agent] context_window` can set the initial budget."
                     );
                     let refusal = rook_llm::truncate(&self.vault.redact(&e.to_string()), 8192);

@@ -1372,6 +1372,90 @@ proxy = "direct"
 }
 
 #[tokio::test]
+async fn an_unmeasured_context_refusal_only_shrinks_the_current_turn() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    let loaded = |window| reply(json!({"models":[{"name":"one:latest","context_length":window}]}));
+    let checker = || reply(chat(r#"{"action":"finish"}"#));
+    let (url, seen, served) = server(vec![
+        loaded(12288),
+        Reply {
+            status: 400,
+            body: json!({"error":{"code":"context_length_exceeded","message":"the prompt is too long"}})
+                .to_string(),
+            stream: false,
+        },
+        chat_stream("Recovered reply."),
+        checker(),
+        loaded(24576),
+        chat_stream("Next reply."),
+        checker(),
+    ])
+    .await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+[agent]
+model = "desk"
+install_servers = false
+plan_first = false
+one_script = false
+max_output_tokens = 60000
+[model_catalog]
+cache_enabled = false
+[models.desk]
+model = "one"
+api = "openai"
+url = "{url}"
+metadata_api = "ollama"
+proxy = "direct"
+"#
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap().into();
+    for (task, expected, window) in [
+        ("Answer the first task.", "Recovered reply.", 12288),
+        ("Answer the next task.", "Next reply.", 24576),
+    ] {
+        let session = rook.start_session(task).unwrap();
+        let mut start = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            AgentLoop::new(&rook, provider.clone(), session).run_with(task, |event| {
+                if let Progress::Context { size, .. } = event {
+                    start.get_or_insert(size);
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.reply, expected);
+        assert_eq!(start, Some(window), "{task}");
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
+    let seen = seen.lock().unwrap();
+    let budgets: Vec<_> = seen
+        .iter()
+        .filter(|request| request["body"]["stream"] == true)
+        .map(|request| request["body"]["max_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(budgets.len(), 3, "{budgets:?}");
+    assert!(budgets[1] < budgets[0] && budgets[2] > budgets[0], "{budgets:?}");
+}
+
+#[tokio::test]
 async fn requests_after_tools_respect_a_reloaded_lm_studio_fallback() {
     use rook_core::agent::{AgentLoop, Progress};
     use std::time::Duration;
