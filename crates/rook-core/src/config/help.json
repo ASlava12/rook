@@ -227,7 +227,7 @@
   },
   "agent.stream_idle_timeout_secs": {
     "kind": "integer",
-    "help": "How long the model may go silent mid-stream before the turn gives up. A dropped connection is indistinguishable from deep thought without it."
+    "help": "Maximum time between signs of model generation. The first wait includes time to read the prompt, and SSE keepalives leave the deadline in place."
   },
   "agent.max_skill_cards": {
     "kind": "integer",

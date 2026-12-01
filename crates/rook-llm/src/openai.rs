@@ -10,10 +10,9 @@ pub mod responses;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
-use crate::stream::{Delta, ResponseStream, ToolCallBuffer};
+use crate::stream::{Delta, ResponseStream, StreamPatience, ToolCallBuffer};
 use crate::{
     LlmError, Message, Provider, Request, Response, Result, Role, StopReason, ToolCall, Usage, truncate,
 };
@@ -317,12 +316,7 @@ impl Provider for OpenAiCompatible {
         }
 
         let idle = self.config.stream_idle_timeout;
-        // The first token waits longer, in proportion to what the model has to
-        // read before it can say anything. See `first_token_patience`.
-        let first = crate::first_token_patience(idle, request.prompt_bytes());
-        // Roughly, and said as such: it is here to rule the context out as the
-        // explanation, not to be a token count anybody bills from.
-        let asked_to_read = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
+        let prompt_bytes = request.prompt_bytes();
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
         let trace = request.trace;
@@ -331,10 +325,7 @@ impl Provider for OpenAiCompatible {
             let mut bytes = resp.bytes_stream();
             let mut frames = crate::Frames::new();
             let mut received = 0usize;
-            // Whether anything has come back yet: until it has, the model is
-            // still reading, and reading is the part that scales with the
-            // prompt.
-            let mut said_anything = false;
+            let mut patience = StreamPatience::new(idle, prompt_bytes);
             let mut tools = ToolCallBuffer::default();
             let mut usage = Usage::default();
             let mut usage_reported = false;
@@ -343,20 +334,8 @@ impl Provider for OpenAiCompatible {
             let mut stop = None;
 
             'outer: loop {
-                let patience = match said_anything {
-                    false => first,
-                    true => idle,
-                };
-                let chunk = match tokio::time::timeout(patience, bytes.next()).await {
-                    Err(_) if said_anything => Err(LlmError::Stalled { secs: patience.as_secs() })?,
-                    Err(_) => Err(LlmError::NeverAnswered {
-                        secs: patience.as_secs(),
-                        tokens: asked_to_read,
-                    })?,
-                    Ok(None) => break,
-                    Ok(Some(chunk)) => chunk.map_err(|e| LlmError::unreachable(&endpoint, e))?,
-                };
-                said_anything = true;
+                let Some(chunk) = patience.next(&mut bytes).await? else { break };
+                let chunk = chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?;
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES { Err(LlmError::Decode("stream exceeded the response byte budget".into()))?; }
                 frames.feed(&chunk);
@@ -400,20 +379,30 @@ impl Provider for OpenAiCompatible {
                     for choice in parsed.choices {
                         if let Some(text) = choice.delta.content.map(Text::into_string).filter(|t| !t.is_empty()) {
                             yield Delta::Text(text);
+                            patience.progress();
                         }
                         if let Some(text) = choice.delta.reasoning_content.map(Text::into_string).filter(|t| !t.is_empty()) {
                             yield Delta::Reasoning(text);
+                            patience.progress();
                         }
                         for call in choice.delta.tool_calls.unwrap_or_default() {
                             let function = call.function.unwrap_or_default();
+                            let arguments = function.arguments.as_deref().unwrap_or_default();
                             tools.push(
                                 call.index,
                                 call.id.as_deref(),
                                 function.name.as_deref(),
-                                function.arguments.as_deref().unwrap_or_default(),
+                                arguments,
                             )?;
+                            if !arguments.is_empty()
+                                || call.id.as_ref().is_some_and(|id| !id.is_empty())
+                                || function.name.as_ref().is_some_and(|name| !name.is_empty())
+                            {
+                                patience.progress();
+                            }
                         }
                         if let Some(reason) = choice.finish_reason {
+                            if stop.is_none() { patience.progress(); }
                             stop = Some(finish_reason(&reason));
                         }
                     }

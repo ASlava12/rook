@@ -612,8 +612,8 @@ pub struct AgentConfig {
     /// Offer to install a language server the workspace lacks, and to update
     /// one this agent fetched. Off, a missing server is simply not served.
     pub install_servers: bool,
-    /// How long the model may go silent mid-stream before the turn gives up.
-    /// A dropped connection is indistinguishable from deep thought without it.
+    /// Maximum time between signs of generation. The first wait also allows
+    /// time to read the prompt, and SSE keepalives leave the deadline in place.
     pub stream_idle_timeout_secs: u64,
     /// Interrupt long exact repetitions in narrative text or reasoning.
     pub stream_repetition_guard: bool,

@@ -12,11 +12,10 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::stream::{Delta, ResponseStream};
+use crate::stream::{Delta, ResponseStream, StreamPatience};
 use crate::{
     LlmError, Message, ModelInfo, Provider, Request, Response, Result, Role, StopReason, ToolCall, Usage,
     truncate,
@@ -336,12 +335,7 @@ impl Provider for Anthropic {
         }
 
         let idle = self.config.stream_idle_timeout;
-        // The first token waits longer, in proportion to what the model has to
-        // read before it can say anything. See `first_token_patience`.
-        let first = crate::first_token_patience(idle, request.prompt_bytes());
-        // Roughly, and said as such: it is here to rule the context out as the
-        // explanation, not to be a token count anybody bills from.
-        let asked_to_read = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
+        let prompt_bytes = request.prompt_bytes();
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
         let scope = self.context_key;
@@ -351,10 +345,7 @@ impl Provider for Anthropic {
             let mut bytes = response.bytes_stream();
             let mut frames = crate::Frames::new();
             let mut received = 0usize;
-            // Whether anything has come back yet: until it has, the model is
-            // still reading, and reading is the part that scales with the
-            // prompt.
-            let mut said_anything = false;
+            let mut patience = StreamPatience::new(idle, prompt_bytes);
             let mut model = fallback_model;
             let mut usage = WireUsage::default();
             let mut completion_confirmed = false;
@@ -369,20 +360,8 @@ impl Provider for Anthropic {
             let mut thinking: std::collections::BTreeMap<usize, RetainedThinking> = Default::default();
 
             'outer: loop {
-                let patience = match said_anything {
-                    false => first,
-                    true => idle,
-                };
-                let chunk = match tokio::time::timeout(patience, bytes.next()).await {
-                    Err(_) if said_anything => Err(LlmError::Stalled { secs: patience.as_secs() })?,
-                    Err(_) => Err(LlmError::NeverAnswered {
-                        secs: patience.as_secs(),
-                        tokens: asked_to_read,
-                    })?,
-                    Ok(None) => break,
-                    Ok(Some(chunk)) => chunk.map_err(|e| LlmError::unreachable(&endpoint, e))?,
-                };
-                said_anything = true;
+                let Some(chunk) = patience.next(&mut bytes).await? else { break };
+                let chunk = chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?;
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES { Err(LlmError::Decode("stream exceeded the response byte budget".into()))?; }
                 frames.feed(&chunk);
@@ -405,6 +384,7 @@ impl Provider for Anthropic {
                         }
                         Event::ContentBlockStart { index, content_block } => match content_block {
                             Block::ToolUse { id, name } => {
+                                patience.progress();
                                 building.insert(index, (id, name, String::new()));
                             }
                             Block::Thinking => {
@@ -413,6 +393,7 @@ impl Provider for Anthropic {
                             // Opaque by design: it arrives whole and goes
                             // back whole.
                             Block::RedactedThinking { data } => {
+                                if !data.is_empty() { patience.progress(); }
                                 // Emitting this immediately puts it before
                                 // earlier signed blocks retained until EOF.
                                 thinking.insert(index, RetainedThinking::Redacted(data));
@@ -421,7 +402,8 @@ impl Provider for Anthropic {
                         },
                         Event::ContentBlockDelta { index, delta } => match delta {
                             BlockDelta::TextDelta { text } if !text.is_empty() => {
-                                yield Delta::Text(text)
+                                yield Delta::Text(text);
+                                patience.progress();
                             }
                             BlockDelta::ThinkingDelta { thinking: said } => {
                                 if let Some(RetainedThinking::Signed(text, _)) = thinking.get_mut(&index) {
@@ -429,24 +411,30 @@ impl Provider for Anthropic {
                                 }
                                 if !said.is_empty() {
                                     yield Delta::Reasoning(said);
+                                    patience.progress();
                                 }
                             }
                             // Last, and what makes the block acceptable
                             // back: a thinking block without it is refused.
                             BlockDelta::SignatureDelta { signature } => {
                                 if let Some(RetainedThinking::Signed(_, retained)) = thinking.get_mut(&index) {
+                                    if !signature.is_empty() && *retained != signature { patience.progress(); }
                                     *retained = signature;
                                 }
                             }
                             BlockDelta::InputJsonDelta { partial_json } => {
-                                if let Some(slot) = building.get_mut(&index) {
+                                if !partial_json.is_empty()
+                                    && let Some(slot) = building.get_mut(&index)
+                                {
                                     slot.2.push_str(&partial_json);
+                                    patience.progress();
                                 }
                             }
                             _ => {}
                         },
                         Event::MessageDelta { delta, usage: reported } => {
                             if let Some(reason) = delta.stop_reason {
+                                if stop.is_none() { patience.progress(); }
                                 stop = Some(stop_reason(Some(&reason)));
                             }
                             usage.update(reported);

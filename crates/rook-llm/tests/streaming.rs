@@ -18,7 +18,7 @@ async fn serve(pieces: Vec<&'static str>, gap: Duration, then_hang: bool) -> Str
 
 /// Serve one request after a pause, which is what a model reading a long prompt
 /// looks like from here: the connection is open and nothing comes back.
-async fn serve_after(pause: Duration, pieces: Vec<&'static str>) -> String {
+async fn serve_after(initial: Option<&'static str>, pause: Duration, pieces: Vec<&'static str>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -29,6 +29,9 @@ async fn serve_after(pause: Duration, pieces: Vec<&'static str>) -> String {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
+        if let Some(initial) = initial {
+            socket.write_all(initial.as_bytes()).await.unwrap();
+        }
         socket.flush().await.unwrap();
         tokio::time::sleep(pause).await;
         for piece in pieces {
@@ -76,6 +79,92 @@ fn provider(base_url: String, idle: Duration) -> OpenAiCompatible {
 
 fn request() -> Request {
     Request::new(vec![Message::user("hi")])
+}
+
+fn progress_provider(api: rook_llm::Api, url: String, idle: Duration) -> Box<dyn Provider> {
+    match api {
+        rook_llm::Api::OpenAi => Box::new(provider(url, idle)),
+        rook_llm::Api::Anthropic => {
+            let mut cfg = rook_llm::anthropic::Config::new(url, "fixture".into(), "fixture");
+            cfg.stream_idle_timeout = idle;
+            Box::new(rook_llm::anthropic::Anthropic::new("test/model", "fixture", cfg).unwrap())
+        }
+        rook_llm::Api::Google => {
+            let mut cfg = rook_llm::google::Config::new(url, "fixture".into(), "fixture");
+            cfg.stream_idle_timeout = idle;
+            Box::new(rook_llm::google::Google::new("test/model", "fixture", cfg).unwrap())
+        }
+        rook_llm::Api::Responses => {
+            let mut cfg = Config::new(url, None, 8192);
+            cfg.stream_idle_timeout = idle;
+            Box::new(rook_llm::openai::responses::Responses::new("test/model", "fixture", cfg).unwrap())
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_events_cannot_extend_a_stalled_generation() {
+    use rook_llm::Api;
+
+    let idle = Duration::from_millis(300);
+    for (api, heartbeat, text) in [
+        (Api::OpenAi, ": keepalive\n\n", "data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n"),
+        (
+            Api::Anthropic,
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"start\"}}\n\n",
+        ),
+        (
+            Api::Google,
+            "data: {\"candidates\":[]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"start\"}]}}]}\n\n",
+        ),
+        (
+            Api::Responses,
+            "data: {\"type\":\"response.in_progress\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"start\"}\n\n",
+        ),
+    ] {
+        for started in [false, true] {
+            let mut frames = Vec::new();
+            if started {
+                frames.push(text);
+            }
+            frames.extend(std::iter::repeat_n(heartbeat, 24));
+            let url = serve(frames, Duration::from_millis(40), false).await;
+            let mut stream = progress_provider(api, url, idle).stream(request()).await.unwrap();
+            if started {
+                assert!(matches!(stream.next().await, Some(Ok(Delta::Text(text))) if text == "start"));
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap();
+            assert!(
+                matches!(
+                    (started, &ended),
+                    (true, Some(Err(LlmError::Stalled { .. })))
+                        | (false, Some(Err(LlmError::NeverAnswered { .. })))
+                ),
+                "{api:?}, started={started}: {ended:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_tool_argument_deltas_keep_generation_alive_until_completion() {
+    let arguments = "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"tool\",\"delta\":\" \"}\n\n";
+    let finished = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"tool\",\"type\":\"function_call\",\"call_id\":\"call\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}}\n\n";
+    let mut frames = vec![arguments; 12];
+    frames.push(finished);
+    let url = serve(frames, Duration::from_millis(60), false).await;
+    let provider = progress_provider(rook_llm::Api::Responses, url, Duration::from_millis(300));
+    let mut stream = provider.stream(request()).await.unwrap();
+    let replay = stream.next().await.unwrap().unwrap();
+    assert!(matches!(replay, Delta::ReasoningDone(_)), "{replay:?}");
+    assert!(matches!(stream.next().await, Some(Ok(Delta::ToolCall(call))) if call.name == "read_file"));
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(Delta::ResponseMetadata { completion_confirmed: true, .. }))
+    ));
 }
 
 #[tokio::test]
@@ -627,7 +716,12 @@ async fn a_model_still_reading_a_long_prompt_is_not_given_up_on() {
         "the allowance has to outlast the pause or this proves nothing"
     );
 
-    let url = serve_after(pause, READY.to_vec()).await;
+    let url = serve_after(
+        Some("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"),
+        pause,
+        READY.to_vec(),
+    )
+    .await;
     let mut stream = provider(url, idle).stream(request).await.unwrap();
     let mut text = String::new();
     while let Some(delta) = stream.next().await {
@@ -650,7 +744,7 @@ async fn the_same_pause_after_a_short_prompt_is_still_given_up_on() {
         "a short prompt buys no allowance worth the name"
     );
 
-    let url = serve_after(Duration::from_millis(1_500), READY.to_vec()).await;
+    let url = serve_after(None, Duration::from_millis(1_500), READY.to_vec()).await;
     let mut stream = provider(url, idle).stream(request).await.unwrap();
     let ended = loop {
         match stream.next().await {

@@ -1,10 +1,10 @@
 //! Stateless Responses requests with local replay of the returned output items.
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Config, OpenAiCompatible};
+use crate::stream::StreamPatience;
 use crate::{
     Delta, Effort, EffortUse, LlmError, Message, Provider, Request, Response, ResponseStream, Result, Role,
     StopReason, ToolCall, Usage,
@@ -145,8 +145,7 @@ impl Provider for Responses {
     async fn stream(&self, request: Request) -> Result<ResponseStream> {
         let response = self.send(&request, true).await?;
         let idle = self.inner.config.stream_idle_timeout;
-        let first = crate::first_token_patience(idle, request.prompt_bytes());
-        let tokens = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
+        let prompt_bytes = request.prompt_bytes();
         let endpoint = self.inner.config.base_url.clone();
         let model = self.inner.model.clone();
         let scope = self.context_key;
@@ -155,19 +154,13 @@ impl Provider for Responses {
             let mut bytes = response.bytes_stream();
             let mut frames = crate::Frames::new();
             let mut received = 0usize;
-            let mut answered = false;
+            let mut patience = StreamPatience::new(idle, prompt_bytes);
             let mut spoken = String::new();
             let mut thought = String::new();
             let mut finished = false;
             'read: loop {
-                let patience = if answered { idle } else { first };
-                let chunk = match tokio::time::timeout(patience, bytes.next()).await {
-                    Err(_) if answered => Err(LlmError::Stalled { secs: patience.as_secs() })?,
-                    Err(_) => Err(LlmError::NeverAnswered { secs: patience.as_secs(), tokens })?,
-                    Ok(None) => break,
-                    Ok(Some(chunk)) => chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?,
-                };
-                answered = true;
+                let Some(chunk) = patience.next(&mut bytes).await? else { break };
+                let chunk = chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?;
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES {
                     Err(LlmError::Decode("Responses stream exceeded the response byte budget".into()))?;
@@ -191,11 +184,20 @@ impl Provider for Responses {
                             let text = string(&event, "delta")?;
                             spoken.push_str(text);
                             yield Delta::Text(text.into());
+                            if !text.is_empty() { patience.progress(); }
                         }
                         "response.reasoning_summary_text.delta" => {
                             let text = string(&event, "delta")?;
                             thought.push_str(text);
                             yield Delta::Reasoning(text.into());
+                            if !text.is_empty() { patience.progress(); }
+                        }
+                        "response.function_call_arguments.delta" | "response.reasoning_text.delta" => {
+                            // Count generated arguments and reasoning without
+                            // exposing them before the terminal response.
+                            if event.get("delta").and_then(Value::as_str).is_some_and(|delta| !delta.is_empty()) {
+                                patience.progress();
+                            }
                         }
                         "error" => Err(crate::provider_error(&event))?,
                         "response.failed" | "response.completed" | "response.incomplete" => {

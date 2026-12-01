@@ -11,11 +11,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::stream::{Delta, ResponseStream};
+use crate::stream::{Delta, ResponseStream, StreamPatience};
 use crate::{
     LlmError, Message, ModelInfo, Provider, Request, Response, Result, Role, StopReason, ToolCall, Usage,
     truncate,
@@ -332,12 +331,7 @@ impl Provider for Google {
         }
 
         let idle = self.config.stream_idle_timeout;
-        // The first token waits longer, in proportion to what the model has to
-        // read before it can say anything. See `first_token_patience`.
-        let first = crate::first_token_patience(idle, request.prompt_bytes());
-        // Roughly, and said as such: it is here to rule the context out as the
-        // explanation, not to be a token count anybody bills from.
-        let asked_to_read = request.prompt_bytes() / crate::BYTES_A_TOKEN_ROUGHLY;
+        let prompt_bytes = request.prompt_bytes();
         let endpoint = self.config.base_url.clone();
         let fallback_model = self.model.clone();
         let scope = self.context_key;
@@ -347,10 +341,7 @@ impl Provider for Google {
             let mut bytes = response.bytes_stream();
             let mut frames = crate::Frames::new();
             let mut received = 0usize;
-            // Whether anything has come back yet: until it has, the model is
-            // still reading, and reading is the part that scales with the
-            // prompt.
-            let mut said_anything = false;
+            let mut patience = StreamPatience::new(idle, prompt_bytes);
             let mut model = fallback_model;
             let mut usage = Usage::default();
             let mut input_reported = false;
@@ -360,20 +351,8 @@ impl Provider for Google {
             let mut parts = Vec::new();
 
             loop {
-                let patience = match said_anything {
-                    false => first,
-                    true => idle,
-                };
-                let chunk = match tokio::time::timeout(patience, bytes.next()).await {
-                    Err(_) if said_anything => Err(LlmError::Stalled { secs: patience.as_secs() })?,
-                    Err(_) => Err(LlmError::NeverAnswered {
-                        secs: patience.as_secs(),
-                        tokens: asked_to_read,
-                    })?,
-                    Ok(None) => break,
-                    Ok(Some(chunk)) => chunk.map_err(|e| LlmError::unreachable(&endpoint, e))?,
-                };
-                said_anything = true;
+                let Some(chunk) = patience.next(&mut bytes).await? else { break };
+                let chunk = chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?;
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES { Err(LlmError::Decode("stream exceeded the response byte budget".into()))?; }
                 frames.feed(&chunk);
@@ -420,21 +399,27 @@ impl Provider for Google {
                             })?;
                         }
                         if candidate.finish_reason.is_some() {
+                            if finish.is_none() { patience.progress(); }
                             finish = candidate.finish_reason;
                         }
                         // Gemini can send whole calls before the final candidate
                         // reports a limit or refusal. Hold them until the end.
                         for part in candidate.content.parts {
                             match Part::project(&part, calls.len())? {
-                                Piece::Text(text) if !text.is_empty() => yield Delta::Text(text),
+                                Piece::Text(text) if !text.is_empty() => {
+                                    yield Delta::Text(text);
+                                    patience.progress();
+                                }
                                 Piece::Thought(text) if !text.is_empty() => {
-                                    yield Delta::Reasoning(text)
+                                    yield Delta::Reasoning(text);
+                                    patience.progress();
                                 }
                                 Piece::Call(call) => {
                                     if calls.len() >= crate::stream::MAX_TOOL_CALLS {
                                         Err(LlmError::Decode("Gemini stream exceeded the tool call limit".into()))?;
                                     }
                                     calls.push(call);
+                                    patience.progress();
                                 }
                                 _ => {}
                             }

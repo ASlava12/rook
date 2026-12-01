@@ -1,6 +1,9 @@
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures_util::Stream;
+use futures_util::StreamExt;
+use tokio::time::Instant;
 
 use crate::{Message, Response, Result, StopReason, ToolCall, Usage};
 
@@ -39,6 +42,47 @@ pub enum Delta {
 }
 
 pub type ResponseStream = Pin<Box<dyn Stream<Item = Result<Delta>> + Send>>;
+
+/// Time allowed to see progress, independent of how the transport splits frames.
+pub(crate) struct StreamPatience {
+    idle: Duration,
+    allowance: Duration,
+    since: Instant,
+    reading_prompt: Option<usize>,
+}
+
+impl StreamPatience {
+    pub(crate) fn new(idle: Duration, prompt_bytes: usize) -> Self {
+        Self {
+            idle,
+            allowance: crate::first_token_patience(idle, prompt_bytes),
+            since: Instant::now(),
+            reading_prompt: Some(prompt_bytes / crate::BYTES_A_TOKEN_ROUGHLY),
+        }
+    }
+
+    pub(crate) fn progress(&mut self) {
+        self.allowance = self.idle;
+        self.since = Instant::now();
+        self.reading_prompt = None;
+    }
+
+    pub(crate) async fn next<S: Stream + Unpin>(&self, bytes: &mut S) -> Result<Option<S::Item>> {
+        let left = self.allowance.saturating_sub(self.since.elapsed());
+        // Check before polling the socket as well. A stream of ready keepalives
+        // could otherwise win against its expired timer on every poll.
+        if !left.is_zero()
+            && let Ok(next) = tokio::time::timeout(left, bytes.next()).await
+        {
+            return Ok(next);
+        }
+        let secs = self.allowance.as_secs();
+        Err(match self.reading_prompt {
+            Some(tokens) => crate::LlmError::NeverAnswered { secs, tokens },
+            None => crate::LlmError::Stalled { secs },
+        })
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct StreamCompletion {

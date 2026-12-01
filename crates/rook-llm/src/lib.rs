@@ -41,9 +41,8 @@ pub(crate) const BYTES_A_TOKEN_ROUGHLY: usize = 4;
 
 /// How long to wait for the first token of a reply, given how much was sent.
 ///
-/// The configured patience is the right question for every chunk after the
-/// first and the wrong one for the first: a model has to read the whole prompt
-/// before it can say anything, and reading is work in proportion to the prompt.
+/// The first generation event needs extra time. A model reads the whole prompt
+/// before it can generate, and the work scales with the size of the prompt.
 /// A local model filling a two-hundred-thousand-token context is silent for
 /// minutes by design — measured at about 290 tokens a second on the machine
 /// this was written against — so ninety seconds of patience gave up on work
@@ -76,8 +75,8 @@ const ENOUGH_TO_CONNECT: std::time::Duration = std::time::Duration::from_secs(5)
 /// Wait for an endpoint to begin answering, and no longer.
 ///
 /// The one part of a request nothing else can bound. Connecting has its own
-/// timeout, and a stream that has begun is held to `stream_idle_timeout` as its
-/// bytes arrive — but a server that takes the connection and then says nothing
+/// timeout, and a stream that has begun is held to `stream_idle_timeout` as the
+/// model generates. A server that takes the connection and then says nothing
 /// has no clock of its own, and a half-open tunnel is exactly that shape: the
 /// listener is still there, the far end is not. A total deadline on the client
 /// used to cover this, at the price of also being a deadline on the answer;
@@ -91,7 +90,7 @@ const ENOUGH_TO_CONNECT: std::time::Duration = std::time::Duration::from_secs(5)
 /// in here too and is not the model being silent. A loaded FreeBSD runner took
 /// longer than a hundred and fifty milliseconds to accept a connection on
 /// loopback and write a header, and a test that had nothing to do with any of
-/// that failed as "the model sent nothing at all in 0s".
+/// that failed as if the model had gone silent.
 pub(crate) async fn once_it_answers(
     patience: std::time::Duration,
     prompt_bytes: usize,
@@ -396,7 +395,7 @@ pub enum LlmError {
         PROVIDERS.join(", ")
     )]
     UnknownProvider { name: String },
-    #[error("the model stopped sending for {secs}s; giving up on the stream")]
+    #[error("the stream ended after {secs}s without further model progress")]
     Stalled { secs: u64 },
     /// Told apart from `Stalled` because they are different questions. A stream
     /// that broke halfway is a broken stream; one that never began may be a
@@ -406,9 +405,8 @@ pub enum LlmError {
     /// more attempts and twenty minutes proving an environment was fine, on a
     /// message that did not say which of the two had happened.
     #[error(
-        "the model sent nothing at all in {secs}s. The wait already allowed for reading a prompt \
-         of about {tokens} tokens, so the size of the context is not the reason: the server is \
-         loading a model, overloaded, or gone"
+        "the model made no generation progress in {secs}s. The wait included time to read about \
+         {tokens} prompt tokens"
     )]
     NeverAnswered { secs: u64, tokens: usize },
     #[error("no model {model:?} on the server at {endpoint} — {}\n{error}", offers(available))]
