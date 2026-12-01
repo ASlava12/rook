@@ -217,7 +217,7 @@ impl Frames {
         done
     }
 
-    /// Bytes left at clean EOF can contain a protocol-specific terminal marker.
+    /// The decoded text left after the last complete frame.
     pub(crate) fn trailing_frame(&self) -> Option<&str> {
         self.partial.is_empty().then_some(self.text.as_str())
     }
@@ -241,6 +241,19 @@ impl Frames {
         (value.get("error").is_some_and(|error| !error.is_null())
             || value.get("type").and_then(serde_json::Value::as_str) == Some("error"))
         .then(|| provider_error(&value))
+    }
+
+    /// A broken HTTP body can still carry a complete structured error.
+    pub(crate) fn body_error(&self, endpoint: &str, transport: reqwest::Error) -> LlmError {
+        let error = self.trailing_frame().and_then(|frame| {
+            let (event, data) = sse_event(frame);
+            if event != "error" {
+                return self.trailing_error();
+            }
+            let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+            value.is_object().then(|| provider_error(&value))
+        });
+        error.unwrap_or_else(|| LlmError::unreachable(endpoint, transport))
     }
 }
 
@@ -547,7 +560,10 @@ fn advice(endpoint: &str, detail: &str) -> String {
     // off 127.0.0.1 is exactly the case where the wrong advice costs most.
     let local = ["://127.", "localhost", "[::1]", "://0.0.0.0"].iter().any(|h| endpoint.contains(h));
     let said = detail.to_ascii_lowercase();
-    if said.contains("connection reset") || said.contains("forcibly closed by the remote host") {
+    if said.contains("connection reset")
+        || said.contains("forcibly closed by the remote host")
+        || said.contains("end of file before message length reached")
+    {
         return "The connection closed before the request finished. Check the server or gateway log for that request."
             .to_string();
     }

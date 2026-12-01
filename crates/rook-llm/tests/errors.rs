@@ -55,9 +55,10 @@ fn an_endpoint_that_is_not_running_says_to_start_it() {
 }
 
 #[test]
-fn connection_resets_report_an_interrupted_exchange_on_local_and_hosted_routes() {
+fn connection_resets_and_short_bodies_report_an_interrupted_exchange() {
     for (endpoint, reason) in [
         ("http://127.0.0.1:11434/v1", "Connection reset by peer (os error 54)"),
+        ("http://127.0.0.1:11434/v1", "end of file before message length reached"),
         (
             "https://example.test/v1",
             "An existing connection was forcibly closed by the remote host. (os error 10054)",

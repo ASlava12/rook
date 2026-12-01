@@ -159,7 +159,9 @@ impl Provider for Responses {
             let mut finished = false;
             'read: loop {
                 let Some(chunk) = patience.next(&mut bytes).await? else { break };
-                let chunk = chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?;
+                let chunk = chunk.map_err(|error| {
+                    trailing_response_error(&frames, &trace).unwrap_or_else(|| frames.body_error(&endpoint, error))
+                })?;
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES {
                     Err(LlmError::Decode("Responses stream exceeded the response byte budget".into()))?;
@@ -234,17 +236,19 @@ impl Provider for Responses {
             }
             if !finished {
                 // At EOF recover diagnostics without accepting an unframed success.
-                let error = frames.trailing_error().or_else(|| {
-                    let (_, data) = crate::sse_event(frames.trailing_frame()?);
-                    let event = serde_json::from_str(&data).ok()?;
-                    response_stream_error(&event, &trace)
-                });
+                let error = frames.trailing_error().or_else(|| trailing_response_error(&frames, &trace));
                 Err(error.unwrap_or_else(|| LlmError::Decode(
                     "Responses stream ended before a terminal response".into()
                 )))?;
             }
         }))
     }
+}
+
+fn trailing_response_error(frames: &crate::Frames, trace: &RequestTrace) -> Option<LlmError> {
+    let (_, data) = crate::sse_event(frames.trailing_frame()?);
+    let event = serde_json::from_str(&data).ok()?;
+    response_stream_error(&event, trace)
 }
 
 fn response_stream_error(event: &Value, trace: &RequestTrace) -> Option<LlmError> {

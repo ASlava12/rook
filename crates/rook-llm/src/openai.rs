@@ -335,7 +335,7 @@ impl Provider for OpenAiCompatible {
 
             'outer: loop {
                 let Some(chunk) = patience.next(&mut bytes).await? else { break };
-                let chunk = chunk.map_err(|error| LlmError::unreachable(&endpoint, error))?;
+                let chunk = chunk.map_err(|error| frames.body_error(&endpoint, error))?;
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES { Err(LlmError::Decode("stream exceeded the response byte budget".into()))?; }
                 frames.feed(&chunk);
