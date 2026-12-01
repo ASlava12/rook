@@ -306,6 +306,10 @@ async fn broken_or_failed_streams_do_not_release_tool_calls_or_success() {
         ),
         frame(json!({"type":"error","code":"server_error","message":"failed"})),
         "data: {bad json}\n\n".into(),
+        format!(
+            "data: {}",
+            json!({"type":"response.completed","response":answer(json!([tool("pending", "inspect", "{}")]))})
+        ),
         frame(json!({"type":"response.completed","response":{"status":"in_progress","output":[]}})),
         frame(json!({"type":"response.completed","response":{"status":"completed"}})),
     ];
@@ -322,6 +326,26 @@ async fn broken_or_failed_streams_do_not_release_tool_calls_or_success() {
         }
         assert!(failed);
     }
+}
+
+#[tokio::test]
+async fn bare_gateway_errors_preserve_the_provider_status_in_both_response_modes() {
+    let error = json!({"error":{"code":"rate_limit_exceeded","message":"gateway throttled the request",
+        "headers":{"Retry-After":"3"}}});
+    let (url, _) = serve(vec![
+        reply(error.clone()),
+        Reply { status: 200, body: frame(error), stream: true, fragment: 7 },
+    ])
+    .await;
+    let provider = provider(url);
+    let complete = provider.complete(Request::new(vec![])).await.unwrap_err();
+    let mut stream = provider.stream(Request::new(vec![])).await.unwrap();
+    let streamed = stream.next().await.unwrap().unwrap_err();
+    for error in [complete, streamed] {
+        assert!(matches!(error, rook_llm::LlmError::Status { status: 429, body, retry_after }
+            if body.contains("gateway throttled the request") && retry_after == Some(Duration::from_secs(3))));
+    }
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]
@@ -477,6 +501,47 @@ async fn an_unterminated_error_keeps_its_details_and_a_bare_done_keeps_the_termi
             );
         }
         assert!(stream.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn responses_failed_at_eof_keeps_the_error_and_partial_usage() {
+    let prefix = frame(json!({"type":"response.output_text.delta","delta":"partial"}));
+    for separator in ["", "\r\n", "\r\n\r\n"] {
+        let failed = json!({"type":"response.failed","response":{"status":"failed",
+            "error":{"code":"server_error","message":"generation interrupted"},
+            "usage":{"input_tokens":17,"output_tokens":2},
+            "output":[tool("pending", "read_file", "{}")]
+        }});
+        let body = format!("{prefix}event: response.failed\r\ndata: {failed}{separator}");
+        let (url, seen) = serve(vec![Reply { status: 200, body, stream: true, fragment: 9 }]).await;
+        let provider = rook_llm::retry::Retrying::new(Box::new(provider(url)));
+        let log = Arc::new(AttemptLog::default());
+        let mut stream = provider.stream_observed(Request::new(vec![]), log.clone()).await.unwrap();
+        let mut error = None;
+        let mut partial = false;
+        while let Some(delta) = stream.next().await {
+            match delta {
+                Ok(Delta::Text(text)) => partial = text == "partial",
+                Ok(Delta::ToolCall(_) | Delta::Done { .. }) => panic!("failed stream reported success"),
+                Ok(_) => {}
+                Err(failure) => assert!(error.replace(failure).is_none()),
+            }
+        }
+        assert!(partial);
+        assert!(
+            matches!(error, Some(rook_llm::LlmError::Status { status: 503, body, .. })
+            if body.contains("generation interrupted")),
+            "ending {separator:?}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let ends = log.ends.lock().unwrap();
+        assert_eq!(ends.len(), 1);
+        let (status, facts) = &ends[0];
+        assert_eq!(*status, rook_llm::AttemptStatus::Failed);
+        assert_eq!(facts.observed_usage.as_ref().and_then(|usage| usage.input_tokens), Some(17));
+        assert_eq!(facts.observed_usage.as_ref().and_then(|usage| usage.output_tokens), Some(2));
+        assert!(!facts.completion_confirmed);
     }
 }
 

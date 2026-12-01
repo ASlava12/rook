@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use super::{Config, OpenAiCompatible};
 use crate::stream::StreamPatience;
 use crate::{
-    Delta, Effort, EffortUse, LlmError, Message, Provider, Request, Response, ResponseStream, Result, Role,
-    StopReason, ToolCall, Usage,
+    Delta, Effort, EffortUse, LlmError, Message, Provider, Request, RequestTrace, Response, ResponseStream,
+    Result, Role, StopReason, ToolCall, Usage,
 };
 
 /// The Responses dialect. Catalogs, proxy policy and credentials share the
@@ -172,6 +172,7 @@ impl Provider for Responses {
                     if data.trim() == "[DONE]" { break 'read; }
                     let event: Value = serde_json::from_str(&data)
                         .map_err(|error| LlmError::Decode(format!("Responses event JSON: {error}")))?;
+                    if let Some(error) = response_stream_error(&event, &trace) { Err(error)?; }
                     let kind = string(&event, "type")?;
                     match kind {
                         "response.created" | "response.in_progress" => {
@@ -198,7 +199,6 @@ impl Provider for Responses {
                                 patience.progress();
                             }
                         }
-                        "error" => Err(crate::provider_error(&event))?,
                         "response.failed" | "response.completed" | "response.incomplete" => {
                             let value = event.get("response").ok_or_else(|| LlmError::Decode("Responses terminal event has no response".into()))?;
                             if value.get("status").and_then(Value::as_str) != kind.strip_prefix("response.") {
@@ -232,12 +232,32 @@ impl Provider for Responses {
                     }
                 }
             }
-            if !finished && let Some(error) = frames.trailing_error() { Err(error)?; }
             if !finished {
-                Err(LlmError::Decode("Responses stream ended before a terminal response".into()))?;
+                // At EOF recover diagnostics without accepting an unframed success.
+                let error = frames.trailing_error().or_else(|| {
+                    let (_, data) = crate::sse_event(frames.trailing_frame()?);
+                    let event = serde_json::from_str(&data).ok()?;
+                    response_stream_error(&event, &trace)
+                });
+                Err(error.unwrap_or_else(|| LlmError::Decode(
+                    "Responses stream ended before a terminal response".into()
+                )))?;
             }
         }))
     }
+}
+
+fn response_stream_error(event: &Value, trace: &RequestTrace) -> Option<LlmError> {
+    let kind = event.get("type").and_then(Value::as_str);
+    if kind == Some("response.failed")
+        && let Some(response) = event.get("response")
+        && response.get("status").and_then(Value::as_str) == Some("failed")
+    {
+        trace.observe_usage(observed_usage(response));
+        return Some(crate::provider_error(response));
+    }
+    (kind == Some("error") || event.get("error").is_some_and(|error| !error.is_null()))
+        .then(|| crate::provider_error(event))
 }
 
 const REPLAY: &str = "rook_responses_output";
@@ -436,10 +456,12 @@ fn summaries(value: &Value) -> Result<String> {
 }
 
 fn decode(value: &Value, model: &str, scope: &[u8; 32]) -> Result<Response> {
-    let status = string(value, "status")?;
-    if status == "failed" || value.get("error").is_some_and(|error| !error.is_null()) {
+    if value.get("error").is_some_and(|error| !error.is_null())
+        || value.get("status").and_then(Value::as_str) == Some("failed")
+    {
         return Err(crate::provider_error(value));
     }
+    let status = string(value, "status")?;
     let stop_reason = match status {
         "completed" => StopReason::EndTurn,
         "incomplete" => match value.pointer("/incomplete_details/reason").and_then(Value::as_str) {
