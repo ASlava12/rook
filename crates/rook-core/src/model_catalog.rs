@@ -145,6 +145,7 @@ impl<'a> LiveProbe<'a> {
         // Wall time orders observations across providers and processes. Give
         // successive probes distinct stamps even on a coarse local clock.
         let next = |last: u64| wall.max(last.saturating_add(1));
+        #[allow(deprecated, reason = "try_update requires Rust 1.95 and the workspace supports 1.90")]
         let previous = LAST
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(next(last)))
             .unwrap_or_else(|last| last);

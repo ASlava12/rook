@@ -534,6 +534,7 @@ impl Retrying {
         let smaller = match limit {
             OutputLimit::ForRequest(smaller) => smaller,
             OutputLimit::ForModel(smaller) => {
+                #[allow(deprecated, reason = "try_update requires Rust 1.95 and the workspace supports 1.90")]
                 let previous = self
                     .output_ceiling
                     .fetch_update(Relaxed, Relaxed, |known| {
