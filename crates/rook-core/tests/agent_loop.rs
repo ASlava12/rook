@@ -9805,7 +9805,7 @@ impl Provider for CompletionProvider {
         "scripted/completion"
     }
     fn context_window(&self) -> usize {
-        16_000
+        self.work.context_window()
     }
     async fn complete(&self, request: Request) -> rook_llm::Result<Response> {
         if is_completion_request(&request) {
@@ -9934,6 +9934,32 @@ async fn completion_does_not_bypass_a_turns_spend_limit() {
     assert!(provider.checks.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn completion_checks_fit_the_configured_window_and_quote_an_unchanged_task_once() {
+    const WINDOW: usize = 4096;
+    let mut config = Config::default();
+    config.agent.context_window = Some(WINDOW);
+    let f = fixture_with(config);
+    let session = f.rook.start_session("completion context window").unwrap();
+    let task = format!("Inspect these references: {}Report the result.", "source ".repeat(160));
+    let proposed = format!("Opening{}Ending", "\\\"\n".repeat(900));
+    let mut provider = CompletionProvider::new(vec![reply(&proposed)], vec![reply(r#"{"action":"finish"}"#)]);
+    provider.work.window = WINDOW;
+    let provider = Arc::new(provider);
+    let outcome = AgentLoop::new(&f.rook, provider.clone(), session).run(&task).await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    let checks = provider.checks.lock().unwrap();
+    assert_eq!(checks.len(), 1);
+    let request = &checks[0];
+    let input: usize =
+        request.messages.iter().map(|m| rook_core::context::estimate_tokens(&m.content) + 4).sum();
+    assert!(input + request.max_output_tokens as usize <= WINDOW);
+    let body: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();
+    assert_eq!(body["task"], task);
+    assert!(body.get("latest_instruction").is_none());
+    assert_eq!(body["reply"], proposed);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_completion_check_has_a_bounded_wait() {
     let f = fixture();
@@ -10032,9 +10058,10 @@ async fn completion_retries_keep_the_latest_user_command_above_harness_reminders
     assert_eq!(outcome.reply, "ROOK_COMMAND_OUTPUT");
     let checks = provider.checks.lock().unwrap();
     assert_eq!(checks.len(), 3);
-    for (check, expected) in checks.iter().zip(["Inspect the workspace.", instruction, instruction]) {
+    for (check, expected) in checks.iter().zip([None, Some(instruction), Some(instruction)]) {
         let body: serde_json::Value = serde_json::from_str(&check.messages[1].content).unwrap();
-        assert_eq!(body["latest_instruction"], expected, "{body}");
+        assert_eq!(body["task"], "Inspect the workspace.", "{body}");
+        assert_eq!(body.get("latest_instruction").and_then(serde_json::Value::as_str), expected, "{body}");
     }
     assert!(f.rook.transcript(session, 0, 100, 4096).unwrap().iter().any(|entry| entry.kind
         == "tool-result"

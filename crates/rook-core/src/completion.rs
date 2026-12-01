@@ -24,7 +24,8 @@ const INSTRUCTION: &str = "Classify whether an assistant's proposed last reply e
     valid final answer; offering optional follow-up does not require continuation. \
     Quoted examples and descriptions of what the user can do are not promises \
     by the assistant. Do not verify claims or solve the task. Classify the reply \
-    in its original language. The original task's constraints remain in force.";
+    in its original language. The original task's constraints remain in force. If the user gave \
+    a latest instruction, read it as an update to that task.";
 
 pub(crate) const CONTINUE: &str = "Your last reply announced further work but ended without calling \
     a tool. Continue the existing task from where you stopped and perform the next authorized \
@@ -50,33 +51,27 @@ struct Verdict {
 // 512 repeatedly exhausted the budget before producing even the JSON verdict.
 pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 
-pub(crate) fn request(
-    task: &str,
-    latest: &str,
-    reply: &str,
-    window: Option<usize>,
-    output_limit: u32,
-) -> Request {
+pub(crate) fn request(task: &str, latest: &str, reply: &str, window: usize, output_limit: u32) -> Request {
     const MAX_QUOTED_BYTES: usize = 8192;
     const MIN_REPLY_BYTES: usize = 128;
     let mut kept = reply.len().min(MAX_QUOTED_BYTES);
     let mut quoted = serde_json::json!({
         "task": bounded(task, MAX_QUOTED_BYTES),
-        "latest_instruction": bounded(latest, MAX_QUOTED_BYTES),
         "reply": bounded(reply, kept)
     });
+    if latest != task {
+        quoted["latest_instruction"] = serde_json::Value::String(bounded(latest, MAX_QUOTED_BYTES));
+    }
     let mut content = quoted.to_string();
-    if let Some(window) = window {
-        // Keep room for a verdict without allocating most of a small window to it.
-        let reserve = (window / 4).min(1024).min(output_limit as usize);
-        // Two messages with four tokens of framing each. Price the JSON after
-        // escaping, and leave the task and latest instruction intact.
-        let user_limit = (window - reserve).saturating_sub(estimate_tokens(INSTRUCTION) + 8);
-        while estimate_tokens(&content) > user_limit && kept > MIN_REPLY_BYTES {
-            kept = (kept / 2).max(MIN_REPLY_BYTES);
-            quoted["reply"] = serde_json::Value::String(bounded(reply, kept));
-            content = quoted.to_string();
-        }
+    // Keep room for a verdict without allocating most of a small window to it.
+    let reserve = (window / 4).min(1024).min(output_limit as usize);
+    // Two messages with four tokens of framing each. Price the JSON after
+    // escaping, and leave the task and latest instruction intact.
+    let user_limit = (window - reserve).saturating_sub(estimate_tokens(INSTRUCTION) + 8);
+    while estimate_tokens(&content) > user_limit && kept > MIN_REPLY_BYTES {
+        kept = (kept / 2).max(MIN_REPLY_BYTES);
+        quoted["reply"] = serde_json::Value::String(bounded(reply, kept));
+        content = quoted.to_string();
     }
     let mut request = Request::new(vec![Message::system(INSTRUCTION), Message::user(content)]);
     request.max_output_tokens = output_limit;
@@ -122,7 +117,7 @@ mod tests {
     #[test]
     fn classification_keeps_the_ends_of_unicode_input_and_has_no_tools() {
         let long = format!("начало{}конец", "я🙂".repeat(10_000));
-        let request = request(&long, "New instruction: only give a plan", &long, None, MAX_OUTPUT_TOKENS);
+        let request = request(&long, "New instruction: only give a plan", &long, 32_768, MAX_OUTPUT_TOKENS);
         assert!(request.tools.is_empty());
         let quoted: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();
         for key in ["task", "reply"] {
@@ -137,7 +132,7 @@ mod tests {
     #[test]
     fn reducing_a_long_quoted_reply_preserves_both_user_instructions() {
         let reply = format!("Opening{}Ending", "я\n\\\"".repeat(2000));
-        let request = request("Initial task.", "Latest instruction.", &reply, Some(960), MAX_OUTPUT_TOKENS);
+        let request = request("Initial task.", "Latest instruction.", &reply, 960, MAX_OUTPUT_TOKENS);
         let input: usize = request.messages.iter().map(|message| estimate_tokens(&message.content) + 4).sum();
         assert!(input <= 720);
         let quoted: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();

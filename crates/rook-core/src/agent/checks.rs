@@ -450,22 +450,16 @@ impl<'a> AgentLoop<'a> {
         }
         let (completed, started) = saying_it_waits(
             tokio::time::timeout(patience, async {
-                let window = if self.provider.live_context_window() {
-                    if refresh_window {
-                        self.refresh_live_budget().await;
-                    }
-                    Some(self.budget.window)
-                } else {
-                    None
-                };
-                let mut request = crate::completion::request(task, latest, reply, window, output_limit);
-                if let Some(window) = window {
-                    request.max_output_tokens = super::budget::cap_output(
-                        window,
-                        super::budget::measure(&request.messages),
-                        output_limit,
-                    )?;
+                if refresh_window && self.provider.live_context_window() {
+                    self.refresh_live_budget().await;
                 }
+                let window = self.budget.window;
+                let mut request = crate::completion::request(task, latest, reply, window, output_limit);
+                request.max_output_tokens = super::budget::cap_output(
+                    window,
+                    super::budget::measure(&request.messages),
+                    output_limit,
+                )?;
                 let started = std::time::Instant::now();
                 let completed = self
                     .provider
