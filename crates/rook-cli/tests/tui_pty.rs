@@ -812,9 +812,9 @@ fn the_memory_tab_shows_what_the_agent_remembers() {
     pty.screen(100, 30);
     pty.send("\u{10}");
     pty.send("memory\r");
-    let screen = pty.screen_showing(100, 30, "memory (").join("\n");
+    let screen = pty.screen_showing(100, 30, "prefer tabs in Makefiles").join("\n");
 
-    assert!(screen.contains("prefer tabs in Makefiles"), "and the fact:\n{screen}");
+    assert!(screen.contains("memory (1)"), "the pane shows the loaded fact:\n{screen}");
     assert!(screen.contains("style"), "with its tags:\n{screen}");
 }
 
