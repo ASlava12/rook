@@ -251,10 +251,8 @@ fn replay_inner(
         {
             continue;
         }
-        if matches!(
-            event.record.kind,
-            EventKind::UserMessage | EventKind::AssistantMessage | EventKind::Reasoning
-        ) && let Some(old) = batch.take()
+        if batch.as_ref().is_some_and(|batch| crate::provider_history::ends_batch(&event, batch.seq))
+            && let Some(old) = batch.take()
         {
             old.finish(&mut messages);
         }

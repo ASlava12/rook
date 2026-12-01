@@ -265,7 +265,7 @@ pub(crate) fn batch_start(events: &[Event], retained: u64) -> Option<u64> {
     for event in events.iter().take_while(|event| event.seq <= retained) {
         if event.record.kind == EventKind::Note && event.record.label == LABEL {
             start = Some(event.seq);
-        } else if ends_batch(event, start) {
+        } else if start.is_some_and(|seq| ends_batch(event, seq)) {
             start = None;
         }
     }
@@ -278,14 +278,19 @@ pub(crate) fn batch_end(events: &[Event], start: u64) -> Option<u64> {
         .find(|event| {
             event.seq > start
                 && ((event.record.kind == EventKind::Note && event.record.label == LABEL)
-                    || ends_batch(event, Some(start)))
+                    || ends_batch(event, start))
         })
         .map(|event| event.seq)
 }
 
-fn ends_batch(event: &Event, start: Option<u64>) -> bool {
+pub(crate) fn ends_batch(event: &Event, start: u64) -> bool {
+    // The response's visible text or usage note is written immediately after
+    // its signed state. A later one marks a separate model response, even if
+    // that response produced only tool calls and has no state of its own.
     matches!(event.record.kind, EventKind::UserMessage | EventKind::Reasoning)
-        || (event.record.kind == EventKind::AssistantMessage && start != event.seq.checked_sub(1))
+        || (event.seq.checked_sub(1) != Some(start)
+            && (event.record.kind == EventKind::AssistantMessage
+                || (event.record.kind == EventKind::Note && event.record.label == "usage")))
 }
 
 #[cfg(test)]
@@ -399,6 +404,54 @@ mod tests {
         assert_eq!(batch_start(&events, user), None);
         assert_eq!(batch_end(&events, seq), Some(user));
     }
+
+    #[test]
+    fn replay_keeps_two_tool_only_responses_with_the_same_tool_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let rook = fixture(root.path());
+        let session = rook.start_session("adjacent tool-only responses").unwrap();
+        let mut signed = response();
+        signed.message.content.clear();
+        let first = record(&rook, session, &signed, &Vault::empty(), None).unwrap().unwrap();
+        begin(&rook, session, Some(first), "original-id").unwrap();
+        rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"one.txt"}"#).unwrap();
+        let first_result =
+            rook.log(session, EventKind::ToolResult, "read_file", "first observation").unwrap();
+
+        let mut unsigned = signed.clone();
+        unsigned.message.reasoning.clear();
+        unsigned.message.tool_calls[0].id = "unsigned-id".into();
+        unsigned.message.tool_calls[0].arguments = json!({"path":"two.txt"});
+        assert!(record(&rook, session, &unsigned, &Vault::empty(), None).unwrap().is_none());
+        let second_call =
+            rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"two.txt"}"#).unwrap();
+        let second_result =
+            rook.log(session, EventKind::ToolResult, "read_file", "second observation").unwrap();
+
+        rook.store.flush().unwrap();
+        drop(rook);
+        let rook = fixture(root.path());
+        let replayed = crate::agent::history::replay(&rook, session).unwrap();
+        assert_eq!(replayed.len(), 4, "each call must have its own result: {replayed:?}");
+        assert_eq!(replayed[0].reasoning, signed.message.reasoning);
+        assert_eq!(replayed[0].tool_calls[0].id, "original-id");
+        assert_eq!(replayed[1].tool_call_id.as_deref(), Some("original-id"));
+        let first_payload = serde_json::from_str::<serde_json::Value>(&replayed[1].content).unwrap();
+        assert_eq!(first_payload["rook_source"]["content"], "first observation");
+        let second_id = format!("call_{second_call}");
+        assert_eq!(replayed[2].tool_calls[0].id, second_id);
+        assert_eq!(replayed[2].tool_calls[0].arguments, json!({"path":"two.txt"}));
+        assert_eq!(replayed[3].tool_call_id.as_deref(), Some(second_id.as_str()));
+        let second_payload = serde_json::from_str::<serde_json::Value>(&replayed[3].content).unwrap();
+        assert_eq!(second_payload["rook_source"]["content"], "second observation");
+
+        let events = rook.store.events(session, 0, 100).unwrap();
+        assert_eq!(batch_start(&events, first_result), Some(first));
+        assert_eq!(batch_end(&events, first), Some(first_result + 1));
+        assert_eq!(batch_start(&events, second_call), None);
+        assert_eq!(batch_start(&events, second_result), None);
+    }
+
     #[test]
     fn pruning_replays_original_ids_and_reports_the_actual_signed_context() {
         let root = tempfile::tempdir().unwrap();
