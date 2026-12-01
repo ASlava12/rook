@@ -609,52 +609,38 @@ impl<'a> AgentLoop<'a> {
         on_progress: &mut impl FnMut(Progress<'_>),
         crew: &'f Crew<'a>,
         nursery: &mut Nursery<'f>,
-    ) -> String
+    ) -> Result<String>
     where
         'a: 'f,
     {
-        let tasks = match requested_tasks(args) {
-            Ok(tasks) => tasks,
-            Err(why) => return why,
-        };
+        let tasks = requested_tasks(args).map_err(CoreError::Other)?;
         if tasks.len() > self.rook.config.agent.max_subagents_per_turn {
-            return "delegation task count exceeds the configured turn ceiling".into();
+            return Err(CoreError::Other("delegation task count exceeds the configured turn ceiling".into()));
         }
-        let result_schemas: std::collections::BTreeMap<_, _> = match tasks
+        let result_schemas: std::collections::BTreeMap<_, _> = tasks
             .iter()
             .map(|task| {
                 crate::delegated_results::schema_for(args, task, &self.rook.workspace)
                     .map(|schema| (task.clone(), schema))
             })
-            .collect::<Result<_>>()
-        {
-            Ok(schemas) => schemas,
-            Err(error) => return error.to_string(),
-        };
-        let equipment: std::collections::BTreeMap<_, _> = match tasks
+            .collect::<Result<_>>()?;
+        let equipment: std::collections::BTreeMap<_, _> = tasks
             .iter()
             .map(|task| equipment_for(args, task).map(|equipment| (task.clone(), equipment)))
-            .collect::<Result<_>>()
-        {
-            Ok(equipment) => equipment,
-            Err(error) => return error.to_string(),
-        };
+            .collect::<Result<_>>()?;
         let isolated = match args.get("isolation") {
             None => false,
             Some(value) if value.as_str() == Some("shared") => false,
             Some(value) if value.as_str() == Some("worktree") => true,
-            _ => return "isolation must be shared or worktree".into(),
+            _ => return Err(CoreError::Other("isolation must be shared or worktree".into())),
         };
         if isolated {
             if self.tool_ctx.files.is_some() || self.tool_ctx.terminals.is_some() {
-                return "worktree isolation requires local disk tools; editor-owned files/terminals are not supported".into();
+                return Err(CoreError::Other("worktree isolation requires local disk tools; editor-owned files/terminals are not supported".into()));
             }
-            let paths = match crate::worktrees::allocation_paths(self.rook).await {
-                Ok(paths) => paths,
-                Err(why) => return why.to_string(),
-            };
+            let paths = crate::worktrees::allocation_paths(self.rook).await?;
             let risk = rook_tools::policy::Risk::Write(paths);
-            if let Some(refusal) = self.gate_risk(DELEGATE, args, risk, Shown::Text("Create detached Git worktrees for these tasks; keep their edits separately for review.")).await { return refusal; }
+            if let Some(refusal) = self.gate_risk(DELEGATE, args, risk, Shown::Text("Create detached Git worktrees for these tasks; keep their edits separately for review.")).await { return Err(CoreError::Other(refusal)); }
         }
 
         // Anything that is not one of the two words is context the parent wrote
@@ -683,14 +669,20 @@ impl<'a> AgentLoop<'a> {
                 Some(name) if self.rook.config.acp_executor.profiles.get(name).is_some_and(|p| p.trusted) => {
                     Some(name.to_owned())
                 }
-                _ => return "executor must name a configured ACP profile with trusted = true".into(),
+                _ => {
+                    return Err(CoreError::Other(
+                        "executor must name a configured ACP profile with trusted = true".into(),
+                    ));
+                }
             },
         };
         if executor.is_some() && (args.get("model").is_some() || args.get("care").is_some()) {
-            return "executor cannot be combined with model or care".into();
+            return Err(CoreError::Other("executor cannot be combined with model or care".into()));
         }
         if executor.is_some() && equipment.values().any(Option::is_some) {
-            return "per-task tools cannot be enforced by an external ACP executor".into();
+            return Err(CoreError::Other(
+                "per-task tools cannot be enforced by an external ACP executor".into(),
+            ));
         }
         let careful = args.get("care").and_then(|m| m.as_str()).map(str::trim) == Some("careful");
         // An endpoint the call named, where the configuration offers a choice.
@@ -700,14 +692,8 @@ impl<'a> AgentLoop<'a> {
         let named = args.get("model").and_then(|m| m.as_str()).map(str::trim).filter(|m| !m.is_empty());
         let provider = match (careful, named) {
             (true, _) => None,
-            (false, None) => match self.errand_provider() {
-                Ok(chosen) => Some(chosen),
-                Err(why) => return why,
-            },
-            (false, Some(named)) => match self.errand_on(named).await {
-                Ok(chosen) => Some(chosen),
-                Err(why) => return why,
-            },
+            (false, None) => Some(self.errand_provider().map_err(CoreError::Other)?),
+            (false, Some(named)) => Some(self.errand_on(named).await.map_err(CoreError::Other)?),
         };
         let effort = careful.then_some(self.effort);
         let max_steps = args
@@ -727,12 +713,12 @@ impl<'a> AgentLoop<'a> {
             |started| (started + tasks.len() <= ceiling).then_some(started + tasks.len()),
         );
         if let Err(started) = claimed {
-            return format!(
+            return Err(CoreError::Other(format!(
                 "this turn has started {started} sub-agents already and {} more would pass the \
                  limit of {ceiling}. Do the rest here, delegate fewer at a time, or raise \
                  `[agent] max_subagents_per_turn`.",
                 tasks.len()
-            );
+            )));
         }
 
         // Started and left to run: the turn goes on, and `subagents` is how the
@@ -760,11 +746,11 @@ impl<'a> AgentLoop<'a> {
                     )
                 })
                 .collect();
-            return format!(
+            return Ok(format!(
                 "started: {}. `{SUBAGENTS}` says where they got to, passes one a remark, and \
                  hands back what they answer.",
                 names.join(", ")
-            );
+            ));
         }
 
         // Bounded rather than unbounded: the sub-tasks share one token budget and
@@ -866,12 +852,14 @@ impl<'a> AgentLoop<'a> {
             self.interjections.say(&text);
         }
 
+        let any_landed = results.iter().flatten().any(Result::is_ok);
         let report: Vec<String> = tasks
             .iter()
             .zip(results.into_iter().flatten())
             .map(|(task, result)| collected(task, &result, outcome))
             .collect();
-        report.join("\n\n")
+        let report = report.join("\n\n");
+        if any_landed { Ok(report) } else { Err(CoreError::Other(report)) }
     }
 
     /// Reading, steering and collecting the sub-agents this turn started.

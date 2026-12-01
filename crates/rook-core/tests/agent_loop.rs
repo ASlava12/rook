@@ -2527,6 +2527,54 @@ async fn a_recalled_fact_says_why_it_matched() {
 }
 
 #[tokio::test]
+async fn refused_delegation_links_the_original_error_to_a_failed_dispatch() {
+    let f = fixture();
+    let parent = f.rook.start_session("refused delegation").unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("delegate", serde_json::json!({"tasks": []})),
+        call("delegate", serde_json::json!({"task": "read fixture", "output_schema": null})),
+        call("delegate", serde_json::json!({"task": "read fixture", "isolation": "local"})),
+        reply("No child was started."),
+    ]);
+    let seen = provider.share();
+    let mut dispatches = Vec::new();
+    let outcome = AgentLoop::new(&f.rook, Arc::new(provider), parent)
+        .run_with("Try to delegate", |progress| {
+            if let rook_core::agent::Progress::ToolDone { name: "delegate", failed, result_seq } = progress {
+                dispatches.push((failed, result_seq.unwrap()));
+            }
+        })
+        .await
+        .unwrap();
+    assert!(outcome.delegated.is_empty());
+    assert_eq!(dispatches.len(), 3);
+    let timings = f.rook.diagnostics(parent, false).unwrap().timings;
+    let requests = seen.lock().unwrap();
+    let errors = [
+        "delegate needs a task, or a list of tasks",
+        "invalid output schema",
+        "isolation must be shared or worktree",
+    ];
+    for (index, ((failed, seq), error)) in dispatches.into_iter().zip(errors).enumerate() {
+        assert!(failed, "delegate must report failure for {error}");
+        let event = &f.rook.transcript(parent, seq, 1, 1200).unwrap()[0];
+        assert_eq!(event.label, "delegate");
+        assert!(event.body.contains(error), "{}", event.body);
+        assert!(
+            requests[index + 1]
+                .messages
+                .iter()
+                .any(|message| { message.role == Role::Tool && message.content.contains(error) })
+        );
+        assert!(timings.iter().any(|sample| {
+            sample["measurement"]["phase"] == "tool_dispatch"
+                && sample["measurement"]["status"] == "failed"
+                && sample["measurement"]["result_seq"] == seq
+        }));
+    }
+}
+
+#[tokio::test]
 async fn a_delegated_task_runs_in_its_own_session_and_returns_only_its_conclusion() {
     let f = fixture();
     std::fs::write(f.workspace.path().join("big.txt"), "a".repeat(50_000)).unwrap();

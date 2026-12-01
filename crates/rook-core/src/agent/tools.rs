@@ -436,9 +436,13 @@ impl<'a> AgentLoop<'a> {
             return result;
         }
         if call.name == DELEGATE {
-            let text = Box::pin(self.delegate(&call.arguments, outcome, on_progress, crew, nursery)).await;
+            let (text, failed) =
+                match Box::pin(self.delegate(&call.arguments, outcome, on_progress, crew, nursery)).await {
+                    Ok(text) => (text, false),
+                    Err(error) => (error.to_string(), true),
+                };
             self.rook.log(self.session, EventKind::ToolResult, DELEGATE, &text).ok();
-            return (text, false);
+            return (text, failed);
         }
 
         if call.name == STANCE {
