@@ -5895,7 +5895,11 @@ async fn compaction_masks_registered_values_in_legacy_sources_fallbacks_paths_an
             Err(LlmError::Other(format!("{}legacy-key-foo\\\"bar-0123456789", "x".repeat(490))))
         }
     }
-    let f = fixture();
+    let mut config = Config::default();
+    // Keep the secret-bearing source inside the summarizer's 4K wire budget
+    // so the test observes redaction on the submitted request.
+    config.agent.compaction_output_tokens = Some(1024);
+    let f = fixture_with(config);
     let secret = "legacy-key-foo\\\"bar-0123456789";
     let session = f.rook.start_session("secret-safe compaction").unwrap();
     f.rook.log(session, rook_store::EventKind::UserMessage, "", "initial request").unwrap();
@@ -7762,10 +7766,7 @@ async fn what_the_endpoint_refused_is_remembered_for_the_next_turn() {
 
     let next = AgentLoop::new(&f.rook, provider.clone(), session);
 
-    assert!(
-        f.rook.window_to_budget(provider.as_ref()) < 200_000,
-        "the next turn budgets against what was learned, not the assumption"
-    );
+    assert_eq!(f.rook.window_to_budget(provider.as_ref()), 8192, "retain the provider's exact window");
     drop(next);
 }
 

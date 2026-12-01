@@ -793,6 +793,89 @@ async fn failed_stream_reports_only_the_usage_that_arrived_before_the_error() {
 }
 
 #[tokio::test]
+async fn a_reported_context_window_bounds_the_summary_and_retried_wire_requests() {
+    const WINDOW: usize = 8192;
+    let refusal = json!({"error":{"status":422,"message":
+        "This model's maximum context length is 8192 tokens. However, you requested 16384 output tokens and your prompt contains 9000 input tokens."}});
+    let (url, seen, server) = server(vec![
+        Reply { status: 200, stream: true, body: format!("event: error\ndata: {refusal}\n\n") },
+        chat_stream("The earlier questions were answered. Preserve the accepted decision."),
+        chat_stream("RECOVERED_WITHIN_CONTEXT"),
+        reply(chat(r#"{"action":"finish"}"#)),
+    ])
+    .await;
+    let mut config = configuration(&url, "openai", "one");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.compaction_output_tokens = Some(6000);
+    config.model_catalog.cache_enabled = false;
+    config.models.get_mut("desk").unwrap().proxy = "direct".into();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("windows", "x86_64", "test"),
+        Default::default(),
+        workspace.path().to_owned(),
+    );
+    let session = rook.start_session("reported context overflow").unwrap();
+    for step in 0..15 {
+        rook.log(
+            session,
+            rook_store::EventKind::UserMessage,
+            "",
+            &format!("Question {step}: {}", "x".repeat(900)),
+        )
+        .unwrap();
+        rook.log(
+            session,
+            rook_store::EventKind::AssistantMessage,
+            "one",
+            &format!("Answer {step}: {}", "y".repeat(900)),
+        )
+        .unwrap();
+    }
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap().into();
+    let mut preflight = Vec::new();
+    let task = "PRESERVE_THE_CURRENT_TASK";
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rook_core::agent::AgentLoop::new(&rook, provider.clone(), session).run_with(task, |event| {
+            if let rook_core::agent::Progress::Context { used, size } = event {
+                preflight.push((used, size));
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.reply, "RECOVERED_WITHIN_CONTEXT");
+    assert_eq!(outcome.compactions, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), server).await.unwrap().unwrap();
+    assert_eq!(rook.window_to_budget(provider.as_ref()), WINDOW);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let summary = &requests[1]["body"];
+    assert!(summary.get("tools").is_none());
+    let summary_input: usize = summary["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| rook_core::context::estimate_tokens(message["content"].as_str().unwrap()) + 4)
+        .sum();
+    assert!(summary_input + summary["max_tokens"].as_u64().unwrap() as usize <= WINDOW * 9 / 10);
+    let work = &requests[2]["body"];
+    assert_eq!(work["messages"][0]["role"], "system");
+    assert!(work["messages"].to_string().contains(task));
+    assert!(work["messages"].to_string().contains("Preserve the accepted decision."));
+    let (used, size) = preflight[1];
+    assert_eq!(size, WINDOW);
+    assert_eq!(used + work["max_tokens"].as_u64().unwrap() as usize, WINDOW);
+}
+
+#[tokio::test]
 async fn a_context_output_refusal_retries_without_compacting_and_reports_the_sent_limit() {
     let refusal = json!({"error":{"type":"invalid_request_error","message":
         "This model's maximum context length is 8192 tokens. However, you requested 16384 output tokens and your prompt contains 7900 input tokens, for a total of 24284 tokens."}});

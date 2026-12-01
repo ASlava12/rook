@@ -163,6 +163,7 @@ pub fn names_the_context(error: &LlmError) -> bool {
     // retries and then a failed turn, when what it needed was a compaction.
     *status == 413
         || said.contains("context_length_exceeded")
+        || (*status == 422 && reported_context_window(error).is_some())
         || (*status == 400
             && (["context length", "context_length", "too long", "input length", "maximum context"]
                 .iter()
@@ -249,8 +250,7 @@ enum OutputLimit {
     ForModel(u32),
 }
 
-fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit> {
-    let LlmError::Status { status: 400 | 422, body, .. } = error else { return None };
+fn provider_message(body: &str) -> Option<String> {
     if body.len() > 16 * 1024 {
         return None;
     }
@@ -259,7 +259,54 @@ fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit
         let error = value.get("error").unwrap_or(value);
         error.as_str().or_else(|| error.get("message")?.as_str())
     });
-    let message = message.unwrap_or(body).trim().to_ascii_lowercase();
+    Some(message.unwrap_or(body).trim().to_ascii_lowercase())
+}
+
+/// A total context limit, with the original requested output if the backend
+/// placed it before the window, and the remaining input/output breakdown.
+fn context_window_message(message: &str) -> Option<(u32, Option<&str>, &str)> {
+    let (sent, message) =
+        if let Some(tail) = message.strip_prefix("'max_tokens' or 'max_completion_tokens' is too large: ") {
+            let (sent, message) = tail.split_once(". ")?;
+            (Some(sent), message)
+        } else {
+            (None, message)
+        };
+    let tail = [
+        "this model's maximum context length is ",
+        "this model has a maximum context length of ",
+        "maximum context length is ",
+        "maximum context length of ",
+    ]
+    .into_iter()
+    .find_map(|prefix| message.strip_prefix(prefix))?;
+    let (window, tail) = tail.split_once(" tokens")?;
+    if !window.bytes().all(|byte| byte.is_ascii_digit())
+        || tail.starts_with(" per ")
+        || !(tail.is_empty() || tail.starts_with([' ', '.', ',', ':', ';', ')']))
+    {
+        return None;
+    }
+    let window = window.parse::<u32>().ok().filter(|window| *window != 0)?;
+    Some((window, sent, tail))
+}
+
+/// An exact input-plus-output window in the terminal provider refusal.
+pub fn reported_context_window(error: &LlmError) -> Option<usize> {
+    let LlmError::Status { status, body, .. } = error.terminal_cause() else { return None };
+    let message = provider_message(body)?;
+    match status {
+        400 | 413 | 422 => {}
+        500..=599 if body.to_ascii_lowercase().contains("context_length_exceeded") => {}
+        _ => return None,
+    }
+    let (window, _, _) = context_window_message(&message)?;
+    Some(window as usize)
+}
+
+fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit> {
+    let LlmError::Status { status: 400 | 422, body, .. } = error else { return None };
+    let message = provider_message(body)?;
     if let Some((sent, tail)) = message.strip_prefix("max_tokens: ").and_then(|s| s.split_once(" > ")) {
         let (limit, _) = tail.split_once(", which is the maximum allowed number of output tokens")?;
         let limit = limit.parse::<u32>().ok()?;
@@ -269,15 +316,7 @@ fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit
 
     // Both vLLM formats give the window and the prompt size for this request.
     // Reject approximate counts (including "at least") and stale request sizes.
-    let (sent, message) =
-        if let Some(tail) = message.strip_prefix("'max_tokens' or 'max_completion_tokens' is too large: ") {
-            let (sent, message) = tail.split_once(". ")?;
-            (Some(sent), message)
-        } else {
-            (None, message.as_str())
-        };
-    let (window, tail) =
-        message.strip_prefix("this model's maximum context length is ")?.split_once(" tokens")?;
+    let (window, sent, tail) = context_window_message(&message)?;
     let (sent, input) = match sent {
         Some(sent) => (sent, tail.strip_prefix(" and your request has ")?),
         None => tail
@@ -285,7 +324,7 @@ fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit
             .split_once(" output tokens and your prompt contains ")?,
     };
     let (input, _) = input.split_once(" input tokens")?;
-    let remaining = window.parse::<u32>().ok()?.checked_sub(input.parse().ok()?)?;
+    let remaining = window.checked_sub(input.parse().ok()?)?;
     (sent.parse::<u32>().ok()? == requested && (1..requested).contains(&remaining))
         .then_some(OutputLimit::ForRequest(remaining))
 }
@@ -773,7 +812,33 @@ mod tests {
                 retry_after: None,
             };
             assert!(names_the_context(&error));
+            assert_eq!(reported_context_window(&error), Some(8192));
             assert!(reported_output_limit(&error, 16000).is_none());
+        }
+    }
+
+    #[test]
+    fn a_reported_window_requires_an_exact_total_context_count_in_the_terminal_error() {
+        let refusal = |status, body: &str| LlmError::Status { status, body: body.into(), retry_after: None };
+        let overload = refusal(
+            502,
+            r#"{"error":{"code":"context_length_exceeded","message":"This model has a maximum context length of 8192 tokens"}}"#,
+        );
+        let wrapped = LlmError::RetryFailed {
+            error: Box::new(overload),
+            earlier: "maximum context length is 4096 tokens".into(),
+        };
+        assert_eq!(reported_context_window(&wrapped), Some(8192));
+        for error in [
+            refusal(413, "decoded body exceeds 8192 bytes"),
+            refusal(400, "max_tokens: 16384 > 8192, which is the maximum allowed number of output tokens"),
+            refusal(400, "this model's maximum context length is about 8192 tokens"),
+            refusal(400, "this model's maximum context length is 0 tokens"),
+            refusal(400, "this model's maximum context length is 8192 tokens_per_minute"),
+            refusal(400, "this model's maximum context length is 8192 tokens per minute"),
+            refusal(429, "maximum context length is 8192 tokens"),
+        ] {
+            assert_eq!(reported_context_window(&error), None, "{error}");
         }
     }
 

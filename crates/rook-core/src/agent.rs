@@ -1655,17 +1655,22 @@ impl<'a> AgentLoop<'a> {
                 Err(CoreError::Llm(e)) if rook_llm::retry::names_the_context(&e) && !shrunk => {
                     shrunk = true;
                     let assumed = self.budget.window;
-                    let smaller = (used.saturating_mul(3) / 4).max(4096).min(assumed);
+                    let reported = rook_llm::retry::reported_context_window(&e);
+                    let smaller =
+                        reported.unwrap_or_else(|| (used.saturating_mul(3) / 4).max(4096)).min(assumed);
                     let smaller = self.rook.learn_window(self.provider.as_ref(), smaller);
                     self.budget = crate::compaction_policy::budget(
                         &self.rook.config,
                         self.provider.configured_source(),
                         smaller,
                     );
+                    let reason = match reported {
+                        Some(window) => format!("The endpoint reported a context window of {window} tokens."),
+                        None => format!("The endpoint refused a request with about {used} input tokens."),
+                    };
                     let said = format!(
-                        "the endpoint refused {used} tokens as too long, so its window is smaller \
-                         than the {assumed} assumed — budgeting {smaller} and summarising to fit. \
-                         `[agent] context_window` sets it outright."
+                        "{reason} Budgeting {smaller} tokens and summarising the history to fit. \
+                         `[agent] context_window` can set the initial budget."
                     );
                     let refusal = rook_llm::truncate(&self.vault.redact(&e.to_string()), 8192);
                     self.rook

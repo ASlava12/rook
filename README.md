@@ -1181,6 +1181,10 @@ Fallback groups use the smallest reported or assumed window of their candidates;
 a large primary cannot enlarge an unknown fallback. Explicit context limits are
 not replaced by discovery. A refusal takes precedence over a later catalog
 observation of the same connection.
+When a provider refuses a request and reports an exact context window, Rook
+uses that limit to budget the next request. Compaction on the same route also
+uses the revised window. A refusal that only reports remaining output room
+can still be repaired by lowering the output limit on the original request.
 
 Anthropic and Google listings follow their pagination cursors. Limits apply to
 the whole operation; a later-page failure never stores a partial catalog.

@@ -560,19 +560,19 @@ impl<'a> AgentLoop<'a> {
 
     async fn summary_within_budget(&self, material: String) -> Result<String> {
         let asked = self.summariser()?;
-        let request_window = if asked.live_context_window() {
-            if std::sync::Arc::ptr_eq(&asked, &self.provider) {
-                self.budget.window
-            } else {
-                asked
-                    .discover_context_window(self.rook.config.model_catalog.limits)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| asked.context_window())
-            }
+        let same_context = std::sync::Arc::ptr_eq(&asked, &self.provider)
+            || self.provider.context_key().is_some_and(|key| asked.context_key() == Some(key));
+        let request_window = if same_context {
+            self.budget.window
+        } else if asked.live_context_window() {
+            asked
+                .discover_context_window(self.rook.config.model_catalog.limits)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.rook.window_to_budget(asked.as_ref()))
         } else {
-            asked.context_window()
+            self.rook.window_to_budget(asked.as_ref())
         };
         let mut request = summary_request(
             material,
