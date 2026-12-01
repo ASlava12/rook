@@ -13,7 +13,7 @@ use rook_llm::{
     Response, ResponseStream,
 };
 
-use super::{Entry, Settings, credential, decode_cache, now, read, remember};
+use super::{Entry, Settings, confirmed_window, credential, decode_cache, now, read, remember};
 use crate::{Config, Vault};
 
 pub(crate) struct Snapshot {
@@ -45,35 +45,37 @@ impl Snapshot {
             rook_llm::Api::OpenAi | rook_llm::Api::Responses => endpoint.metadata_api,
             _ => rook_llm::MetadataApi::None,
         };
-        let observed = self
-            .entries
-            .iter()
-            .find(|entry| {
-                entry.scope == scope
-                    && entry.credential == credential
-                    && entry.complete
-                    && entry.observed_at <= self.current
-                    && self.current - entry.observed_at < self.settings.cache_ttl_secs
-            })
-            .and_then(|entry| decode_cache(entry, self.current, self.settings, true).ok())
-            .and_then(|listing| {
-                listing
-                    .models
-                    .into_iter()
-                    .find(|model| metadata_api.matches_model(&endpoint.name, &model.id, &endpoint.model))
-            })
-            .map(|mut model| {
-                // Normalize once: repeated cache entries must not be copied
-                // into every generation request or effort-control lookup.
-                if let Some(levels) = &mut model.capabilities.effort_levels {
-                    *levels = Effort::ALL.into_iter().filter(|level| levels.contains(level)).collect();
-                }
-                model
-            });
+        let (mut observed, cached_window) =
+            self.entries
+                .iter()
+                .find(|entry| {
+                    entry.scope == scope
+                        && entry.credential == credential
+                        && entry.complete
+                        && entry.observed_at <= self.current
+                        && self.current - entry.observed_at < self.settings.cache_ttl_secs
+                })
+                .and_then(|entry| {
+                    let observed =
+                        decode_cache(entry, self.current, self.settings, true).ok()?.models.into_iter().find(
+                            |model| metadata_api.matches_model(&endpoint.name, &model.id, &endpoint.model),
+                        );
+                    let cached_window = if inner.live_context_window() {
+                        entry.fresh_loaded_window(observed.as_ref(), self.current, self.settings)
+                    } else {
+                        None
+                    };
+                    Some((observed, cached_window))
+                })
+                .unwrap_or_default();
+        // Normalize once before reuse in generation and effort-control lookup.
+        if let Some(levels) = observed.as_mut().and_then(|model| model.capabilities.effort_levels.as_mut()) {
+            *levels = Effort::ALL.into_iter().filter(|level| levels.contains(level)).collect();
+        }
         Box::new(Observed {
             inner,
             observed,
-            live_window: AtomicUsize::new(0),
+            live_window: AtomicUsize::new(cached_window.map_or(0, |window| window.tokens)),
             settings: self.settings,
             directory: self.directory.clone(),
             scope,
@@ -100,9 +102,17 @@ struct Observed {
 
 impl Observed {
     fn cache_models(&self, models: &[ModelInfo]) {
+        let lm_studio_model = self.live_context_window().then_some(self.model.as_str());
         if self.settings.cache_enabled
-            && let Err(error) =
-                remember(&self.directory, self.settings, &self.scope, &self.credential, now(), models)
+            && let Err(error) = remember(
+                &self.directory,
+                self.settings,
+                &self.scope,
+                &self.credential,
+                now(),
+                models,
+                lm_studio_model,
+            )
         {
             tracing::debug!(kind=?error.kind(),"model observations could not be cached");
         }
@@ -210,21 +220,11 @@ impl Provider for Observed {
     }
     fn known_context_window(&self) -> Option<usize> {
         let configured = self.inner.known_context_window();
-        let live = self.live_context_window();
-        let cached = self.observed.as_ref().and_then(|model| {
-            // Older compatible LM Studio listings could contain a window
-            // without any evidence about the loaded instance.
-            if live && model.loaded != Some(true) {
-                return None;
-            }
-            model.context_window.filter(|window| *window > 0)
-        });
-        if live {
+        if self.live_context_window() {
             let latest = self.live_window.load(Ordering::Relaxed);
-            let observed = (latest > 0).then_some(latest).or(cached);
-            configured.into_iter().chain(observed).min()
+            configured.into_iter().chain((latest > 0).then_some(latest)).min()
         } else {
-            configured.or(cached)
+            configured.or_else(|| self.observed.as_ref()?.context_window.filter(|window| *window > 0))
         }
     }
     fn model_output_limit(&self) -> Option<u32> {
@@ -330,12 +330,13 @@ impl Provider for Observed {
             return Ok(Some(window));
         }
         let models = self.inner.models_with(limits).await?;
-        let observed = models
-            .iter()
-            .find(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model))
-            .filter(|model| !live || model.loaded == Some(true))
-            .and_then(|model| model.context_window)
-            .filter(|window| *window > 0);
+        let model =
+            models.iter().find(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model));
+        let observed = if live {
+            model.and_then(confirmed_window)
+        } else {
+            model.and_then(|model| model.context_window).filter(|window| *window > 0)
+        };
         if !live || observed.is_some() {
             // A live listing without the selected allocation leaves the last
             // confirmed allocation available to the next provider instance.

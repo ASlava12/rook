@@ -1428,6 +1428,10 @@ async fn cached_loaded_window_survives_an_incomplete_lm_studio_refresh(
         chat_stream("RELOADED_ANSWER"),
         verdict(),
         compatible(),
+        reply(json!({"models":[{"key":"one","max_context_length":65536,"loaded_instances":[]}]})),
+        compatible(),
+        unavailable(),
+        compatible(),
         unavailable(),
         chat_stream("LATEST_LOADED_ANSWER"),
         verdict(),
@@ -1455,9 +1459,17 @@ async fn cached_loaded_window_survives_an_incomplete_lm_studio_refresh(
     for (wire_index, window, text, expected) in [
         (4, 12_288, "Try with the cached window", "CACHED_LOADED_ANSWER"),
         (8, 8192, "Try after the reload", "RELOADED_ANSWER"),
-        (12, 8192, "Use the most recently confirmed window", "LATEST_LOADED_ANSWER"),
+        (16, 8192, "Use the most recently confirmed window", "LATEST_LOADED_ANSWER"),
     ] {
-        let provider = if wire_index == 12 {
+        let provider = if wire_index == 16 {
+            let listing = discover(&rook.config, vault, "desk", Mode::Refresh, cache).await.unwrap();
+            assert_eq!(listing.models[0].loaded, Some(false));
+            assert_eq!(listing.models[0].context_window, None);
+            assert_eq!(listing.models[0].max_context_window, Some(65_536));
+            let cached = discover(&rook.config, vault, "desk", Mode::Offline, cache).await.unwrap();
+            assert_eq!(cached.models[0].loaded, Some(false));
+            assert_eq!(cached.models[0].context_window, None);
+            assert_eq!(provider.models().await.unwrap()[0].loaded, None);
             rook.provider_for_turn(session, None).unwrap().into()
         } else {
             provider.clone()

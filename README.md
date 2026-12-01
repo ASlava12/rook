@@ -1158,9 +1158,10 @@ LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
 Rook reads the loaded window at the start of each LM Studio turn and before
 the next model request after tool execution, including the final response at
-the step limit. Later checks can tighten the current turn's budget. Rook
-caches successful observations and keeps the last confirmed window available
-when a refresh is incomplete. A configured window can lower that limit. For
+the step limit. Later checks can tighten the current turn's budget. The cache
+keeps the last confirmed window until its original expiry, even if a newer
+catalog lists the model as unloaded. The catalog still shows the latest
+reported load state. A configured window can lower the budget. For
 every provider, the input estimate includes the advertised tool schemas from
 the first request. The generation cap fits
 the remaining room. With `max_output_tokens = 0`, generation is capped at

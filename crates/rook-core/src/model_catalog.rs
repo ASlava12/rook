@@ -98,9 +98,41 @@ struct Entry {
     /// Old entries predate pagination and may contain only the first page.
     #[serde(default)]
     complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loaded_window: Option<LoadedWindow>,
     /// JSON held as text so the outer record count and the chosen model count
     /// can both be enforced during decoding, without materializing other lists.
     models: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct LoadedWindow {
+    tokens: usize,
+    observed_at: u64,
+}
+
+impl Entry {
+    fn fresh_loaded_window(
+        &self,
+        model: Option<&ModelInfo>,
+        current: u64,
+        settings: Settings,
+    ) -> Option<LoadedWindow> {
+        // Older files stored the allocation only in the model's catalog row.
+        self.loaded_window
+            .or_else(|| {
+                Some(LoadedWindow { tokens: confirmed_window(model?)?, observed_at: self.observed_at })
+            })
+            .filter(|window| {
+                window.tokens > 0
+                    && window.observed_at <= current
+                    && current - window.observed_at < settings.cache_ttl_secs
+            })
+    }
+}
+
+fn confirmed_window(model: &ModelInfo) -> Option<usize> {
+    model.context_window.filter(|window| *window > 0 && model.loaded == Some(true))
 }
 
 fn now() -> u64 {
@@ -184,6 +216,7 @@ async fn discover_observed(
         .map(Ok)
         .unwrap_or_else(|| rook_llm::endpoint_from_spec(name, config.agent.context_window))?;
     let credential = credential(&scope, &endpoint);
+    let model = endpoint.model.clone();
     // Constructing the provider checks endpoint/key transport policy even when
     // a fresh cache exists. Resolving a different account invalidates the entry.
     let provider = rook_llm::from_endpoints_with(
@@ -191,6 +224,7 @@ async fn discover_observed(
         config.agent.stream_idle(),
         rook_llm::Prefer::AsConfigured,
     )?;
+    let lm_studio_model = provider.live_context_window().then_some(model.as_str());
     cached = cached.filter(|entry| entry.credential == credential);
     if mode == Mode::PreferCache
         && cached
@@ -206,7 +240,8 @@ async fn discover_observed(
             let observed_at = now();
             let mut notices = Vec::new();
             if settings.cache_enabled
-                && let Err(error) = remember(directory, settings, &scope, &credential, observed_at, &models)
+                && let Err(error) =
+                    remember(directory, settings, &scope, &credential, observed_at, &models, lm_studio_model)
             {
                 notices.push(format!("metadata was fetched but could not be cached ({})", error.kind()));
             }
@@ -323,10 +358,15 @@ fn remember(
     credential: &str,
     observed_at: u64,
     models: &[ModelInfo],
+    lm_studio_model: Option<&str>,
 ) -> io::Result<()> {
     if models.len() > settings.limits.max_models {
         return Err(io::Error::other("model cache exceeds model limit"));
     }
+    let confirmed = lm_studio_model
+        .and_then(|id| models.iter().find(|model| model.id == id))
+        .and_then(confirmed_window)
+        .map(|tokens| LoadedWindow { tokens, observed_at });
     #[derive(Serialize)]
     struct Models<'a> {
         data: &'a [ModelInfo],
@@ -340,6 +380,25 @@ fn remember(
     // No networking under the lock. Atomic replacement allows readers to keep
     // using the previous complete file, and a killed writer leaves it intact.
     let mut entries = read(directory, settings).unwrap_or_default();
+    let loaded_window = confirmed.or_else(|| {
+        let id = lm_studio_model?;
+        let previous = entries.iter().find(|entry| {
+            entry.scope == scope
+                && entry.credential == credential
+                && entry.complete
+                && entry.observed_at <= observed_at
+        })?;
+        let legacy_model = if previous.loaded_window.is_none() {
+            decode_cache(previous, observed_at, settings, true)
+                .ok()?
+                .models
+                .into_iter()
+                .find(|model| model.id == id)
+        } else {
+            None
+        };
+        previous.fresh_loaded_window(legacy_model.as_ref(), observed_at, settings)
+    });
     entries.retain(|entry| entry.scope != scope && entry.observed_at <= observed_at);
     entries.sort_by_key(|entry| entry.observed_at);
     while entries.len() >= settings.cache_max_entries {
@@ -350,6 +409,7 @@ fn remember(
         credential: credential.into(),
         observed_at,
         complete: true,
+        loaded_window,
         models,
     });
     #[derive(Serialize)]
@@ -383,17 +443,55 @@ mod tests {
         }
     }
     #[test]
+    fn retaining_a_loaded_window_preserves_its_age_and_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { cache_ttl_secs: 10, ..Default::default() };
+        let loaded = ModelInfo { loaded: Some(true), context_window: Some(8192), ..model("one") };
+        let unloaded = ModelInfo { loaded: Some(false), max_context_window: Some(65536), ..model("one") };
+        let lm_studio = Some("one");
+        // Simulate the old file format without the independent observation.
+        remember(dir.path(), settings, "route", "account", 10, std::slice::from_ref(&loaded), None).unwrap();
+        remember(dir.path(), settings, "route", "account", 12, std::slice::from_ref(&unloaded), lm_studio)
+            .unwrap();
+        remember(dir.path(), settings, "route", "account", 19, &[model("another")], lm_studio).unwrap();
+        let entries = read(dir.path(), settings).unwrap();
+        let cached = &entries[0];
+        assert_eq!(cached.observed_at, 19);
+        let window = cached.fresh_loaded_window(None, 19, settings).unwrap();
+        assert_eq!((window.tokens, window.observed_at), (8192, 10));
+        assert!(cached.fresh_loaded_window(None, 20, settings).is_none());
+        assert!(cached.fresh_loaded_window(None, 9, settings).is_none());
+        remember(dir.path(), settings, "route", "account", 20, std::slice::from_ref(&unloaded), lm_studio)
+            .unwrap();
+        assert!(read(dir.path(), settings).unwrap()[0].loaded_window.is_none());
+
+        remember(dir.path(), settings, "route", "account", 21, &[loaded], lm_studio).unwrap();
+        remember(dir.path(), settings, "route", "new-account", 22, &[unloaded], lm_studio).unwrap();
+        assert!(read(dir.path(), settings).unwrap()[0].loaded_window.is_none());
+    }
+
+    #[test]
     fn entry_and_byte_budgets_evict_old_observations_and_reject_one_oversize_entry() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings { cache_max_entries: 2, cache_max_bytes: 4096, ..Default::default() };
         for index in 0..4 {
-            remember(dir.path(), settings, &index.to_string(), "credential-hash", index, &[model("one")])
-                .unwrap();
+            remember(
+                dir.path(),
+                settings,
+                &index.to_string(),
+                "credential-hash",
+                index,
+                &[model("one")],
+                None,
+            )
+            .unwrap();
         }
         let entries = read(dir.path(), settings).unwrap();
         assert_eq!(entries.iter().map(|entry| entry.scope.as_str()).collect::<Vec<_>>(), ["2", "3"]);
         let before = std::fs::read(dir.path().join(FILE)).unwrap();
-        assert!(remember(dir.path(), settings, "huge", "hash", 5, &[model(&"x".repeat(5000))]).is_err());
+        assert!(
+            remember(dir.path(), settings, "huge", "hash", 5, &[model(&"x".repeat(5000))], None).is_err()
+        );
         assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), before);
         for index in 5..12 {
             remember(
@@ -403,6 +501,7 @@ mod tests {
                 "hash",
                 index,
                 &[model(&"x".repeat(1800))],
+                None,
             )
             .unwrap();
         }
@@ -422,14 +521,14 @@ mod tests {
     fn a_busy_writer_does_not_block_or_corrupt_the_previous_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings::default();
-        remember(dir.path(), settings, "one", "hash", 1, &[model("one")]).unwrap();
+        remember(dir.path(), settings, "one", "hash", 1, &[model("one")], None).unwrap();
         let lock = rook_contain::files::lock_file(dir.path(), Path::new(LOCK)).unwrap();
         lock.try_lock().unwrap();
-        assert!(remember(dir.path(), settings, "two", "hash", 2, &[model("two")]).is_err());
+        assert!(remember(dir.path(), settings, "two", "hash", 2, &[model("two")], None).is_err());
         assert_eq!(read(dir.path(), settings).unwrap()[0].scope, "one");
         lock.unlock().unwrap();
         drop(lock);
-        remember(dir.path(), settings, "two", "hash", 2, &[model("two")]).unwrap();
+        remember(dir.path(), settings, "two", "hash", 2, &[model("two")], None).unwrap();
         assert_eq!(read(dir.path(), settings).unwrap().len(), 2);
     }
     #[test]
@@ -456,12 +555,12 @@ mod tests {
         std::fs::write(&path, "keep").unwrap();
         symlink(&path, dir.path().join(FILE)).unwrap();
         assert!(read(dir.path(), Settings::default()).is_err());
-        assert!(remember(dir.path(), Settings::default(), "one", "hash", 1, &[model("one")]).is_err());
+        assert!(remember(dir.path(), Settings::default(), "one", "hash", 1, &[model("one")], None).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
         std::fs::remove_file(dir.path().join(FILE)).unwrap();
         std::fs::write(dir.path().join(FILE), "old").unwrap();
         std::fs::set_permissions(dir.path().join(FILE), std::fs::Permissions::from_mode(0o644)).unwrap();
-        remember(dir.path(), Settings::default(), "one", "hash", 1, &[model("one")]).unwrap();
+        remember(dir.path(), Settings::default(), "one", "hash", 1, &[model("one")], None).unwrap();
         assert_eq!(std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
