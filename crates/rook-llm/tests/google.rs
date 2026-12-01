@@ -360,7 +360,7 @@ async fn inline_images_use_gemini_inline_data_beside_text() {
 }
 
 #[tokio::test]
-async fn tool_images_follow_every_function_response_in_one_user_turn() {
+async fn legacy_tool_images_follow_a_separate_batch_of_function_responses() {
     let (url, seen) = serve(ANSWERED).await;
     let mut calls = Message::assistant("");
     calls.tool_calls = vec![
@@ -378,10 +378,69 @@ async fn tool_images_follow_every_function_response_in_one_user_turn() {
     provider(url).complete(request).await.unwrap();
     let body = sent(&seen.await.unwrap());
     let contents = body["contents"].as_array().unwrap();
-    assert_eq!(contents.len(), 2, "{body}");
+    assert_eq!(contents.len(), 3, "{body}");
     let parts = contents[1]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
     assert_eq!(parts[0]["functionResponse"]["name"], "screenshot");
     assert_eq!(parts[1]["functionResponse"]["name"], "status");
     assert_eq!(parts[1]["functionResponse"]["response"]["result"], "ready");
-    assert_eq!(parts[3]["inlineData"]["data"], "aW1hZ2U=");
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(contents[2]["parts"][1]["inlineData"]["data"], "aW1hZ2U=");
+}
+
+#[tokio::test]
+async fn gemini_keeps_supported_tool_images_in_place_when_other_formats_need_a_media_turn() {
+    let (url, seen) = serve(ANSWERED).await;
+    let model = "gemini-3.1-pro-preview";
+    let google = Google::new("google/test", model, Config::new(url, "test-key".into(), model)).unwrap();
+    let mut call = Message::assistant("");
+    call.tool_calls.push(ToolCall {
+        id: "capture".into(),
+        name: "screenshot".into(),
+        arguments: serde_json::json!({}),
+    });
+    let mut result = Message::tool_result("capture", "two images");
+    for (mime, data) in [("image/gif", "Z2lm"), ("image/png", "cG5n")] {
+        result.images.push(rook_llm::Image {
+            mime_type: mime.into(),
+            data: data.into(),
+            width: 1,
+            height: 1,
+        });
+    }
+    google.complete(Request::new(vec![Message::user("capture"), call, result])).await.unwrap();
+    let body = sent(&seen.await.unwrap());
+    let result = &body["contents"][2]["parts"][0]["functionResponse"];
+    assert_eq!(result["response"]["result"], "two images");
+    assert_eq!(result["parts"], serde_json::json!([{"inlineData":{"mimeType":"image/png","data":"cG5n"}}]));
+    assert_eq!(
+        body["contents"][3]["parts"][1]["inlineData"],
+        serde_json::json!({"mimeType":"image/gif","data":"Z2lm"})
+    );
+}
+
+#[tokio::test]
+async fn a_tool_result_without_its_call_is_rejected_before_the_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1beta", listener.local_addr().unwrap());
+    let google = provider(url);
+    let mut call = Message::assistant("");
+    call.tool_calls.push(ToolCall {
+        id: "valid".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({}),
+    });
+    let result = Message::tool_result("valid", "data");
+    for history in [
+        vec![Message::user("continue"), result.clone()],
+        vec![call.clone(), result.clone(), result.clone()],
+        vec![call, Message::user("new turn"), result],
+    ] {
+        let error = tokio::time::timeout(Duration::from_secs(2), google.complete(Request::new(history)))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, rook_llm::LlmError::Decode(message) if message.contains("no matching call")));
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
 }

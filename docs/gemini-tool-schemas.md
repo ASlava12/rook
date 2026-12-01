@@ -26,6 +26,12 @@ literal data, even when they contain objects that resemble another schema.
 The supplied tool schema is not mutated; conversion belongs to Google's wire
 request, after construction of the canonical logical request.
 
+Gemini receives parallel `functionResponse` parts together, in the order of
+the corresponding calls. The next user message starts its own turn. Gemini 3
+and later receive PNG, JPEG and WebP images inside the corresponding function
+response. Older models and other image formats use a separate media message
+after the result batch. [Gemini function calling](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/tools/function-calling)
+
 The socket tests exercise real ordinary and streaming HTTP requests against an
 owned loopback server, with nested constraints and literal-data controls:
 

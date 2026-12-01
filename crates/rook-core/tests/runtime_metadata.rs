@@ -90,6 +90,89 @@ fn claude_stream() -> Reply {
 }
 
 #[tokio::test]
+async fn gemini_fallback_preserves_the_next_user_turn_after_parallel_tool_results() {
+    let (primary_url, primary_seen, primary) = server(vec![Reply {
+        status: 400,
+        stream: false,
+        body: json!({"error":{"message":"model failed to load"}}).to_string(),
+    }])
+    .await;
+    let (backup_url, backup_seen, backup) = server(vec![reply(json!({"candidates":[{
+        "content":{"role":"model","parts":[{"text":"fallback answer"}]},"finishReason":"STOP"
+    }]}))])
+    .await;
+    let config: Config = toml::from_str(&format!(
+        r#"
+[agent]
+model = 'history-primary'
+[agent.fallbacks]
+main = ['history-gemini']
+[model_catalog]
+cache_enabled = false
+[models.history-primary]
+api = 'openai'
+model = 'one'
+url = '{primary_url}'
+[models.history-gemini]
+api = 'google'
+model = 'gemini-3.1-pro-preview'
+url = '{backup_url}'
+key = 'fixture-key'
+"#
+    ))
+    .unwrap();
+    let provider = rook_core::models::provider_for(&config, &Vault::empty(), "history-primary").unwrap();
+    let mut previous = Message::assistant("I will inspect both inputs.");
+    previous.tool_calls = ["first", "second"]
+        .map(|id| rook_llm::ToolCall { id: id.into(), name: "inspect".into(), arguments: json!({"path":id}) })
+        .to_vec();
+    let mut first = Message::tool_result("first", "first observation");
+    first.images.push(rook_llm::Image {
+        mime_type: "image/png".into(),
+        data: "aW1hZ2U=".into(),
+        width: 1,
+        height: 1,
+    });
+    let mut request = Request::new(vec![
+        Message::system("preserve system instructions"),
+        Message::user("previous user task"),
+        previous,
+        Message::tool_result("second", "second observation"),
+        first,
+        Message::user("current user task"),
+    ]);
+    request.tools.push(ToolSpec {
+        name: "inspect".into(),
+        description: "Inspect the fixture".into(),
+        parameters: json!({"type":"object"}),
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), provider.complete(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.message.content, "fallback answer");
+    tokio::try_join!(primary, backup).unwrap();
+    assert_eq!(primary_seen.lock().unwrap().len(), 1);
+    let captured = backup_seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let body = &captured[0]["body"];
+    assert_eq!(body["systemInstruction"]["parts"][0]["text"], "preserve system instructions");
+    let contents = body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 4, "{body}");
+    assert_eq!(contents[0]["parts"][0]["text"], "previous user task");
+    assert_eq!(contents[1]["parts"][0]["text"], "I will inspect both inputs.");
+    assert_eq!(contents[1]["parts"][1]["functionCall"]["args"]["path"], "first");
+    assert_eq!(contents[1]["parts"][2]["functionCall"]["args"]["path"], "second");
+    let results = contents[2]["parts"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["functionResponse"]["response"]["result"], "first observation");
+    assert_eq!(results[0]["functionResponse"]["parts"][0]["inlineData"]["data"], "aW1hZ2U=");
+    assert_eq!(results[1]["functionResponse"]["response"]["result"], "second observation");
+    assert_eq!(contents[3], json!({"role":"user","parts":[{"text":"current user task"}]}));
+    assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "inspect");
+}
+
+#[tokio::test]
 async fn wire_request_keeps_the_admitted_task_and_attachments_across_an_existing_compaction() {
     use rook_core::agent::{AgentLoop, Progress};
     use rook_store::EventKind;

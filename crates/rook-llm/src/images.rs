@@ -47,6 +47,13 @@ impl Image {
 /// before appending its image data. This is only a wire adaptation: the engine
 /// and durable history keep the images on their actual tool result.
 pub(crate) fn for_wire(messages: &[crate::Message]) -> Vec<std::borrow::Cow<'_, crate::Message>> {
+    for_wire_with_tool_images(messages, |_| false)
+}
+
+pub(crate) fn for_wire_with_tool_images(
+    messages: &[crate::Message],
+    accepts_tool_image: impl Fn(&Image) -> bool,
+) -> Vec<std::borrow::Cow<'_, crate::Message>> {
     use crate::{Message, Role};
     use std::borrow::Cow;
     let mut out = Vec::with_capacity(messages.len());
@@ -55,7 +62,7 @@ pub(crate) fn for_wire(messages: &[crate::Message]) -> Vec<std::borrow::Cow<'_, 
         if message.role != Role::Tool {
             out.append(&mut pending);
         }
-        if message.role == Role::Tool && !message.images.is_empty() {
+        if message.role == Role::Tool && message.images.iter().any(|image| !accepts_tool_image(image)) {
             let mut tool = message.clone();
             let mut images = Message::user(
                 serde_json::json!({
@@ -64,7 +71,9 @@ pub(crate) fn for_wire(messages: &[crate::Message]) -> Vec<std::borrow::Cow<'_, 
                 })
                 .to_string(),
             );
-            images.images = std::mem::take(&mut tool.images);
+            let (inline, separate) = tool.images.into_iter().partition(|image| accepts_tool_image(image));
+            tool.images = inline;
+            images.images = separate;
             out.push(Cow::Owned(tool));
             pending.push(Cow::Owned(images));
         } else {

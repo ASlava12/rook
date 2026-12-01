@@ -102,8 +102,8 @@ impl Google {
             true => format!("models/{}:streamGenerateContent?alt=sse", self.model),
             false => format!("models/{}:generateContent", self.model),
         };
-        let req =
-            self.authorized(self.http.post(self.endpoint(&path)).json(&wire_request(&self.model, request)));
+        let body = wire_request(&self.model, request)?;
+        let req = self.authorized(self.http.post(self.endpoint(&path)).json(&body));
         let bytes = request.prompt_bytes();
         let patience = crate::first_token_patience(self.config.stream_idle_timeout, bytes);
         let base = self.config.base_url.clone();
@@ -483,15 +483,27 @@ fn invalid_finish(raw: Option<&str>, called_tools: bool) -> Option<(&'static str
     }
 }
 
-fn wire_request(model: &str, request: &Request) -> Value {
+fn wire_request(model: &str, request: &Request) -> Result<Value> {
     let mut system = String::new();
     let mut contents: Vec<Value> = Vec::new();
-    // A result carries only the function's name, so the call it answers has to
-    // be remembered from the assistant message that asked for it.
-    let mut called: HashMap<&str, &str> = HashMap::new();
+    let mut called: HashMap<&str, (usize, &str)> = HashMap::new();
+    let mut results = Vec::new();
+    let family = model.strip_prefix("models/").unwrap_or(model);
+    let native_tool_images = family
+        .strip_prefix("gemini-")
+        .and_then(|version| version.split(['.', '-']).next()?.parse::<u32>().ok())
+        .is_some_and(|generation| generation >= 3);
 
-    let messages = crate::images::for_wire(&request.messages);
+    let messages = crate::images::for_wire_with_tool_images(&request.messages, |image| {
+        native_tool_images && matches!(image.mime_type.as_str(), "image/png" | "image/jpeg" | "image/webp")
+    });
+    let inline_image =
+        |image: &crate::Image| json!({"inlineData":{"mimeType":image.mime_type,"data":image.data}});
     for message in &messages {
+        if matches!(message.role, Role::User | Role::Assistant) {
+            finish_tool_batch(&mut contents, &mut results);
+            called.clear();
+        }
         match message.role {
             Role::System => {
                 if !system.is_empty() {
@@ -501,11 +513,7 @@ fn wire_request(model: &str, request: &Request) -> Value {
             }
             Role::User => {
                 let mut parts = vec![json!({"text":message.content})];
-                parts.extend(message.images.iter().map(|image| {
-                    json!({
-                        "inlineData":{"mimeType":image.mime_type,"data":image.data}
-                    })
-                }));
+                parts.extend(message.images.iter().map(inline_image));
                 append_user_parts(&mut contents, parts);
             }
             Role::Assistant => {
@@ -513,8 +521,8 @@ fn wire_request(model: &str, request: &Request) -> Value {
                 if !message.content.is_empty() {
                     parts.push(json!({ "text": message.content }));
                 }
-                for call in &message.tool_calls {
-                    called.insert(&call.id, &call.name);
+                for (index, call) in message.tool_calls.iter().enumerate() {
+                    called.insert(&call.id, (index, &call.name));
                     parts.push(json!({
                         "functionCall": { "name": call.name, "args": call.arguments }
                     }));
@@ -524,23 +532,21 @@ fn wire_request(model: &str, request: &Request) -> Value {
                 }
             }
             Role::Tool => {
-                let name = message
-                    .tool_call_id
-                    .as_deref()
-                    .and_then(|id| called.get(id).copied())
-                    .unwrap_or_default();
-                append_user_parts(
-                    &mut contents,
-                    vec![json!({
-                        "functionResponse": {
-                            "name": name,
-                            "response": { "result": message.content },
-                        }
-                    })],
-                );
+                let (index, name) =
+                    message.tool_call_id.as_deref().and_then(|id| called.remove(id)).ok_or_else(|| {
+                        LlmError::Decode(
+                            "Gemini tool result has no matching call in the current batch".into(),
+                        )
+                    })?;
+                let mut response = json!({"name":name,"response":{"result":message.content}});
+                if !message.images.is_empty() {
+                    response["parts"] = Value::Array(message.images.iter().map(inline_image).collect());
+                }
+                results.push((index, json!({"functionResponse":response})));
             }
         }
     }
+    finish_tool_batch(&mut contents, &mut results);
 
     let mut body = json!({
         "contents": contents,
@@ -585,7 +591,7 @@ fn wire_request(model: &str, request: &Request) -> Value {
     if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::Google) {
         crate::reasoning::set_custom(&mut body, path, value);
     }
-    body
+    Ok(body)
 }
 
 /// GenerateContent uses budgets for 2.5 and levels for 3.x. This is not
@@ -764,12 +770,22 @@ impl From<UsageMetadata> for Usage {
     }
 }
 
-// All results of a parallel function call belong to the same user turn. The
-// following image parts must come after those results, not between them.
+fn finish_tool_batch(contents: &mut Vec<Value>, results: &mut Vec<(usize, Value)>) {
+    if results.is_empty() {
+        return;
+    }
+    // Gemini can match by function name and position, so parallel results
+    // follow the original call order even if the caller supplied them out of order.
+    results.sort_by_key(|(index, _)| *index);
+    let parts: Vec<_> = results.drain(..).map(|(_, response)| response).collect();
+    contents.push(json!({"role":"user", "parts":parts}));
+}
+
 fn append_user_parts(contents: &mut Vec<Value>, parts: Vec<Value>) {
     if let Some(last) = contents.last_mut()
         && last["role"] == "user"
         && let Some(existing) = last["parts"].as_array_mut()
+        && !existing.iter().any(|part| part.get("functionResponse").is_some())
     {
         existing.extend(parts);
     } else {
