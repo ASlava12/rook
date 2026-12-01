@@ -127,6 +127,8 @@ impl Checker<'_> {
         command
             .current_dir(dir)
             .env("CARGO_TARGET_DIR", target)
+            // Cargo can put test executables in a separate build directory.
+            .env("CARGO_BUILD_BUILD_DIR", target)
             .env("CARGO_NET_OFFLINE", "true")
             .env("CARGO_TERM_COLOR", "never");
         command

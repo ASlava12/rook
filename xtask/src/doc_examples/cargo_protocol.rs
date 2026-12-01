@@ -470,7 +470,11 @@ mod tests {
         std::fs::write(examples.join("owned.rs"), good).unwrap();
         let cargo = |arguments: &[&str]| {
             let mut command = Command::new("cargo");
-            command.args(arguments).current_dir(&root).env("CARGO_TARGET_DIR", root.join("target"));
+            command
+                .args(arguments)
+                .current_dir(&root)
+                .env("CARGO_TARGET_DIR", root.join("target"))
+                .env("CARGO_BUILD_BUILD_DIR", root.join("target"));
             rook_contain::captured_with_cleanup(&mut command, Duration::from_secs(60), 512 * 1024)
                 .unwrap()
                 .output
