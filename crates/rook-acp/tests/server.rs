@@ -435,14 +435,43 @@ async fn usage_updates_report_the_main_context_and_window_without_inventing_cost
 
 /// A model that asks for one tool call and then answers.
 async fn scripted_call(tool: &str, arguments: serde_json::Value) -> String {
+    use std::io::{Error, ErrorKind};
     use tokio::net::{TcpListener, TcpStream};
 
     async fn generation(listener: &TcpListener) -> std::io::Result<TcpStream> {
         loop {
             let (mut socket, _) = listener.accept().await?;
+            let mut reader = BufReader::new(&mut socket);
             let mut line = String::new();
-            if BufReader::new(&mut socket).read_line(&mut line).await? == 0 {
+            if reader.read_line(&mut line).await? == 0 {
                 continue;
+            }
+            let mut length = 0;
+            let mut header = String::new();
+            loop {
+                if reader.read_line(&mut header).await? == 0 {
+                    return Err(Error::new(ErrorKind::UnexpectedEof, "fixture request header ended early"));
+                }
+                if matches!(header.as_str(), "\r\n" | "\n") {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
+                }
+                header.clear();
+            }
+            if length > 2 * 1024 * 1024 {
+                return Err(Error::new(ErrorKind::InvalidData, "fixture request body exceeds 2 MiB"));
+            }
+            // Closing a socket with an unread request body can reset it before
+            // the client receives the scripted response.
+            if tokio::io::copy(&mut reader.take(length), &mut tokio::io::sink()).await? != length {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "fixture request body ended early"));
             }
             if line.starts_with("POST /v1/chat/completions ") {
                 return Ok(socket);
@@ -469,11 +498,10 @@ async fn scripted_call(tool: &str, arguments: serde_json::Value) -> String {
     tokio::spawn(async move {
         for frame in frames {
             let Ok(mut socket) = generation(&listener).await else { return };
+            let body = format!("data: {frame}\n\ndata: [DONE]\n\n");
             let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
                 .await;
-            let _ = socket.write_all(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes()).await;
-            let _ = socket.flush().await;
         }
         let Ok(mut socket) = generation(&listener).await else { return };
         let body = serde_json::json!({"choices": [{"message": {"role": "assistant",
@@ -484,6 +512,36 @@ async fn scripted_call(tool: &str, arguments: serde_json::Value) -> String {
         let _ = socket.flush().await;
     });
     format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn scripted_provider_consumes_the_entire_request_before_sending_a_stream() {
+    let url = scripted_model("notes.txt".into()).await;
+    let mut socket = tokio::net::TcpStream::connect(url.strip_prefix("http://").unwrap()).await.unwrap();
+    let body = format!(
+        r#"{{"model":"scripted","messages":[{{"role":"user","content":"{}"}}]}}"#,
+        "x".repeat(12_000)
+    );
+    let header = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\ncontent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    socket.write_all(header.as_bytes()).await.unwrap();
+    let (beginning, remainder) = body.as_bytes().split_at(8);
+    socket.write_all(beginning).await.unwrap();
+    let mut byte = [0];
+    let early = tokio::time::timeout(Duration::from_millis(200), socket.read(&mut byte)).await;
+    assert!(early.is_err(), "the server replied or closed before reading the rest of the body: {early:?}");
+
+    socket.write_all(remainder).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+    assert!(response.contains("\"name\":\"read_file\""));
+    assert!(response.contains("data: [DONE]"));
 }
 
 #[tokio::test]

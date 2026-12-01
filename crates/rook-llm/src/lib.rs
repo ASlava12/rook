@@ -547,6 +547,10 @@ fn advice(endpoint: &str, detail: &str) -> String {
     // off 127.0.0.1 is exactly the case where the wrong advice costs most.
     let local = ["://127.", "localhost", "[::1]", "://0.0.0.0"].iter().any(|h| endpoint.contains(h));
     let said = detail.to_ascii_lowercase();
+    if said.contains("connection reset") || said.contains("forcibly closed by the remote host") {
+        return "The connection closed before the request finished. Check the server or gateway log for that request."
+            .to_string();
+    }
     if said.contains("timed out") || said.contains("timeout") {
         return match local {
             // Something answered the address or the connection would have been

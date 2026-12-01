@@ -55,6 +55,23 @@ fn an_endpoint_that_is_not_running_says_to_start_it() {
 }
 
 #[test]
+fn connection_resets_report_an_interrupted_exchange_on_local_and_hosted_routes() {
+    for (endpoint, reason) in [
+        ("http://127.0.0.1:11434/v1", "Connection reset by peer (os error 54)"),
+        (
+            "https://example.test/v1",
+            "An existing connection was forcibly closed by the remote host. (os error 10054)",
+        ),
+    ] {
+        let said = LlmError::unreachable(endpoint, Wrapped(std::io::Error::other(reason))).to_string();
+        assert!(said.contains(reason), "{said}");
+        assert!(said.contains("connection closed before the request finished"), "{said}");
+        assert!(!said.contains("Nothing is listening"), "{said}");
+        assert!(!said.contains("API key"), "{said}");
+    }
+}
+
+#[test]
 fn a_local_server_moved_off_the_usual_address_still_reads_as_local() {
     for endpoint in ["http://127.0.0.2:11434", "http://localhost:1234/v1", "http://[::1]:8080"] {
         assert!(message(endpoint).contains("Start the server"), "{endpoint} read as remote");
