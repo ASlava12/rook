@@ -134,62 +134,119 @@ pub(crate) fn names_a_wrong_request(error: &LlmError) -> bool {
     .any(|code| said.contains(code))
 }
 
-/// Whether a refusal is about the effort this crate added.
-///
-/// Both directions happen: a route with no thinking rejects the field outright,
-/// and a route where thinking is mandatory rejects it being turned down. Each
-/// dialect spells it differently — `reasoning_effort`, `thinking`,
-/// `thinkingBudget`, `output_config.effort` — so the words are matched rather
-/// than the shape, and the request having an effort at all is what makes this
-/// worth acting on.
-fn names_the_effort(error: &LlmError) -> bool {
+/// Preserve the existing recovery heuristic for providers without a wire mapping.
+fn names_unmapped_effort(error: &LlmError) -> bool {
     let LlmError::Status { status, body, .. } = error else { return false };
     let said = body.to_ascii_lowercase();
     *status == 400 && ["reasoning", "thinking", "effort"].iter().any(|word| said.contains(word))
 }
 
-fn names_custom_effort(error: &LlmError, path: &str) -> bool {
+fn native_effort_path(path: &str, named: &str) -> bool {
+    if let Some(leaf) = path.strip_prefix("generationConfig.thinkingConfig.") {
+        // Google validation can identify protobuf names as well as JSON names.
+        let name = named.replace('_', "").to_ascii_lowercase();
+        let field = name
+            .strip_prefix("generationconfig.thinkingconfig.")
+            .or_else(|| name.strip_prefix("thinkingconfig."))
+            .unwrap_or(&name);
+        return leaf.eq_ignore_ascii_case(field)
+            || matches!(name.as_str(), "generationconfig.thinkingconfig" | "thinkingconfig");
+    }
+    path == named
+        || matches!(
+            (path, named),
+            ("reasoning.effort", "reasoning") | ("output_config.effort", "output_config" | "effort")
+        )
+}
+
+fn names_effort_field(error: &LlmError, path: &str, native: bool) -> bool {
     use serde_json::Value;
 
     let LlmError::Status { status: 400 | 422, body, .. } = error else { return false };
     let names_path = |named: &str| {
         let named = named.strip_prefix("body.").unwrap_or(named);
-        path == named || path.strip_prefix(named).is_some_and(|suffix| suffix.starts_with('.'))
+        if native {
+            native_effort_path(path, named)
+        } else {
+            path == named || path.strip_prefix(named).is_some_and(|suffix| suffix.starts_with('.'))
+        }
     };
     let rejects_in_text = |text: &str| {
-        if !text
+        let names_field = text
             .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
-            .any(|token| token.trim_matches('.') == path)
-        {
-            return false;
-        }
+            .map(|token| token.trim_matches('.'))
+            .any(|token| {
+                token == path || (native && !matches!(token, "reasoning" | "effort") && names_path(token))
+            });
         let said = text.to_ascii_lowercase();
-        [
-            "unsupported",
-            "not support",
-            "unrecognized",
-            "unknown",
-            "invalid",
-            "reject",
-            "not permitted",
-            "unexpected",
-            "must be",
-            "expected",
-        ]
-        .iter()
-        .any(|marker| said.contains(marker))
+        // Some compatible gateways describe a mandatory reasoning policy without a parameter name.
+        if native
+            && matches!(path, "reasoning_effort" | "reasoning.effort")
+            && said.contains("reasoning is mandatory")
+            && said.contains("cannot be disabled")
+        {
+            return true;
+        }
+        let names_control = native
+            && match path {
+                "output_config.effort" => said.contains("effort parameter"),
+                "reasoning.effort" => ["reasoning effort", "reasoning parameter", "reasoning field"]
+                    .iter()
+                    .any(|name| said.contains(name)),
+                "generationConfig.thinkingConfig.thinkingBudget" => said.contains("thinking budget"),
+                "generationConfig.thinkingConfig.thinkingLevel" => said.contains("thinking level"),
+                _ => false,
+            };
+        (names_field || names_control)
+            && [
+                "unsupported",
+                "not support",
+                "unrecognized",
+                "unknown",
+                "invalid",
+                "reject",
+                "refus",
+                "not permitted",
+                "unexpected",
+                "must be",
+                "expected",
+                "extra inputs",
+                "requires",
+            ]
+            .iter()
+            .any(|marker| said.contains(marker))
     };
     let Ok(payload) = serde_json::from_str::<Value>(body) else { return rejects_in_text(body) };
-    let reported = payload.get("error").unwrap_or(&payload);
-    if let Some(named) = reported.get("param").and_then(Value::as_str) {
+    let reported = payload.get("error").filter(|value| !value.is_null()).unwrap_or(&payload);
+    // A structured field wins over prose that may also mention another control.
+    if let Some(named) = reported.get("param").and_then(Value::as_str).filter(|name| !name.is_empty()) {
         return names_path(named);
     }
     if let Some(details) = reported.get("detail").and_then(Value::as_array) {
-        return details.iter().filter_map(|detail| detail.get("loc")?.as_array()).any(|loc| {
-            let loc = loc.as_slice();
-            let loc = if loc.first().and_then(Value::as_str) == Some("body") { &loc[1..] } else { loc };
-            !loc.is_empty() && loc.iter().map(Value::as_str).eq(path.split('.').map(Some).take(loc.len()))
-        });
+        return details
+            .iter()
+            .filter_map(|detail| {
+                detail.get("loc")?.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+            })
+            .any(|loc| names_path(&loc.join(".")));
+    }
+    let mut fields = reported
+        .get("details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|detail| detail.get("fieldViolations")?.as_array())
+        .flatten()
+        .filter_map(|violation| violation.get("field")?.as_str())
+        .peekable();
+    if fields.peek().is_some() {
+        return fields.any(names_path);
+    }
+    if native
+        && matches!(path, "reasoning_effort" | "reasoning.effort")
+        && reported.get("code").and_then(Value::as_str) == Some("invalid_reasoning_effort")
+    {
+        return true;
     }
     reported
         .get("message")
@@ -524,9 +581,10 @@ impl Retrying {
     /// "reasoning" for its own reasons cannot loop here.
     fn drop_the_effort(&self, error: &LlmError, request: &mut Request, effort: &crate::EffortUse) -> bool {
         let refused = match effort {
-            crate::EffortUse::CustomParameter { name, .. } => names_custom_effort(error, name),
+            crate::EffortUse::Parameter { name, .. } => names_effort_field(error, name, true),
+            crate::EffortUse::CustomParameter { name, .. } => names_effort_field(error, name, false),
             crate::EffortUse::Omitted { .. } => false,
-            crate::EffortUse::Parameter { .. } | crate::EffortUse::Unknown => names_the_effort(error),
+            crate::EffortUse::Unknown => names_unmapped_effort(error),
         };
         if !refused || names_the_context(error) {
             return false;

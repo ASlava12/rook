@@ -164,6 +164,117 @@ async fn a_refused_effort_is_reported_as_omitted_including_later_requests() {
 }
 
 #[tokio::test]
+async fn an_unrelated_native_validation_error_keeps_effort_enabled() {
+    let (url, seen) = server(vec![
+        (400, r#"{"error":{"param":"messages[2].content","message":"Reasoning blocks in the supplied history must be preserved"}}"#),
+        (200, OPENAI),
+    ])
+    .await;
+    let provider = openai(url, "gpt-5");
+    let mut request = Request::new(vec![Message::user("hello")]);
+    request.effort = Some(Effort::High);
+    let error = match provider.stream(request).await {
+        Err(error) => error,
+        Ok(_) => panic!("a history validation error cannot be repaired by removing effort"),
+    };
+    let rook_llm::LlmError::Status { status: 400, body, .. } = error else { panic!("{error}") };
+    assert!(body.contains("messages[2].content"));
+    let report = observed(&provider, Effort::High).await;
+    assert_eq!(report.applied, EffortUse::Parameter { name: "reasoning_effort", value: "high".into() });
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|body| body["reasoning_effort"] == "high"));
+}
+
+#[tokio::test]
+async fn a_native_422_sse_effort_rejection_can_retry_before_content() {
+    let (url, seen) = server(vec![
+        (200, "event: error\ndata: {\"error\":{\"status\":422,\"param\":\"reasoning_effort\",\"message\":\"value not allowed\"}}\n\n"),
+        (200, OPENAI),
+    ])
+    .await;
+    let provider = openai(url, "gpt-5");
+    let report = observed(&provider, Effort::High).await;
+    assert!(matches!(report.applied, EffortUse::Omitted { .. }));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["reasoning_effort"], "high");
+    assert!(seen[1].get("reasoning_effort").is_none());
+    assert_eq!(seen[0]["messages"], seen[1]["messages"]);
+}
+
+#[tokio::test]
+async fn google_structured_validation_distinguishes_thinking_from_other_generation_settings() {
+    for (body, rejected_effort) in [
+        (
+            r#"{"error":{"message":"Invalid request","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"generation_config.thinking_config.thinking_budget"}]}]}}"#,
+            true,
+        ),
+        (
+            r#"{"error":{"message":"Invalid output format while thinkingBudget is enabled","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"generationConfig.responseMimeType"}]}]}}"#,
+            false,
+        ),
+    ] {
+        let (url, seen) = server(vec![(400, body), (200, GOOGLE)]).await;
+        let provider = Retrying::new(Box::new(
+            rook_llm::google::Google::new(
+                "google/test",
+                "gemini-2.5-pro",
+                rook_llm::google::Config::new(url, "k".into(), "gemini-2.5-pro"),
+            )
+            .unwrap(),
+        ));
+        if !rejected_effort {
+            let mut request = Request::new(vec![Message::user("hello")]);
+            request.effort = Some(Effort::Low);
+            match provider.stream(request).await {
+                Err(error) => assert!(error.to_string().contains("responseMimeType"), "{error}"),
+                Ok(_) => panic!("a response format error cannot be repaired by removing effort"),
+            }
+        }
+        let report = observed(&provider, Effort::Low).await;
+        assert_eq!(matches!(report.applied, EffortUse::Omitted { .. }), rejected_effort);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let first = &seen[0]["generationConfig"];
+        let second = &seen[1]["generationConfig"];
+        assert!(first["thinkingConfig"]["thinkingBudget"].as_u64().unwrap() > 0);
+        assert_eq!(second.get("thinkingConfig").is_none(), rejected_effort);
+        assert_eq!(first["maxOutputTokens"], second["maxOutputTokens"]);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_thinking_history_errors_are_distinct_from_effort_rejections() {
+    let (url, seen) = server(vec![
+        (400, r#"{"error":{"type":"invalid_request_error","message":"Invalid signature in a thinking block in the previous assistant message"}}"#),
+        (400, r#"{"error":{"type":"invalid_request_error","message":"This model does not support the effort parameter"}}"#),
+        (200, ANTHROPIC),
+    ]).await;
+    let provider = Retrying::new(Box::new(
+        rook_llm::anthropic::Anthropic::new(
+            "anthropic/test",
+            "claude-opus-5",
+            rook_llm::anthropic::Config::new(url, "k".into(), "claude-opus-5"),
+        )
+        .unwrap(),
+    ));
+    let mut request = Request::new(vec![Message::user("hello")]);
+    request.effort = Some(Effort::High);
+    match provider.stream(request).await {
+        Err(error) => assert!(error.to_string().contains("Invalid signature"), "{error}"),
+        Ok(_) => panic!("a history validation error cannot be repaired by removing effort"),
+    }
+    let report = observed(&provider, Effort::High).await;
+    assert!(matches!(report.applied, EffortUse::Omitted { .. }));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[..2].iter().all(|body| body["output_config"]["effort"] == "high"));
+    assert!(seen[2].get("output_config").is_none());
+    assert_eq!(seen[1]["thinking"], seen[2]["thinking"]);
+}
+
+#[tokio::test]
 async fn an_unmapped_model_does_not_claim_its_requested_effort_was_sent() {
     let (url, seen) = server(vec![(200, OPENAI)]).await;
     let provider = openai(url, "local-model");
@@ -196,7 +307,7 @@ async fn a_concurrent_refusal_does_not_rewrite_another_requests_report() {
             if request.effort == Some(Effort::Low) {
                 return Err(rook_llm::LlmError::Status {
                     status: 400,
-                    body: "effort refused".into(),
+                    body: "reasoning_effort refused".into(),
                     retry_after: None,
                 });
             }

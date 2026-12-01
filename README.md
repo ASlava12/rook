@@ -845,11 +845,10 @@ A request refused for something the agent added rather than you is asked again
 without it. Default effort mappings recognize known model families and fresh
 route metadata. A configured source can declare an implemented reasoning control
 for an unfamiliar alias; see the [R17 guide](docs/reference-r17-adoption.md#usage).
-If a route answers 400 naming the effort field, the effort is dropped and the
-request made once more, then omitted for the rest of the provider lifetime.
-For configured custom fields, an HTTP or SSE 400/422 can identify the field by
-name or by a structured validation path. The refusal applies to the route that
-sent that field, including when a fallback uses a different mapping.
+When an HTTP or SSE 400/422 identifies the effort field sent by an adapter,
+Rook retries once without it and remembers the refusal for that route. This
+applies to built-in and custom fields. Structured validation paths take
+precedence over prose that may mention several request fields.
 
 The effort control is a **requested** level. After a streaming request is accepted,
 Rook also reports what was sent on the answering route: for example, requested
