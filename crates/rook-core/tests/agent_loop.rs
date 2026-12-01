@@ -5458,6 +5458,64 @@ async fn compaction_keeps_a_parallel_batch_that_fits_the_replayed_tail() {
 }
 
 #[tokio::test]
+async fn compaction_preserves_unread_tool_output_or_a_saved_result_id() {
+    use rook_store::EventKind;
+
+    for (oversized, complete) in [(false, false), (true, false), (false, true)] {
+        let mut config = Config::default();
+        config.agent.max_replayed_result_tokens = 0;
+        let f = fixture_with(config);
+        let session = f.rook.start_session("saved unread tool result").unwrap();
+        f.rook.log(session, EventKind::UserMessage, "", "Earlier request").unwrap();
+        f.rook.log(session, EventKind::AssistantMessage, "", &"earlier evidence ".repeat(300)).unwrap();
+        f.rook.log(session, EventKind::UserMessage, "", "Inspect the saved result.").unwrap();
+        f.rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"recent.txt"}"#).unwrap();
+        let text = format!("UNREAD_START {} UNREAD_END", "x".repeat(if oversized { 12_000 } else { 3600 }));
+        let result_id = f.rook.log(session, EventKind::ToolResult, "read_file", &text).unwrap();
+        f.rook.log(session, EventKind::AssistantMessage, "scripted", "A short later response.").unwrap();
+        let receipt = rook_core::model_route::Receipt {
+            selected: None,
+            phase: "ordinary".into(),
+            dispatch: None,
+            reported_model: None,
+            usage: Usage::default(),
+            complete,
+            usage_reported: false,
+            elapsed_ms: 0,
+            cost: None,
+        };
+        f.rook
+            .log(session, EventKind::Note, "rook:model-route:v1", &serde_json::to_string(&receipt).unwrap())
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![reply("The previous request was summarized.")]));
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.set_window_for_test(4000);
+        agent.compact_now().await;
+        let (from, summary) = f.rook.last_compaction(session).unwrap();
+        let summary = summary.expect("the old prefix can be summarized");
+        let history = agent.history_for_test().unwrap();
+        let result = history.iter().find(|message| message.role == Role::Tool);
+        if !oversized && !complete {
+            assert!(from < result_id);
+            let result = result.expect("the unread result fits beyond the ordinary retained tail");
+            assert!(result.content.contains(&text));
+            assert!(result.tool_call_id.is_some());
+        } else {
+            assert!(result.is_none());
+            if oversized {
+                assert!(
+                    summary.contains("read_result") && summary.contains(&format!("result_id {result_id}")),
+                    "{summary}"
+                );
+            } else {
+                assert!(!summary.contains("read_result"), "{summary}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn compaction_budgets_the_pruned_result_stub_at_its_replayed_size() {
     use rook_store::EventKind;
 
@@ -7911,6 +7969,38 @@ async fn a_window_the_endpoint_refuses_is_summarised_to_fit_rather_than_fatal() 
 
 /// And the smaller window is the engine's, not the turn's: a loop is built per
 /// turn, so learning it and forgetting it is a refusal paid for every turn.
+#[tokio::test]
+async fn context_overflow_retries_with_the_unread_tool_result_still_attached() {
+    use rook_store::EventKind;
+
+    let mut config = Config::default();
+    config.agent.max_replayed_result_tokens = 0;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("unread result after a context refusal").unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Earlier request").unwrap();
+    f.rook.log(session, EventKind::AssistantMessage, "", &"earlier evidence ".repeat(450)).unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Inspect the saved result.").unwrap();
+    let call = f.rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"recent.txt"}"#).unwrap();
+    let output = format!("UNREAD_START {} UNREAD_END", "x".repeat(6200));
+    f.rook.log(session, EventKind::ToolResult, "read_file", &output).unwrap();
+    let provider = Arc::new(RefusesOnce { refused: Mutex::new(false), seen: Default::default() });
+    let seen = provider.seen.clone();
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("Use that result to finish.").await.unwrap();
+    assert_eq!(outcome.reply, "done");
+    assert!(f.rook.last_compaction(session).unwrap().1.is_some());
+    let requests = seen.lock().unwrap();
+    let retry = requests.last().unwrap();
+    let id = format!("call_{call}");
+    let at = retry
+        .messages
+        .iter()
+        .position(|message| message.tool_call_id.as_deref() == Some(id.as_str()))
+        .expect("the retry still contains the unread result");
+    assert_eq!(retry.messages[at - 1].tool_calls[0].id, id);
+    assert!(retry.messages[at].content.contains(&output));
+    assert!(retry.messages.iter().any(|message| message.content.contains("Use that result to finish.")));
+}
+
 #[tokio::test]
 async fn what_the_endpoint_refused_is_remembered_for_the_next_turn() {
     let f = fixture();

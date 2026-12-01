@@ -5,7 +5,7 @@ use crate::context::estimate_tokens;
 use crate::error::{CoreError, Result};
 use futures_util::StreamExt;
 use rook_llm::{Assembler, Delta, Message, Provider, Request};
-use rook_store::EventKind;
+use rook_store::{Event, EventKind};
 
 const SUMMARY_INSTRUCTIONS: &str = "\
 You are compacting an agent's working transcript so it can keep going with less \
@@ -251,26 +251,22 @@ impl<'a> AgentLoop<'a> {
         // Several journal entries can describe one message. Charge the message
         // that replay produced, including any result pruning or omitted images.
         let mut costs = std::collections::BTreeMap::<u64, usize>::new();
+        let mut replayed_results = std::collections::BTreeSet::new();
         let mut image_count = 0;
         for entry in self.replay_history()? {
             image_count += entry.message.images.len();
             if let Some(seq) = entry.seq {
                 *costs.entry(seq).or_default() += crate::attachments::tokens(&entry.message);
+                if entry.message.role == rook_llm::Role::Tool {
+                    replayed_results.insert(seq);
+                }
             }
         }
         let cost = |entry: &crate::TranscriptEntry| costs.get(&entry.seq).copied().unwrap_or_default();
         let mut tool_images = std::collections::BTreeSet::new();
         let events = self.rook.store.events(self.session, from_seq, usize::MAX)?;
-        // Usage is logged for a tool-only model reply; otherwise the assistant
-        // message is the witness that preceding images reached the model.
-        let seen_through = events
-            .iter()
-            .rev()
-            .find(|event| {
-                event.record.kind == EventKind::AssistantMessage
-                    || (event.record.kind == EventKind::Note && event.record.label == "usage")
-            })
-            .map(|event| event.seq);
+        let seen_through = last_answered_input(self.rook, &events);
+        let unread = |seq| seen_through.is_none_or(|seen| seq > seen);
         for event in &events {
             if event.record.kind == EventKind::ToolResult
                 && (event.record.label != crate::browser::TOOL || self.rook.config.browser.include_images)
@@ -282,19 +278,20 @@ impl<'a> AgentLoop<'a> {
 
         // The default recent tail shares its budget with the tool schemas that
         // will still be present after automatic compaction.
-        let keep = self
-            .budget
-            .keep_recent_tokens
-            .unwrap_or_else(|| self.budget.threshold().saturating_sub(tool_tokens) / 3);
-        let mut kept = 0;
-        let mut split = entries.len();
-        for entry in entries.iter().rev() {
-            kept += cost(entry);
-            if kept > keep {
-                break;
-            }
-            split -= 1;
-        }
+        let tail_budget = self.budget.threshold().saturating_sub(tool_tokens);
+        let keep = self.budget.keep_recent_tokens.unwrap_or(tail_budget / 3);
+        let fit_tail = |budget| {
+            let mut kept = 0;
+            entries
+                .iter()
+                .rposition(|entry| {
+                    kept += cost(entry);
+                    kept > budget
+                })
+                .map_or(0, |at| at + 1)
+        };
+        let mut split = fit_tail(keep);
+        let mut image_floor = 0;
         if let Some(latest) = entries.iter().rposition(|e| e.kind == "user") {
             // Bound wire size as well as token estimates: even a one-pixel image
             // can contain megabytes of metadata. Keep the newest user request.
@@ -302,7 +299,8 @@ impl<'a> AgentLoop<'a> {
                 && let Some(old) =
                     entries[..latest].iter().rposition(|e| e.label == crate::attachments::LABEL)
             {
-                split = split.max(old + 1);
+                image_floor = old + 1;
+                split = split.max(image_floor);
             }
             // Keep the unseen instructions of this turn verbatim, including
             // the original prompt when guidance arrived before the request.
@@ -326,12 +324,33 @@ impl<'a> AgentLoop<'a> {
                 tool_images.contains(&entry.seq) && seen_through.is_some_and(|seen| entry.seq < seen)
             })
         {
-            split = split.max(old + 1);
+            image_floor = image_floor.max(old + 1);
+            split = split.max(image_floor);
         }
         if let Some(unseen) = entries.iter().position(|entry| {
             tool_images.contains(&entry.seq) && !seen_through.is_some_and(|seen| entry.seq < seen)
         }) {
             split = split.min(unseen);
+        }
+        // An unread result can exceed the normal recent-tail target and still
+        // fit in the context. Give it room before falling back to the archive.
+        let expanded = fit_tail(tail_budget).max(image_floor);
+        if expanded < split
+            && let Some(start) = (expanded..split)
+                .filter(|&at| {
+                    let entry = &entries[at];
+                    matches!(entry.kind.as_str(), "tool-result" | "skill")
+                        && unread(entry.seq)
+                        && replayed_results.contains(&entry.seq)
+                })
+                .map(|at| {
+                    let at = keep_tool_exchange(&entries, at);
+                    crate::provider_history::batch_start(&events, entries[at].seq)
+                        .map_or(at, |seq| entries.partition_point(|entry| entry.seq < seq))
+                })
+                .find(|&start| start >= expanded)
+        {
+            split = start;
         }
         split = keep_tool_exchange(&entries, split);
         if let Some(retained) = entries.get(split)
@@ -434,23 +453,34 @@ impl<'a> AgentLoop<'a> {
             }
         };
 
+        let mut summary = summary;
+        if span.iter().any(|entry| tool_images.contains(&entry.seq)) {
+            summary.push_str("\nEarlier tool images are no longer in context. Their original pixels remain available through read_result with include_images=true.");
+        } else if span.iter().any(|entry| entry.label == crate::attachments::LABEL) {
+            summary.push_str("\nEarlier attachments are now represented by a summary; any image pixels are no longer in context. Ask the user to reattach an image if its visual details matter.");
+        }
+        let mut archived = span.iter().rev().filter(|entry| entry.kind == "tool-result" && unread(entry.seq));
+        let unread_ids: Vec<_> = archived.by_ref().take(16).map(|entry| entry.seq.to_string()).collect();
+        if !unread_ids.is_empty() {
+            summary.push_str(&format!(
+                "\nTool results archived before a confirmed model reply can be inspected with read_result using result_id {}.",
+                unread_ids.join(", ")
+            ));
+            if archived.next().is_some() {
+                summary.push_str(&format!(
+                    " To list more saved results, call read_result without a result_id and start at offset {}.",
+                    span[0].seq
+                ));
+            }
+        }
+
         Ok(Compacted {
             through_seq,
             dropped_events: span.len(),
             compaction_id: rook_store::format_session_id(id),
             summarized,
             file_activity,
-            summary: if span.iter().any(|entry| tool_images.contains(&entry.seq)) {
-                format!(
-                    "{summary}\nEarlier tool images are no longer in context. Their original pixels remain available through read_result with include_images=true."
-                )
-            } else if span.iter().any(|entry| entry.label == crate::attachments::LABEL) {
-                format!(
-                    "{summary}\nEarlier attachments are now represented by a summary; any image pixels are no longer in context. Ask the user to reattach an image if its visual details matter."
-                )
-            } else {
-                summary
-            },
+            summary,
         })
     }
 
@@ -657,6 +687,44 @@ struct Compacted {
     compaction_id: String,
     summarized: bool,
     file_activity: crate::compaction_files::Files,
+}
+
+fn last_answered_input(rook: &crate::Rook, events: &[Event]) -> Option<u64> {
+    use crate::model_route::{AUX_LABEL, Auxiliary, LABEL, MAX_BYTES, Purpose, Receipt};
+
+    for (index, event) in events.iter().enumerate().rev() {
+        let carrier = event.record.kind == EventKind::AssistantMessage
+            || (event.record.kind == EventKind::Note && event.record.label == "usage");
+        if !carrier {
+            continue;
+        }
+        // New journals attach completion evidence to the visible reply. The
+        // reply itself remains the witness when replaying older journals.
+        let receipt = events
+            .get(index + 1)
+            .filter(|next| Some(event.seq) == next.seq.checked_sub(1) && next.record.kind == EventKind::Note);
+        let complete = match receipt.map(|next| (next.record.label.as_str(), &next.record.body)) {
+            Some((LABEL, body)) => rook
+                .store
+                .get_range(body, 0, MAX_BYTES + 1)
+                .ok()
+                .and_then(|bytes| Receipt::read(&bytes).ok())
+                .is_some_and(|receipt| receipt.complete),
+            Some((AUX_LABEL, body)) => rook
+                .store
+                .get_range(body, 0, MAX_BYTES + 1)
+                .ok()
+                .and_then(|bytes| Auxiliary::read(&bytes).ok())
+                .is_some_and(|auxiliary| {
+                    auxiliary.purpose == Purpose::FinalAnswer && auxiliary.receipt.complete
+                }),
+            _ => true,
+        };
+        if complete {
+            return Some(event.seq);
+        }
+    }
+    None
 }
 
 // A failed new summary does not invalidate an already committed one. Carry a
