@@ -67,14 +67,17 @@ impl StreamPatience {
         self.reading_prompt = None;
     }
 
-    pub(crate) async fn next<S: Stream + Unpin>(&self, bytes: &mut S) -> Result<Option<S::Item>> {
+    pub(crate) async fn next_chunk<S, T>(&self, bytes: &mut S, endpoint: &str) -> Result<Option<T>>
+    where
+        S: Stream<Item = std::result::Result<T, reqwest::Error>> + Unpin,
+    {
         let left = self.allowance.saturating_sub(self.since.elapsed());
         // Check before polling the socket as well. A stream of ready keepalives
         // could otherwise win against its expired timer on every poll.
         if !left.is_zero()
             && let Ok(next) = tokio::time::timeout(left, bytes.next()).await
         {
-            return Ok(next);
+            return next.transpose().map_err(|error| crate::LlmError::unreachable(endpoint, error));
         }
         let secs = self.allowance.as_secs();
         Err(match self.reading_prompt {

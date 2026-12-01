@@ -71,9 +71,14 @@ async fn serve_bytes(pieces: Vec<&'static [u8]>, gap: Duration, then_hang: bool)
     format!("http://{addr}/v1")
 }
 
-async fn serve_interrupted_body(body: &'static str) -> String {
+async fn serve_unfinished_body(body: &str, keep_open: bool) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    // Closing before the announced length produces a read error instead of clean EOF.
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len() + 1
+    );
     tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(socket);
@@ -89,13 +94,12 @@ async fn serve_interrupted_body(body: &'static str) -> String {
         }
         let mut request_body = vec![0; length];
         socket.read_exact(&mut request_body).await.unwrap();
-        // A missing byte in the HTTP body reports a read error instead of clean EOF.
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len() + 1
-        );
         socket.write_all(response.as_bytes()).await.unwrap();
-        socket.shutdown().await.unwrap();
+        if keep_open {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        } else {
+            socket.shutdown().await.unwrap();
+        }
     });
     format!("http://{addr}/v1")
 }
@@ -247,12 +251,14 @@ async fn an_http_success_with_a_json_error_and_no_sse_separator_preserves_the_er
 }
 
 #[tokio::test]
-async fn interrupted_http_bodies_preserve_complete_pending_provider_errors() {
+async fn unfinished_http_bodies_preserve_complete_pending_provider_errors() {
     use rook_llm::Api;
 
     let named = "event: error\r\ndata: {\"error\":{\"status\":429,\"message\":\"provider refused\"}}";
     let unnamed = named.strip_prefix("event: error\r\n").unwrap();
     let failed = "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"status\":429,\"message\":\"provider refused\"}}}";
+    let after_text =
+        format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}}\n\n{failed}");
     for (api, body) in [
         (Api::OpenAi, named),
         (Api::OpenAi, unnamed),
@@ -260,31 +266,48 @@ async fn interrupted_http_bodies_preserve_complete_pending_provider_errors() {
         (Api::Google, named),
         (Api::Responses, named),
         (Api::Responses, failed),
+        (Api::Responses, after_text.as_str()),
     ] {
-        let url = serve_interrupted_body(body).await;
-        let provider = progress_provider(api, url, Duration::from_secs(5));
-        let mut stream = provider.stream(request()).await.unwrap();
-        let error = stream.next().await.unwrap().unwrap_err();
-        assert!(
-            matches!(&error, LlmError::Status { status: 429, body, .. } if body.contains("provider refused")),
-            "{api:?}: {error}"
-        );
-        assert!(stream.next().await.is_none());
+        for keep_open in [false, true] {
+            let url = serve_unfinished_body(body, keep_open).await;
+            let provider = progress_provider(api, url, Duration::from_millis(200));
+            let mut stream = provider.stream(request()).await.unwrap();
+            if body == after_text.as_str() {
+                assert!(matches!(stream.next().await, Some(Ok(Delta::Text(text))) if text == "partial"));
+            }
+            let error = tokio::time::timeout(Duration::from_secs(3), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(&error, LlmError::Status { status: 429, body, .. } if body.contains("provider refused")),
+                "{api:?}, keep_open={keep_open}: {error}"
+            );
+            assert!(stream.next().await.is_none());
+        }
     }
 }
 
 #[tokio::test]
-async fn interrupted_http_bodies_without_a_complete_error_keep_the_transport_failure() {
+async fn unfinished_http_bodies_without_a_complete_error_keep_the_read_failure() {
     for api in [rook_llm::Api::OpenAi, rook_llm::Api::Responses] {
         for body in ["event: error\r\ndata: {\"error\":{\"status\":429,\"message\":\"cut", "data: [DONE]"] {
-            let url = serve_interrupted_body(body).await;
-            let provider = progress_provider(api, url, Duration::from_secs(5));
-            let mut stream = provider.stream(request()).await.unwrap();
-            assert!(
-                matches!(stream.next().await, Some(Err(LlmError::Unreachable { .. }))),
-                "{api:?}: {body:?}"
-            );
-            assert!(stream.next().await.is_none());
+            for keep_open in [false, true] {
+                let url = serve_unfinished_body(body, keep_open).await;
+                let provider = progress_provider(api, url, Duration::from_millis(200));
+                let mut stream = provider.stream(request()).await.unwrap();
+                let error = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.unwrap();
+                assert!(
+                    matches!(
+                        (keep_open, &error),
+                        (false, Some(Err(LlmError::Unreachable { .. })))
+                            | (true, Some(Err(LlmError::NeverAnswered { .. })))
+                    ),
+                    "{api:?}, keep_open={keep_open}, {body:?}: {error:?}"
+                );
+                assert!(stream.next().await.is_none());
+            }
         }
     }
 }

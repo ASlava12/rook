@@ -243,17 +243,14 @@ impl Frames {
         .then(|| provider_error(&value))
     }
 
-    /// A broken HTTP body can still carry a complete structured error.
-    pub(crate) fn body_error(&self, endpoint: &str, transport: reqwest::Error) -> LlmError {
-        let error = self.trailing_frame().and_then(|frame| {
-            let (event, data) = sse_event(frame);
-            if event != "error" {
-                return self.trailing_error();
-            }
-            let value: serde_json::Value = serde_json::from_str(&data).ok()?;
-            value.is_object().then(|| provider_error(&value))
-        });
-        error.unwrap_or_else(|| LlmError::unreachable(endpoint, transport))
+    /// An interrupted read can still leave a complete structured error.
+    pub(crate) fn structured_trailing_error(&self) -> Option<LlmError> {
+        let (event, data) = sse_event(self.trailing_frame()?);
+        if event != "error" {
+            return self.trailing_error();
+        }
+        let value: serde_json::Value = serde_json::from_str(&data).ok()?;
+        value.is_object().then(|| provider_error(&value))
     }
 }
 

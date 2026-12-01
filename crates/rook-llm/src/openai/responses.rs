@@ -158,10 +158,11 @@ impl Provider for Responses {
             let mut thought = String::new();
             let mut finished = false;
             'read: loop {
-                let Some(chunk) = patience.next(&mut bytes).await? else { break };
-                let chunk = chunk.map_err(|error| {
-                    trailing_response_error(&frames, &trace).unwrap_or_else(|| frames.body_error(&endpoint, error))
-                })?;
+                let Some(chunk) = patience.next_chunk(&mut bytes, &endpoint).await.map_err(|error| {
+                    trailing_response_error(&frames, &trace)
+                        .or_else(|| frames.structured_trailing_error())
+                        .unwrap_or(error)
+                })? else { break };
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES {
                     Err(LlmError::Decode("Responses stream exceeded the response byte budget".into()))?;
