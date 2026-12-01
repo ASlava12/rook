@@ -10,6 +10,11 @@ on:
         required: true
         type: string
 
+concurrency:
+  # Release CI and explicit reruns each keep their own group.
+  group: rook-ci-${{ (inputs.source_revision != '' || github.run_attempt != '1') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ inputs.source_revision == '' && github.run_attempt == '1' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
