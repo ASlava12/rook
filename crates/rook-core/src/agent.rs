@@ -250,6 +250,7 @@ pub fn why_it_stopped(stopped: &str) -> Option<String> {
         "completion_unchecked" => {
             "could not determine whether the model finished; `/continue` resumes the task".into()
         }
+        "goal_unresolved" => "the goal check remains unresolved; `/continue` resumes the task".into(),
         "work_deferred" => "the managed checkpoint is saved; continuation is scheduled and remains subject to the goal budget and user controls".into(),
         "work_blocked" => "the managed checkpoint is saved and blocked until the user explicitly resumes it".into(),
         "work_queued" => "the goal is queued until executor capacity is available".into(),
@@ -1341,7 +1342,7 @@ impl<'a> AgentLoop<'a> {
         let mut cycle_warning_reported = false;
         let mut stuck = false;
         let mut checked_goal = false;
-        let mut open_goal_check = None;
+        let mut open_goal_check: Option<checks::GoalRejection> = None;
         let mut completion_retries = 0;
         let mut worth_compacting = true;
         // Once per turn: an endpoint that refuses the length twice is not
@@ -1397,8 +1398,11 @@ impl<'a> AgentLoop<'a> {
             // Before the request rather than after the tool results: this is the
             // one place a user message may go, and it is what makes a turn
             // steerable instead of only stoppable.
-            for said in self.incoming()? {
-                self.hear(&said, &mut messages, &mut on_progress)?;
+            let incoming = self.incoming()?;
+            if self.hear_all(incoming, &mut messages, &mut on_progress)?
+                && let Some(rejection) = &mut open_goal_check
+            {
+                rejection.draft = None;
             }
             self.hear_agents(&mut messages)?;
             if self.managed_stopped()? {
@@ -2092,7 +2096,12 @@ impl<'a> AgentLoop<'a> {
                                      and making it come out otherwise would not be.",
                                     crate::sources::data("checker_report", "goal verification", &report)
                                 );
-                                open_goal_check = Some(report);
+                                open_goal_check = Some(checks::GoalRejection {
+                                    draft: Some(rook_store::ObjectId::of(
+                                        response.message.content.trim().as_bytes(),
+                                    )),
+                                    report,
+                                });
                                 messages.push(carried.clone());
                                 messages.push(Message::user(&told));
                                 needs_live_window_refresh = true;
@@ -2106,12 +2115,17 @@ impl<'a> AgentLoop<'a> {
                             ))),
                         }
                     }
+                    let unfinished_goal_reply = open_goal_check.as_ref().is_some_and(|rejection| {
+                        cut || !finished(response.stop_reason.as_str())
+                            || rejection.needs_revision(&response.message.content)
+                    });
                     // EndTurn closes a model message, including a progress-only
                     // "Let me delegate three sweeps". Check its intent before
                     // treating it as the end of the user's task. Checkers already
                     // have their own verdict protocol and must not check themselves.
                     if !self.checking
                         && !cut
+                        && !unfinished_goal_reply
                         && response.stop_reason == rook_llm::StopReason::EndTurn
                         && !response.message.content.trim().is_empty()
                     {
@@ -2140,8 +2154,10 @@ impl<'a> AgentLoop<'a> {
                         }
                         if !said.is_empty() {
                             messages.push(carried.clone());
-                            for text in said {
-                                self.hear(&text, &mut messages, &mut on_progress)?;
+                            if self.hear_all(said, &mut messages, &mut on_progress)?
+                                && let Some(rejection) = &mut open_goal_check
+                            {
+                                rejection.draft = None;
                             }
                             continue;
                         }
@@ -2184,6 +2200,10 @@ impl<'a> AgentLoop<'a> {
                                 outcome.stopped = stopped.into();
                                 self.rook.log(self.session, EventKind::Note, stopped, &note)?;
                                 self.report(Reported::Open(note));
+                                if let Some(rejection) = open_goal_check {
+                                    rejection.explain(&mut outcome);
+                                    return Ok((outcome, true));
+                                }
                                 return Ok((outcome, false));
                             }
                         }
@@ -2209,6 +2229,13 @@ impl<'a> AgentLoop<'a> {
                             self.rook.config.agent.max_output_tokens
                         )));
                     }
+                    if unfinished_goal_reply && let Some(rejection) = open_goal_check {
+                        if finished(&outcome.stopped) {
+                            outcome.stopped = "goal_unresolved".into();
+                        }
+                        rejection.explain(&mut outcome);
+                        return Ok((outcome, true));
+                    }
                     // A turn that said nothing at any step ends in silence every
                     // front end renders as a hang. Set here rather than logged:
                     // the transcript records what the model said, and it said
@@ -2222,8 +2249,10 @@ impl<'a> AgentLoop<'a> {
                     return Ok((outcome, false));
                 }
                 messages.push(carried.clone());
-                for text in said {
-                    self.hear(&text, &mut messages, &mut on_progress)?;
+                if self.hear_all(said, &mut messages, &mut on_progress)?
+                    && let Some(rejection) = &mut open_goal_check
+                {
+                    rejection.draft = None;
                 }
                 continue;
             }
@@ -2297,6 +2326,14 @@ impl<'a> AgentLoop<'a> {
                             && e.record.body == recorded_body
                     });
                 let result_seq = recorded.as_ref().map(|event| event.seq);
+                // A delivered tool result can justify the same confirmation
+                // after the underlying state has changed during the revision.
+                if let Some(rejection) = &mut open_goal_check
+                    && let Some(seq) = result_seq
+                    && checks::observed_tool_result(self.rook, self.session, &call.name, failed, seq)
+                {
+                    rejection.draft = None;
+                }
                 let loaded_body =
                     call.name == LOAD_SKILL && call.arguments.get("resource").is_none() && !failed;
                 if call.name == crate::work::managed::blocked::TOOL && !failed {
@@ -2394,15 +2431,8 @@ impl<'a> AgentLoop<'a> {
         // doing is waited for here as it is at the end of a turn that finished.
         let left = drain_uncollected(&mut nursery, &mut outcome).await;
         let goal_check_pending = open_goal_check.is_some();
-        if let Some(report) = open_goal_check {
-            let note = "The turn stopped with a failed goal check and no revised final answer.";
-            let explanation = format!("{note}\n\n{report}");
-            outcome.open_questions.push(explanation.clone());
-            if outcome.stopped == "subrecipe_cost_unknown" {
-                outcome.reply.push_str(&format!("\n\n{explanation}"));
-            } else {
-                outcome.reply = explanation;
-            }
+        if let Some(rejection) = open_goal_check {
+            rejection.explain(&mut outcome);
         }
         // A turn that ran out of steps with a call as its last word has done
         // work nobody was told about. One more call, with nothing to reach

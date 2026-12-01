@@ -9206,6 +9206,97 @@ async fn a_goal_check_that_fails_at_the_step_limit_does_not_return_the_rejected_
     );
 }
 
+#[tokio::test]
+async fn unfinished_revisions_leave_the_failed_goal_check_open() {
+    let cut = Response { stop_reason: StopReason::MaxTokens, ..reply("The port is") };
+    for (revision, stopped) in [
+        (vec![reply(" 1443\n")], "goal_unresolved"),
+        (
+            vec![call("read_file", serde_json::json!({"path":"missing.txt"})), reply("1443")],
+            "goal_unresolved",
+        ),
+        (vec![reply(""), reply("")], "goal_unresolved"),
+        (vec![cut.clone(), cut.clone()], "max_tokens"),
+    ] {
+        let f = fixture();
+        let session = f.rook.start_session("unfinished port revision").unwrap();
+        std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+        let output = f.workspace.path().join("report.txt");
+        std::fs::write(&output, "existing report\n").unwrap();
+        let read = call("read_file", serde_json::json!({"path":"config.rs"}));
+        let mut script =
+            vec![read.clone(), reply("1443"), read, reply("config.rs says 8443.\nVERDICT: fails")];
+        script.extend(revision);
+        let provider = Arc::new(ScriptedProvider::new(script));
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        agent.options = rook_proto::TurnOptions { output: Some("report.txt".into()), ..Default::default() };
+        let outcome = agent.run("What port does config.rs use? Answer with the number.").await.unwrap();
+
+        assert_eq!(outcome.stopped, stopped, "{outcome:?}");
+        assert!(outcome.reply.contains("config.rs says 8443"), "{outcome:?}");
+        assert!(outcome.open_questions.iter().any(|note| note.contains("failed goal check")), "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "existing report\n");
+    }
+}
+
+#[tokio::test]
+async fn the_same_confirmation_can_follow_a_successful_correction() {
+    let f = fixture();
+    let session = f.rook.start_session("repair the file").unwrap();
+    let file = f.workspace.path().join("notes.txt");
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"notes.txt","content":"half"})),
+        reply("Done."),
+        call("read_file", serde_json::json!({"path":"notes.txt"})),
+        reply("notes.txt says half.\nVERDICT: fails"),
+        call("write_file", serde_json::json!({"path":"notes.txt","content":"done"})),
+        reply("Done."),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    let outcome = agent.run("Make notes.txt say done.").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    assert_eq!(outcome.reply, "Done.");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "done");
+}
+
+#[tokio::test]
+async fn steering_can_change_what_a_repeated_answer_means() {
+    let f = fixture();
+    let session = f.rook.start_session("steer the revision").unwrap();
+    std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+    let read = call("read_file", serde_json::json!({"path":"config.rs"}));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        read.clone(),
+        reply("1443"),
+        read,
+        reply("config.rs says 8443.\nVERDICT: fails"),
+        reply("1443"),
+    ]));
+    let requests = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    let steer = agent.interjections.clone();
+    let new_task = "Echo the literal code 1443 instead.";
+    let outcome = agent
+        .run_with("What port does config.rs use?", |event| {
+            if matches!(event, rook_core::agent::Progress::Step { at: 3, .. }) {
+                steer.say(new_task);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    assert_eq!(outcome.reply, "1443");
+    assert!(
+        requests.lock().unwrap()[4]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::User && message.content.contains(new_task))
+    );
+}
+
 /// The goal check is shown what the turn did, not only what it left behind.
 ///
 /// It had the workspace as it stands and a list of files, which cannot tell

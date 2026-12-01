@@ -117,6 +117,19 @@ impl AgentLoop<'_> {
         Ok(())
     }
 
+    pub(super) fn hear_all(
+        &self,
+        incoming: Vec<Incoming>,
+        messages: &mut Vec<rook_llm::Message>,
+        progress: &mut impl FnMut(Progress<'_>),
+    ) -> Result<bool> {
+        let before = messages.len();
+        for entry in incoming {
+            self.hear(&entry, messages, progress)?;
+        }
+        Ok(messages.len() > before)
+    }
+
     pub(super) fn prepare_recipe(&mut self, prompt: &str) -> Result<Option<String>> {
         self.effective_options = None;
         let prepared = match self.prepared_recipe.take() {

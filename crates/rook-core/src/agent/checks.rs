@@ -48,7 +48,18 @@ fn without_verdict(reply: &str) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
-fn command_exited(rook: &crate::Rook, session: u128, seq: u64) -> bool {
+pub(super) fn observed_tool_result(
+    rook: &crate::Rook,
+    session: u128,
+    name: &str,
+    failed: bool,
+    seq: u64,
+) -> bool {
+    if name != "run_command" {
+        return !failed;
+    }
+    // A real nonzero exit can refute a claim. A denied or unfinished
+    // command has no recorded exit to judge.
     let result = rook.store.events(session, seq, 1).ok().and_then(|events| events.into_iter().next());
     let details = result.and_then(|event| crate::tool_details::load(rook, &event).ok().flatten());
     matches!(
@@ -109,6 +120,32 @@ reasoning.";
 /// know where to look, and not the forty a refactor touched.
 const FILES_NAMED_TO_CHECKER: usize = 10;
 pub(super) const EVIDENCE_LABEL: &str = "rook:checker-evidence:v1";
+
+pub(super) struct GoalRejection {
+    pub(super) draft: Option<rook_store::ObjectId>,
+    pub(super) report: String,
+}
+
+impl GoalRejection {
+    pub(super) fn needs_revision(&self, reply: &str) -> bool {
+        let reply = reply.trim();
+        reply.is_empty()
+            || self.draft.is_some_and(|draft| draft == rook_store::ObjectId::of(reply.as_bytes()))
+    }
+
+    pub(super) fn explain(self, outcome: &mut TurnOutcome) {
+        let explanation = format!(
+            "The turn stopped with a failed goal check and no revised final answer.\n\n{}",
+            self.report
+        );
+        outcome.open_questions.push(explanation.clone());
+        if outcome.stopped == "subrecipe_cost_unknown" {
+            outcome.reply.push_str(&format!("\n\n{explanation}"));
+        } else {
+            outcome.reply = explanation;
+        }
+    }
+}
 
 pub(super) struct GoalEvidence {
     guidance: String,
@@ -705,10 +742,7 @@ impl<'a> AgentLoop<'a> {
                     doing.send(0, &crate::calls::doing(&call.name, Some(&call.arguments), &where_it_runs));
                 }
                 Progress::ToolDone { name, failed, result_seq: Some(seq) } if !*observed => {
-                    // A real nonzero exit can refute a claim. A denied or
-                    // unfinished command has no recorded exit to judge.
-                    *observed =
-                        if name == "run_command" { command_exited(self.rook, session, seq) } else { !failed };
+                    *observed = observed_tool_result(self.rook, session, name, failed, seq);
                 }
                 _ => {}
             };
