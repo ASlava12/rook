@@ -9,6 +9,7 @@ use std::sync::{
 static TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn config() -> Config {
     let mut c = Config::default();
+    c.agent.install_servers = false;
     c.memory.enabled = false;
     c.web.enabled = false;
     c.storage.gc_grace_secs = 0;

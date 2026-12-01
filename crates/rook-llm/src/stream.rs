@@ -164,6 +164,7 @@ impl Assembler {
         self.dispatch.as_ref()
     }
 
+    #[doc(hidden)]
     pub fn has_done(&self) -> bool {
         self.finished.is_some()
     }

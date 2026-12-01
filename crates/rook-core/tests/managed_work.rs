@@ -8,9 +8,11 @@ use rook_proto::work::{
 use std::sync::{Arc, Mutex};
 
 fn engine(workspace: &std::path::Path, store: &std::path::Path) -> Rook {
+    let mut config = rook_core::Config::default();
+    config.agent.install_servers = false;
     Rook::from_parts(
         rook_store::Store::open(store).unwrap(),
-        rook_core::Config::default(),
+        config,
         rook_skills::Environment::bare("linux", "x86_64", "0.7.2"),
         rook_skills::SkillIndex::discover(&[]).0,
         workspace.into(),
