@@ -109,7 +109,7 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// The lean form used when tool schemas are loaded lazily: the first
-    /// sentence, and each argument's basic shape and short choices.
+    /// sentence, and each argument's name and type without its prose.
     ///
     /// Full schemas for a few dozen tools cost thousands of tokens on every
     /// single request, and on local models a tool-heavy prompt is an order of
@@ -121,6 +121,11 @@ impl ToolSpec {
     /// be called: the model would have to guess the names. This is why a tool
     /// description must open with a sentence that stands on its own.
     pub fn stub(&self) -> Self {
+        self.stub_with_constraints(&[])
+    }
+
+    /// Keep constraints that the tool author chose to put on every request.
+    pub fn stub_with_constraints(&self, arguments: &[&str]) -> Self {
         let properties = self
             .parameters
             .get("properties")
@@ -131,7 +136,9 @@ impl ToolSpec {
                     .map(|(name, schema)| {
                         let kind = schema.get("type").cloned().unwrap_or(serde_json::json!("string"));
                         let mut shape = serde_json::json!({ "type": kind });
-                        if let Some(choices) = schema.get("enum").and_then(serde_json::Value::as_array)
+                        let keep = arguments.contains(&name.as_str());
+                        if keep
+                            && let Some(choices) = schema.get("enum").and_then(serde_json::Value::as_array)
                             && choices.len() <= 8
                             && choices
                                 .iter()
@@ -139,7 +146,7 @@ impl ToolSpec {
                         {
                             shape["enum"] = serde_json::json!(choices);
                         }
-                        if shape["type"] == "array" {
+                        if keep && shape["type"] == "array" {
                             if let Some(item_type) = schema.pointer("/items/type") {
                                 shape["items"] = serde_json::json!({ "type": item_type });
                             }
@@ -556,7 +563,7 @@ mod tests {
             "long": {"type":"string", "enum":["x".repeat(33)]},
             "many": {"type":"string", "enum":["a", "b", "c", "d", "e", "f", "g", "h", "i"]}
         });
-        let stub = tool.stub();
+        let stub = tool.stub_with_constraints(&["mode", "long", "many"]);
         let properties = &stub.parameters["properties"];
         assert_eq!(properties["mode"]["enum"], serde_json::json!(["auto", "raw"]));
         assert!(properties["long"].get("enum").is_none());

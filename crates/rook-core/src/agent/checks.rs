@@ -343,10 +343,9 @@ impl<'a> AgentLoop<'a> {
         if self.out_of_time() {
             return Err(self.time_note());
         }
-        let mut request = crate::completion::request(task, latest, reply);
+        let mut output_limit = crate::completion::MAX_OUTPUT_TOKENS;
         if self.max_turn_tokens > 0 {
-            request.max_output_tokens =
-                u64::from(request.max_output_tokens).min(self.left_to_spend(outcome)) as u32;
+            output_limit = u64::from(output_limit).min(self.left_to_spend(outcome)) as u32;
         }
         let mut patience = std::time::Duration::from_secs(60);
         if let Some(by) = self.by {
@@ -354,14 +353,20 @@ impl<'a> AgentLoop<'a> {
         }
         let (completed, started) = saying_it_waits(
             tokio::time::timeout(patience, async {
-                if self.provider.live_context_window() {
+                let window = if self.provider.live_context_window() {
                     if refresh_window {
                         self.refresh_live_budget().await;
                     }
+                    Some(self.budget.window)
+                } else {
+                    None
+                };
+                let mut request = crate::completion::request(task, latest, reply, window, output_limit);
+                if let Some(window) = window {
                     request.max_output_tokens = super::budget::cap_output(
-                        self.budget.window,
+                        window,
                         super::budget::measure(&request.messages),
-                        request.max_output_tokens,
+                        output_limit,
                     )?;
                 }
                 let started = std::time::Instant::now();

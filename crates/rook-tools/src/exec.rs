@@ -18,10 +18,15 @@ impl Tool for RunCommand {
         "run_command"
     }
 
+    fn advertisement(&self, lazy: bool) -> ToolSpec {
+        let spec = self.spec();
+        if lazy { spec.stub_with_constraints(&["output"]) } else { spec }
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_command".into(),
-            description: "Run a shell command in the workspace. Output is captured up to a cap \
+            description: "Run a workspace command. Output is captured up to a cap \
                           and the command is killed at the timeout."
                 .into(),
             parameters: json!({

@@ -3,6 +3,7 @@
 //! This checks the intent of the proposed last answer, not the truth of its
 //! claims. Goal verification remains a separate operation.
 
+use crate::context::estimate_tokens;
 use rook_llm::{Effort, Message, Request, Response, StopReason};
 use serde::Deserialize;
 
@@ -45,12 +46,40 @@ struct Verdict {
     action: Action,
 }
 
-pub(crate) fn request(task: &str, latest: &str, reply: &str) -> Request {
-    let quoted = serde_json::json!({"task": bounded(task), "latest_instruction": bounded(latest), "reply": bounded(reply)});
-    let mut request = Request::new(vec![Message::system(INSTRUCTION), Message::user(quoted.to_string())]);
-    // Reasoning providers share this allowance with their hidden reasoning.
-    // 512 repeatedly exhausted the budget before producing even the JSON verdict.
-    request.max_output_tokens = 4096;
+// Reasoning providers share this allowance with their hidden reasoning.
+// 512 repeatedly exhausted the budget before producing even the JSON verdict.
+pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
+
+pub(crate) fn request(
+    task: &str,
+    latest: &str,
+    reply: &str,
+    window: Option<usize>,
+    output_limit: u32,
+) -> Request {
+    const MAX_QUOTED_BYTES: usize = 8192;
+    const MIN_REPLY_BYTES: usize = 128;
+    let mut kept = reply.len().min(MAX_QUOTED_BYTES);
+    let mut quoted = serde_json::json!({
+        "task": bounded(task, MAX_QUOTED_BYTES),
+        "latest_instruction": bounded(latest, MAX_QUOTED_BYTES),
+        "reply": bounded(reply, kept)
+    });
+    let mut content = quoted.to_string();
+    if let Some(window) = window {
+        // Keep room for a verdict without allocating most of a small window to it.
+        let reserve = (window / 4).min(1024).min(output_limit as usize);
+        // Two messages with four tokens of framing each. Price the JSON after
+        // escaping, and leave the task and latest instruction intact.
+        let user_limit = (window - reserve).saturating_sub(estimate_tokens(INSTRUCTION) + 8);
+        while estimate_tokens(&content) > user_limit && kept > MIN_REPLY_BYTES {
+            kept = (kept / 2).max(MIN_REPLY_BYTES);
+            quoted["reply"] = serde_json::Value::String(bounded(reply, kept));
+            content = quoted.to_string();
+        }
+    }
+    let mut request = Request::new(vec![Message::system(INSTRUCTION), Message::user(content)]);
+    request.max_output_tokens = output_limit;
     request.effort = Some(Effort::Low);
     request
 }
@@ -71,13 +100,12 @@ pub(crate) fn verdict(response: &Response) -> Option<Action> {
 // Keep both the task and the end of a long answer without copying a whole
 // transcript into a second request. Bound on UTF-8 boundaries.
 #[allow(clippy::string_slice)] // Both offsets are checked UTF-8 boundaries.
-fn bounded(text: &str) -> String {
-    const HALF: usize = 4096;
-    if text.len() <= HALF * 2 {
+fn bounded(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
         return text.to_owned();
     }
-    let mut head = HALF;
-    let mut tail = text.len() - HALF;
+    let mut head = limit / 2;
+    let mut tail = text.len() - (limit - head);
     while !text.is_char_boundary(head) {
         head -= 1;
     }
@@ -94,7 +122,7 @@ mod tests {
     #[test]
     fn classification_keeps_the_ends_of_unicode_input_and_has_no_tools() {
         let long = format!("начало{}конец", "я🙂".repeat(10_000));
-        let request = request(&long, "New instruction: only give a plan", &long);
+        let request = request(&long, "New instruction: only give a plan", &long, None, MAX_OUTPUT_TOKENS);
         assert!(request.tools.is_empty());
         let quoted: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();
         for key in ["task", "reply"] {
@@ -104,6 +132,20 @@ mod tests {
             assert!(text.len() < 8300);
         }
         assert!(quoted["latest_instruction"].as_str().unwrap().contains("only give a plan"));
+    }
+
+    #[test]
+    fn reducing_a_long_quoted_reply_preserves_both_user_instructions() {
+        let reply = format!("Opening{}Ending", "я\n\\\"".repeat(2000));
+        let request = request("Initial task.", "Latest instruction.", &reply, Some(960), MAX_OUTPUT_TOKENS);
+        let input: usize = request.messages.iter().map(|message| estimate_tokens(&message.content) + 4).sum();
+        assert!(input <= 720);
+        let quoted: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();
+        assert_eq!(quoted["task"], "Initial task.");
+        assert_eq!(quoted["latest_instruction"], "Latest instruction.");
+        let excerpt = quoted["reply"].as_str().unwrap();
+        assert!(excerpt.starts_with("Opening") && excerpt.ends_with("Ending"));
+        assert!(excerpt.contains("[... omitted ...]"));
     }
 
     #[test]

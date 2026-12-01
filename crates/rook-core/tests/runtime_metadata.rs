@@ -1561,8 +1561,13 @@ async fn requests_after_tools_respect_a_reloaded_lm_studio_fallback() {
             compatible(),
             loaded(window),
         ];
+        let saved_reply = if steps > 1 {
+            format!("Saved final answer.\n{}\nREPLY_TAIL", "улика \"с цитатой\" \\\n".repeat(330))
+        } else {
+            "Saved final answer.".to_owned()
+        };
         if window > 128 {
-            replies.push(chat_stream("Saved final answer."));
+            replies.push(chat_stream(&saved_reply));
         }
         if steps > 1 {
             // The provider reloads again after sending its final text, just before classification.
@@ -1647,9 +1652,15 @@ metadata_api = 'lmstudio'
                         })
                         .sum();
                     assert_eq!(input + check["max_tokens"].as_u64().unwrap() as usize, 2048);
+                    assert!(check["max_tokens"].as_u64().unwrap() >= 512);
                     assert!(
                         check["messages"].to_string().contains("Read fixture.txt and report the contents.")
                     );
+                    let quoted: serde_json::Value =
+                        serde_json::from_str(check["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    let excerpt = quoted["reply"].as_str().unwrap();
+                    assert!(excerpt.starts_with("Saved final answer.") && excerpt.ends_with("REPLY_TAIL"));
+                    assert!(excerpt.contains("[... omitted ...]") && excerpt.len() < saved_reply.len());
                 }
                 assert_eq!(requests.len(), 6 + 3 * verdict);
                 assert_eq!(followup.get("tools").is_some(), steps > 1);
@@ -1658,7 +1669,10 @@ metadata_api = 'lmstudio'
                 assert!(messages.contains("RESULT_FROM_PRIOR_TOOL"), "{messages}");
                 let outcome = result.unwrap();
                 assert_eq!(outcome.tools_called, ["read_file"]);
-                assert_eq!(outcome.reply, "Saved final answer.");
+                assert_eq!(outcome.reply, saved_reply);
+                if steps > 1 {
+                    assert_eq!(outcome.stopped, "end_turn");
+                }
             } else {
                 assert_eq!(posts.len(), 1);
                 assert_eq!(requests.len(), 5);

@@ -64,11 +64,17 @@ impl<'a> AgentLoop<'a> {
             if checking && CHANGES_THINGS.contains(&spec.name.as_str()) {
                 return;
             }
-            specs.push(if lazy { spec.stub() } else { spec })
+            specs.push(if !lazy {
+                spec
+            } else if spec.name == DELEGATE {
+                spec.stub_with_constraints(&["tasks", "isolation"])
+            } else {
+                spec.stub()
+            });
         };
         push(ToolSpec {
             name: super::capabilities::TOOL.into(),
-            description: "Inspect session tool availability.".into(),
+            description: "List available tools.".into(),
             parameters: json!({"type":"object","properties":{
                 "query":{"type":"string","maxLength":129}
             }}),
@@ -136,7 +142,7 @@ impl<'a> AgentLoop<'a> {
         push(super::review::spec());
         push(ToolSpec {
             name: crate::results::READ_RESULT.into(),
-            description: "Page saved results or command output; omit result_id to list.".into(),
+            description: "Page saved results or output; omit result_id to list.".into(),
             parameters: json!({"type":"object", "properties":{
                 "include_images":{"type":"boolean", "description":"Restore this result’s images."}, "result_id":{"type":"integer"}, "session":{"type":"string", "description":"Optional direct child session."}, "offset":{"type":"integer"},
                 "limit":{"type":"integer"}, "source":{"type":"string","enum":["result","output"]}
@@ -144,7 +150,7 @@ impl<'a> AgentLoop<'a> {
         });
         push(ToolSpec {
             name: crate::session_recall::TOOL.into(),
-            description: "Find past chats by query, or read session/around without query.".into(),
+            description: "Search chats or read session/around.".into(),
             parameters: json!({"type":"object", "properties":{
                 "query":{"type":"string"}, "session":{"type":"string"},
                 "around":{"type":"integer","description":"Hit's seq."}, "cursor":{"type":"string"}
@@ -195,7 +201,7 @@ impl<'a> AgentLoop<'a> {
         });
         push(ToolSpec {
             name: LOAD_SKILL.into(),
-            description: "Load a skill or one of its bundled resources.".into(),
+            description: "Load a skill or bundled resource.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "name": { "type": "string" }, "resource": {"type":"object", "properties":{"path":{"type":"string"}, "identity":{"type":"string"}, "offset":{"type":"integer","minimum":0}, "limit":{"type":"integer","maximum":16384}}, "required":["path","identity"], "additionalProperties":false} },
@@ -215,7 +221,7 @@ impl<'a> AgentLoop<'a> {
         });
         push(ToolSpec {
             name: WRITE_SKILL.into(),
-            description: "Save a repeatable procedure. Use for hard-won lessons; requires scopes it.".into(),
+            description: "Save a reusable skill. Use for hard-won lessons; requires scopes it.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -411,7 +417,7 @@ impl<'a> AgentLoop<'a> {
             push(ToolSpec {
                 name: DELEGATE.into(),
                 description:
-                    "Delegate independent work by listing one or more assignments in tasks. Use fresh child context for searches or verification.".into(),
+                    "Delegate independent tasks. Use fresh child context for searches or verification.".into(),
                 parameters: delegate_args,
             });
             // Only where there is more to ask for.
