@@ -336,20 +336,28 @@ fn use_credit_limit(error: &LlmError, request: &mut Request, retried: &mut bool)
 /// A refusal can point to the output field without stating a usable numeric
 /// limit. This is the fallback when the precise formats are absent.
 fn names_the_output(error: &LlmError) -> bool {
-    let LlmError::Status { status, body, .. } = error else { return false };
-    let said = body.to_ascii_lowercase();
-    *status == 400
+    let LlmError::Status { status: 400 | 422, body, .. } = error else { return false };
+    let Some(message) = provider_message(body) else { return false };
+    let Some((field, tail)) =
+        message.trim_start_matches(['\'', '"', '`']).split_once([' ', '\'', '"', '`', ':'])
+    else {
+        return false;
+    };
+    let tail = tail.trim_start_matches([' ', '\'', '"', '`', ':']);
+    matches!(
+        field,
+        "max_tokens" | "max_completion_tokens" | "max_output_tokens" | "maxtokens" | "maxoutputtokens"
+    ) && [
+        "is too large",
+        "is too high",
+        "exceeds the model output limit",
+        "exceeds the limit",
+        "must be at most ",
+        "must be less than or equal to ",
+    ]
+    .iter()
+    .any(|prefix| tail.starts_with(prefix))
         && !names_the_context(error)
-        && [
-            "max_tokens",
-            "max_completion_tokens",
-            "max_output_tokens",
-            "maxtokens",
-            "maxoutputtokens",
-            "max output",
-        ]
-        .iter()
-        .any(|w| said.contains(w))
 }
 
 #[derive(Clone, Copy)]
@@ -416,7 +424,13 @@ fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit
     let LlmError::Status { status: 400 | 422, body, .. } = error else { return None };
     let message = provider_message(body)?;
     if let Some((sent, tail)) = message.strip_prefix("max_tokens: ").and_then(|s| s.split_once(" > ")) {
-        let (limit, _) = tail.split_once(", which is the maximum allowed number of output tokens")?;
+        let (limit, scope) = tail.split_once(", which is ")?;
+        let scope = scope.trim_end_matches('.');
+        if !matches!(scope, "the maximum for this model" | "the maximum allowed number of output tokens")
+            && !scope.starts_with("the maximum allowed number of output tokens for ")
+        {
+            return None;
+        }
         let limit = limit.parse::<u32>().ok()?;
         return (sent.parse::<u32>().ok()? == requested && (1..requested).contains(&limit))
             .then_some(OutputLimit::ForModel(limit));
@@ -442,6 +456,7 @@ struct RequestRecovery {
     credit: bool,
     output_for_request: bool,
     output_for_model: bool,
+    guessed_output: bool,
     earlier: Vec<String>,
 }
 
@@ -516,16 +531,14 @@ impl Retrying {
         request
     }
 
-    /// Whether this refusal is one to answer by asking for less and trying
-    /// again. Halved rather than set to a guess: the endpoint says the number
-    /// is too big and not what would fit, and halving finds a number that does
-    /// in a few tries without a table of models to keep current.
-    fn ask_for_less_output(&self, error: &LlmError, request: &mut Request) -> bool {
-        if request.max_output_tokens <= LEAST_OUTPUT || !names_the_output(error) {
+    /// Try a smaller output budget once when the refusal gives no usable limit.
+    fn ask_for_less_output(&self, error: &LlmError, request: &mut Request, tried: &mut bool) -> bool {
+        if *tried || request.max_output_tokens <= LEAST_OUTPUT || !names_the_output(error) {
             return false;
         }
+        *tried = true;
         let smaller = (request.max_output_tokens / 2).max(LEAST_OUTPUT);
-        self.reduce_output(error, request, OutputLimit::ForModel(smaller));
+        self.reduce_output(error, request, OutputLimit::ForRequest(smaller));
         true
     }
 
@@ -573,7 +586,7 @@ impl Retrying {
             return true;
         }
         self.drop_the_effort(error, request, effort)
-            || self.ask_for_less_output(error, request)
+            || self.ask_for_less_output(error, request, &mut recovery.guessed_output)
             || use_credit_limit(error, request, &mut recovery.credit)
     }
 

@@ -268,7 +268,7 @@ async fn recording(
     refusals: Vec<(&'static str, impl Into<String>)>,
 ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     let refusals: Vec<_> = refusals.into_iter().map(|(status, body)| (status, body.into())).collect();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -276,11 +276,21 @@ async fn recording(
     let kept = sent.clone();
 
     tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut scratch = vec![0u8; 16 << 10];
-            let read = socket.read(&mut scratch).await.unwrap_or(0);
-            let whole = String::from_utf8_lossy(&scratch[..read]).into_owned();
-            let body = whole.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = BufReader::new(socket);
+            let mut length = 0;
+            let mut line = String::new();
+            while socket.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            let body = String::from_utf8(body).unwrap();
             let n = {
                 let mut kept = kept.lock().unwrap();
                 kept.push(body);
@@ -358,12 +368,8 @@ async fn an_endpoint_that_refused_the_effort_is_not_asked_with_it_again() {
     assert!(!sent[2].contains("reasoning_effort"), "the later turn pays nothing for it: {}", sent[2]);
 }
 
-/// Asking for the room the window leaves is the default, and an endpoint with
-/// a ceiling of its own refuses it. What that ceiling is appears in no API and
-/// differs per model, so it is learned from the refusal: asked for half, and
-/// remembered, rather than guessed from a name or kept in a table.
 #[tokio::test]
-async fn a_reply_too_large_for_the_endpoint_is_asked_for_smaller() {
+async fn an_explicit_model_ceiling_is_used_and_remembered() {
     let (url, sent) = recording(vec![(
         "400 Bad Request",
         r#"{"error":{"message":"max_tokens: 20000 > 8192, which is the maximum for this model"}}"#,
@@ -377,11 +383,38 @@ async fn a_reply_too_large_for_the_endpoint_is_asked_for_smaller() {
     provider.complete(asking).await.expect("and so does the next turn");
 
     let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 3, "the refusal, its retry, and a later turn: {}", sent.len());
-    assert!(sent[0].contains("20000"), "the precondition: it asked for the room it had");
-    assert!(sent[1].contains("10000"), "halved, because the endpoint said too big and not what fits");
-    // One refusal per process: a later turn pays nothing to find out again.
-    assert!(!sent[2].contains("20000"), "the ceiling is remembered: {}", sent[2]);
+    assert_eq!(sent.len(), 3);
+    for (raw, expected) in sent.iter().zip([20_000, 8192, 8192]) {
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["max_tokens"], expected);
+    }
+    assert_eq!(provider.model_output_limit(), Some(8192));
+}
+
+#[tokio::test]
+async fn other_output_parameter_errors_keep_the_original_refusal() {
+    for message in [
+        "Unsupported parameter: 'max_tokens' is not supported. Use 'max_completion_tokens' instead.",
+        "max_tokens must be at least 1.",
+        "min_tokens must be less than or equal to max_tokens=4096, got 8192.",
+    ] {
+        let body = serde_json::json!({"error":{"message":message}}).to_string();
+        let (url, sent) = recording(vec![("400 Bad Request", body.clone())]).await;
+        let refused = provider(url).complete(Request::new(Vec::new())).await.unwrap_err();
+        assert!(matches!(refused, LlmError::Status { status: 400, body: original, .. } if original == body));
+        assert_eq!(sent.lock().unwrap().len(), 1, "{message}");
+    }
+}
+
+#[tokio::test]
+async fn an_output_refusal_without_a_number_is_retried_once() {
+    let body = r#"{"error":{"message":"'max_tokens' is too large"}}"#;
+    let (url, sent) = recording(vec![("400 Bad Request", body); 2]).await;
+    let provider = provider(url);
+    let refused = provider.complete(Request::new(Vec::new())).await.unwrap_err();
+    assert!(matches!(refused, LlmError::Status { status: 400, body: original, .. } if original == body));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+    assert_eq!(provider.model_output_limit(), None);
 }
 
 /// A 400 about anything else is still a refusal that will not change, and one
@@ -643,7 +676,7 @@ async fn the_other_spelling_of_an_empty_wallet_is_not_waited_out_either() {
 }
 
 #[tokio::test]
-async fn reasoning_completion_limits_are_reduced_and_remembered_after_a_refusal() {
+async fn unmeasured_reasoning_completion_limits_only_reduce_the_refused_request() {
     let (url, sent) = recording(vec![(
         "400 Bad Request",
         r#"{"error":{"message":"max_completion_tokens exceeds the model output limit"}}"#,
@@ -656,13 +689,14 @@ async fn reasoning_completion_limits_are_reduced_and_remembered_after_a_refusal(
     provider.complete(request).await.unwrap();
     let sent = sent.lock().unwrap();
     assert_eq!(sent.len(), 3);
-    for (raw, expected) in sent.iter().zip([20_000, 10_000, 10_000]) {
+    for (raw, expected) in sent.iter().zip([20_000, 10_000, 20_000]) {
         let body: serde_json::Value = serde_json::from_str(raw).unwrap();
         assert_eq!(body["max_completion_tokens"], expected);
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
         assert_eq!(body["reasoning_effort"], "high", "only the output limit was refused");
     }
+    assert_eq!(provider.model_output_limit(), None);
 }
 
 #[tokio::test]
