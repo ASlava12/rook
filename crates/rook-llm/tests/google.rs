@@ -373,6 +373,7 @@ async fn a_tool_call_in_an_earlier_frame_does_not_override_max_tokens() {
     let url = serve_sse(&[
         r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}},"thoughtSignature":"unconfirmed"}]}}]}"#,
         r#"{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
+        r#"{"candidates":[{"finishReason":"STOP"}]}"#,
     ]).await;
     let mut stream = provider(url).stream(request).await.unwrap();
     let mut assembler = rook_llm::Assembler::default();
@@ -388,6 +389,52 @@ async fn a_tool_call_in_an_earlier_frame_does_not_override_max_tokens() {
         assert!(response.message.reasoning.is_empty());
         assert_eq!((response.usage.input_tokens, response.usage.output_tokens), (9, 3));
     }
+}
+
+#[tokio::test]
+async fn gemini_keeps_text_and_usage_when_max_tokens_interrupts_a_malformed_tool_call() {
+    use futures_util::StreamExt;
+
+    let request = Request::new(vec![Message::user("go")]);
+    let (url, _) = serve(
+        r#"{"candidates":[{"content":{"parts":[{"text":"visible "},{"functionCall":{"args":{}},"thoughtSignature":"partial"},{"text":"reply"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
+    )
+    .await;
+    let buffered = provider(url).complete_with_metadata(request.clone()).await.unwrap();
+    assert!(buffered.completion_confirmed && buffered.usage_reported);
+    let url = serve_sse(&[
+        r#"{"candidates":[{"content":{"parts":[{"text":"visible "},{"functionCall":{"args":{}},"thoughtSignature":"partial"}]}}]}"#,
+        r#"{"candidates":[{"content":{"parts":[{"text":"reply"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}}"#,
+    ])
+    .await;
+    let mut stream = provider(url).stream(request).await.unwrap();
+    let mut assembler = rook_llm::Assembler::default();
+    while let Some(delta) = stream.next().await {
+        let delta = delta.unwrap();
+        assert!(!matches!(delta, rook_llm::Delta::ToolCall(_) | rook_llm::Delta::ReasoningDone(_)));
+        assembler.push(delta).unwrap();
+    }
+    assert!(assembler.completion_confirmed() && assembler.usage_reported());
+    for response in [buffered.response, assembler.finish()] {
+        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+        assert_eq!(response.message.content, "visible reply");
+        assert!(response.message.tool_calls.is_empty() && response.message.reasoning.is_empty());
+        assert_eq!((response.usage.input_tokens, response.usage.output_tokens), (9, 3));
+    }
+}
+
+#[tokio::test]
+async fn gemini_rejects_a_malformed_tool_in_a_confirmed_batch_before_releasing_any_calls() {
+    use futures_util::StreamExt;
+
+    let request = Request::new(vec![Message::user("go")]);
+    let url = serve_sse(&[
+        r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"look","args":{}}},{"functionCall":{"args":{}}}]},"finishReason":"STOP"}]}"#,
+    ])
+    .await;
+    let mut stream = provider(url).stream(request).await.unwrap();
+    assert!(matches!(stream.next().await.unwrap(), Err(rook_llm::LlmError::Decode(_))));
+    assert!(stream.next().await.is_none());
 }
 
 #[tokio::test]

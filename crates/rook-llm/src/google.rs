@@ -24,6 +24,7 @@ mod schema;
 
 const MAX_FRAME_BYTES: usize = 8 << 20;
 const REPLAY: &str = "rook_google_parts_v1";
+const MAX_TOKENS: &str = "MAX_TOKENS";
 
 pub struct Config {
     pub base_url: String,
@@ -278,6 +279,9 @@ impl Provider for Google {
         let mut tool_calls = Vec::new();
         let parts = candidate.map(|candidate| candidate.content.parts).unwrap_or_default();
         for part in &parts {
+            if !stop_reason.allows_tool_calls() && has_call(part) {
+                continue;
+            }
             match Part::project(part, tool_calls.len())? {
                 Piece::Text(text) => content.push_str(&text),
                 Piece::Thought(_) => {}
@@ -346,7 +350,7 @@ impl Provider for Google {
             let mut input_reported = false;
             let mut output_reported = false;
             let mut finish = None;
-            let mut calls = Vec::new();
+            let mut call_count = 0;
             let mut parts = Vec::new();
 
             loop {
@@ -388,40 +392,43 @@ impl Provider for Google {
                         usage.cache_read_tokens = cached;
                     }
                     for candidate in wire.candidates {
-                        let called = !calls.is_empty() || candidate.content.parts.iter().any(has_call);
+                        let called = call_count > 0 || candidate.content.parts.iter().any(has_call);
                         if let Some((reason, retryable)) = invalid_finish(candidate.finish_reason.as_deref(), called) {
                             Err(LlmError::IncompleteResponse {
                                 provider: "google",
                                 reason,
                                 // A call in an earlier frame still prevents automatic replay.
-                                retryable: retryable && calls.is_empty(),
+                                retryable: retryable && call_count == 0,
                                 usage: (input_reported && output_reported).then(|| usage.clone()),
                             })?;
                         }
-                        if candidate.finish_reason.is_some() {
+                        if let Some(reason) = candidate.finish_reason {
                             if finish.is_none() { patience.progress(); }
-                            finish = candidate.finish_reason;
+                            if finish.as_deref() != Some(MAX_TOKENS) {
+                                finish = Some(reason);
+                            }
                         }
-                        // Gemini can send whole calls before the final candidate
-                        // reports a limit or refusal. Hold them until the end.
+                        // A call can be incomplete until the finish reason arrives.
+                        // Keep its raw part, including any signature, for validation then.
                         for part in candidate.content.parts {
-                            match Part::project(&part, calls.len())? {
-                                Piece::Text(text) if !text.is_empty() => {
-                                    yield Delta::Text(text);
-                                    patience.progress();
+                            if has_call(&part) {
+                                if call_count >= crate::stream::MAX_TOOL_CALLS {
+                                    Err(LlmError::Decode("Gemini stream exceeded the tool call limit".into()))?;
                                 }
-                                Piece::Thought(text) if !text.is_empty() => {
-                                    yield Delta::Reasoning(text);
-                                    patience.progress();
-                                }
-                                Piece::Call(call) => {
-                                    if calls.len() >= crate::stream::MAX_TOOL_CALLS {
-                                        Err(LlmError::Decode("Gemini stream exceeded the tool call limit".into()))?;
+                                call_count += 1;
+                                patience.progress();
+                            } else {
+                                match Part::project(&part, 0)? {
+                                    Piece::Text(text) if !text.is_empty() => {
+                                        yield Delta::Text(text);
+                                        patience.progress();
                                     }
-                                    calls.push(call);
-                                    patience.progress();
+                                    Piece::Thought(text) if !text.is_empty() => {
+                                        yield Delta::Reasoning(text);
+                                        patience.progress();
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
                             retain_part(&mut parts, part);
                         }
@@ -430,13 +437,21 @@ impl Provider for Google {
             }
 
             if let Some(error) = frames.trailing_error() { Err(error)?; }
-            let stop_reason = stop_reason(finish.as_deref(), !calls.is_empty());
-            if finish.is_some() && stop_reason.allows_tool_calls() {
-                if let Some(state) = replay_block(parts, scope) {
-                    yield Delta::ReasoningDone(state);
+            let stop_reason = stop_reason(finish.as_deref(), call_count > 0);
+            if stop_reason.allows_tool_calls() {
+                let mut calls = Vec::with_capacity(call_count);
+                for part in parts.iter().filter(|part| has_call(part)) {
+                    if let Piece::Call(call) = Part::project(part, calls.len())? {
+                        calls.push(call);
+                    }
                 }
-                for call in calls {
-                    yield Delta::ToolCall(call);
+                if finish.is_some() {
+                    if let Some(state) = replay_block(parts, scope) {
+                        yield Delta::ReasoningDone(state);
+                    }
+                    for call in calls {
+                        yield Delta::ToolCall(call);
+                    }
                 }
             }
             yield Delta::ResponseMetadata { usage_reported: input_reported && output_reported, completion_confirmed: finish.is_some() };
@@ -454,7 +469,7 @@ impl Provider for Google {
 fn stop_reason(raw: Option<&str>, called_tools: bool) -> StopReason {
     let reason = match raw {
         raw if refused(raw) => StopReason::Refusal,
-        Some("MAX_TOKENS") => StopReason::MaxTokens,
+        Some(MAX_TOKENS) => StopReason::MaxTokens,
         Some("STOP") => StopReason::EndTurn,
         _ => StopReason::Other,
     };
