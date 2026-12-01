@@ -46,9 +46,10 @@ fn openai(url: String) -> rook_llm::openai::OpenAiCompatible {
 #[tokio::test]
 async fn compatible_metadata_distinguishes_no_from_unknown() {
     let (url, task) = serve(vec![response(r#"{"data":[
-        {"id":"known","context_length":65536,"supported_parameters":["tools","reasoning"],"architecture":{"input_modalities":["text","image"]}},
-        {"id":"text","supported_parameters":[],"architecture":{"input_modalities":["text"]}},
-        {"id":"unknown"}
+        {"id":"known","context_length":65536,"max_output_tokens":4096,"max_completion_tokens":3072,"supported_parameters":["tools","reasoning"],"architecture":{"input_modalities":["text","image"]}},
+        {"id":"text","max_output_tokens":0,"max_completion_tokens":4294967296,"supported_parameters":[],"architecture":{"input_modalities":["text"]}},
+        {"id":"unknown"},
+        {"id":"routed","top_provider":{"max_completion_tokens":513}}
     ]}"#)]).await;
     let models = openai(url).models().await.unwrap();
     assert_eq!(models[0].context_window, Some(65536));
@@ -62,15 +63,20 @@ async fn compatible_metadata_distinguishes_no_from_unknown() {
         "absence of an effort parameter is not absence of reasoning"
     );
     assert_eq!(models[2].capabilities, ModelCapabilities::default());
+    let rows = serde_json::to_value(models).unwrap();
+    assert_eq!(rows[0]["max_output_tokens"], 3072);
+    assert!(rows[1].get("max_output_tokens").is_none());
+    assert!(rows[2].get("max_output_tokens").is_none());
+    assert_eq!(rows[3]["max_output_tokens"], 513);
     task.await.unwrap();
 }
 
 #[tokio::test]
 async fn anthropic_reports_capabilities_and_only_advertised_effort_levels() {
     let (url, task) = serve(vec![response(r#"{"data":[
-        {"id":"claude-current","max_input_tokens":200000,"capabilities":{"image_input":{"supported":true},"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"max":{"supported":true},"xhigh":{"supported":false}}}},
-        {"id":"no-effort","capabilities":{"effort":{"supported":false},"image_input":{"supported":false}}},
-        {"id":"unknown","capabilities":null}
+        {"id":"claude-current","max_input_tokens":200000,"max_tokens":8890,"capabilities":{"image_input":{"supported":true},"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"max":{"supported":true},"xhigh":{"supported":false}}}},
+        {"id":"no-effort","max_tokens":-1,"capabilities":{"effort":{"supported":false},"image_input":{"supported":false}}},
+        {"id":"unknown","max_tokens":null,"capabilities":null}
     ]}"#)]).await;
     let provider = rook_llm::anthropic::Anthropic::new(
         "test",
@@ -88,6 +94,10 @@ async fn anthropic_reports_capabilities_and_only_advertised_effort_levels() {
     assert_eq!(models[1].capabilities.effort_levels, Some(vec![]));
     assert_eq!(models[1].capabilities.image_input, Some(false));
     assert_eq!(models[2].capabilities, ModelCapabilities::default());
+    let rows = serde_json::to_value(models).unwrap();
+    assert_eq!(rows[0]["max_output_tokens"], 8890);
+    assert!(rows[1].get("max_output_tokens").is_none());
+    assert!(rows[2].get("max_output_tokens").is_none());
     assert!(task.await.unwrap()[0].to_ascii_lowercase().contains("x-api-key: test-key"));
 }
 
@@ -95,8 +105,8 @@ async fn anthropic_reports_capabilities_and_only_advertised_effort_levels() {
 async fn google_reports_explicit_thinking_support_without_guessing_for_older_servers() {
     let (url, task) = serve(vec![response(
         r#"{"models":[
-        {"name":"models/gemini-known","inputTokenLimit":1000000,"thinking":true},
-        {"name":"models/plain","thinking":false},
+        {"name":"models/gemini-known","inputTokenLimit":1000000,"outputTokenLimit":1600,"thinking":true},
+        {"name":"models/plain","outputTokenLimit":"4000","thinking":false},
         {"name":"models/unknown"}
     ]}"#,
     )])
@@ -113,6 +123,10 @@ async fn google_reports_explicit_thinking_support_without_guessing_for_older_ser
     assert_eq!(models[0].capabilities.reasoning, Some(true));
     assert_eq!(models[1].capabilities.reasoning, Some(false));
     assert_eq!(models[2].capabilities.reasoning, None);
+    let rows = serde_json::to_value(models).unwrap();
+    assert_eq!(rows[0]["max_output_tokens"], 1600);
+    assert!(rows[1].get("max_output_tokens").is_none());
+    assert!(rows[2].get("max_output_tokens").is_none());
     task.await.unwrap();
 }
 

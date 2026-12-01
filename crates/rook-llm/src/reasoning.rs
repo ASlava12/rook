@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Output tokens to reserve alongside a Google thinking budget when possible.
+pub const GOOGLE_VISIBLE_OUTPUT_RESERVE: u32 = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Control {
@@ -126,7 +129,7 @@ impl Override {
     pub fn parameter_for_output(&self, effort: Effort, output: u32) -> Option<(&'static str, Value)> {
         let (name, mut value) = self.parameter(effort)?;
         if self.control == Some(Control::GoogleBudget) {
-            value = json!(value.as_u64()?.min(output.saturating_sub(128) as u64));
+            value = json!(value.as_u64()?.min(output.saturating_sub(GOOGLE_VISIBLE_OUTPUT_RESERVE) as u64));
         }
         Some((name, value))
     }

@@ -165,6 +165,7 @@ async fn discover_observed(
                     .and_then(|m| m.context_window)
                     .or(config.agent.context_window),
                 max_context_window: None,
+                max_output_tokens: None,
                 loaded: None,
                 quantization: None,
                 capabilities: Default::default(),
@@ -375,6 +376,7 @@ mod tests {
             owned_by: None,
             context_window: None,
             max_context_window: None,
+            max_output_tokens: None,
             loaded: None,
             quantization: None,
             capabilities: Default::default(),

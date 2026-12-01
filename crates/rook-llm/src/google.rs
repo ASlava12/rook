@@ -160,20 +160,15 @@ impl Provider for Google {
     }
 
     fn takes_effort(&self) -> bool {
-        thinking_parameter(&self.model, crate::Effort::High).is_some()
+        thinking_parameter(&self.model, crate::Effort::High, None).is_some()
     }
 
     fn effort_use(&self, effort: crate::Effort) -> crate::EffortUse {
-        match thinking_parameter(&self.model, effort) {
-            Some(("thinkingLevel", value)) => crate::EffortUse::parameter(
-                "generationConfig.thinkingConfig.thinkingLevel",
-                value.as_str().unwrap_or_default(),
-            ),
-            Some((_, value)) => {
-                crate::EffortUse::parameter("generationConfig.thinkingConfig.thinkingBudget", value)
-            }
-            None => crate::EffortUse::Omitted { reason: "no effort mapping for this model" },
-        }
+        thinking_effort_use(thinking_parameter(&self.model, effort, None))
+    }
+
+    fn effort_use_at_output_limit(&self, effort: crate::Effort, output: u32) -> crate::EffortUse {
+        thinking_effort_use(thinking_parameter(&self.model, effort, Some(output)))
     }
 
     async fn models(&self) -> Result<Vec<ModelInfo>> {
@@ -189,6 +184,12 @@ impl Provider for Google {
             display_name: Option<String>,
             #[serde(default, rename = "inputTokenLimit")]
             input_token_limit: Option<usize>,
+            #[serde(
+                default,
+                rename = "outputTokenLimit",
+                deserialize_with = "crate::catalog::deserialize_output_limit"
+            )]
+            output_token_limit: Option<u32>,
             #[serde(default)]
             thinking: Option<bool>,
         }
@@ -219,6 +220,7 @@ impl Provider for Google {
                 owned_by: e.display_name,
                 context_window: e.input_token_limit,
                 max_context_window: None,
+                max_output_tokens: e.output_token_limit,
                 loaded: None,
                 quantization: None,
                 capabilities: crate::ModelCapabilities { reasoning: e.thinking, ..Default::default() },
@@ -565,8 +567,8 @@ fn wire_request(model: &str, request: &Request) -> Value {
     }
     // Only when the caller asked: a model without a thinking budget rejects the
     // field outright, and most requests do not set an effort.
-    if let Some((name, value)) =
-        crate::reasoning::effort(request).and_then(|effort| thinking_parameter(model, effort))
+    if let Some((name, value)) = crate::reasoning::effort(request)
+        .and_then(|effort| thinking_parameter(model, effort, Some(request.max_output_tokens)))
     {
         body["generationConfig"]["thinkingConfig"] = json!({ name: value });
     }
@@ -588,7 +590,11 @@ fn wire_request(model: &str, request: &Request) -> Value {
 
 /// GenerateContent uses budgets for 2.5 and levels for 3.x. This is not
 /// the Interactions API, whose 2.5 examples also use levels.
-fn thinking_parameter(model: &str, effort: crate::Effort) -> Option<(&'static str, Value)> {
+fn thinking_parameter(
+    model: &str,
+    effort: crate::Effort,
+    output: Option<u32>,
+) -> Option<(&'static str, Value)> {
     use crate::Effort::*;
     use crate::effort::model_family;
     let model = model.strip_prefix("models/").unwrap_or(model);
@@ -621,14 +627,47 @@ fn thinking_parameter(model: &str, effort: crate::Effort) -> Option<(&'static st
         && !model.contains("image")
         && !model.contains("tts")
     {
-        return Some(("thinkingBudget", json!(thinking_budget(model, effort))));
+        let mut budget = thinking_budget(model, effort);
+        if let Some(output) = output {
+            let minimum = if model_family(model, "gemini-2.5-flash-lite") {
+                512
+            } else if model_family(model, "gemini-2.5-pro") {
+                128
+            } else {
+                1
+            };
+            if output <= minimum {
+                // Flash can disable thinking. Other models can use the server
+                // default when no explicit budget fits alongside an answer.
+                return (output > 0 && model_family(model, "gemini-2.5-flash"))
+                    .then(|| ("thinkingBudget", json!(0)));
+            }
+            budget = budget
+                .min(output.saturating_sub(crate::reasoning::GOOGLE_VISIBLE_OUTPUT_RESERVE).max(minimum));
+        }
+        return Some(("thinkingBudget", json!(budget)));
     }
     None
 }
 
+fn thinking_effort_use(parameter: Option<(&'static str, Value)>) -> crate::EffortUse {
+    match parameter {
+        Some(("thinkingLevel", value)) => crate::EffortUse::parameter(
+            "generationConfig.thinkingConfig.thinkingLevel",
+            value.as_str().unwrap_or_default(),
+        ),
+        Some((_, value)) => {
+            crate::EffortUse::parameter("generationConfig.thinkingConfig.thinkingBudget", value)
+        }
+        None => {
+            crate::EffortUse::Omitted { reason: "no effort mapping fits this model and output allocation" }
+        }
+    }
+}
+
 /// Explicit upper levels use the model limit rather than switching back to
 /// dynamic thinking (`-1`), which could spend less than the selected high level.
-fn thinking_budget(model: &str, effort: crate::Effort) -> i32 {
+fn thinking_budget(model: &str, effort: crate::Effort) -> u32 {
     use crate::Effort::*;
     match effort {
         Low => 1_024,

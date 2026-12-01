@@ -484,6 +484,7 @@ mod tests {
             owned_by: None,
             context_window: Some(262_144),
             max_context_window: None,
+            max_output_tokens: None,
             loaded: None,
             quantization: None,
             capabilities: Default::default(),

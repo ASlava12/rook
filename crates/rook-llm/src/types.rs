@@ -444,6 +444,13 @@ pub struct ModelInfo {
     /// Architectural maximum, distinct from a local instance's active window.
     #[serde(default)]
     pub max_context_window: Option<usize>,
+    /// Advertised generation limit, independent of the context window.
+    #[serde(
+        default,
+        deserialize_with = "crate::catalog::deserialize_output_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_output_tokens: Option<u32>,
     /// Whether the endpoint has it in memory, where it says.
     ///
     /// The difference between a model that answers in a second and one that

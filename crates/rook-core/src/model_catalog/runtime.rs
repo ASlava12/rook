@@ -165,7 +165,11 @@ impl Observed {
         if request.effort.is_some()
             && let Some(overrides) = &self.reasoning_override
             && overrides.control == Some(rook_llm::reasoning::Control::GoogleBudget)
-            && overrides.budget_min.unwrap_or(512).saturating_add(128) > request.max_output_tokens
+            && overrides
+                .budget_min
+                .unwrap_or(512)
+                .saturating_add(rook_llm::reasoning::GOOGLE_VISIBLE_OUTPUT_RESERVE)
+                > request.max_output_tokens
         {
             return Err(LlmError::Other(
                 "configured thinking budget leaves no visible output room in this request".into(),
@@ -191,6 +195,13 @@ impl Provider for Observed {
     }
     fn context_window(&self) -> usize {
         self.inner.context_window()
+    }
+    fn model_output_limit(&self) -> Option<u32> {
+        [self.inner.model_output_limit(), self.observed.as_ref().and_then(|model| model.max_output_tokens)]
+            .into_iter()
+            .flatten()
+            .filter(|limit| *limit != 0)
+            .min()
     }
     fn context_key(&self) -> Option<[u8; 32]> {
         self.inner.context_key()
@@ -232,11 +243,16 @@ impl Provider for Observed {
         }
     }
     fn effort_use_for(&self, effort: Effort, request: &Request) -> EffortUse {
+        self.effort_use_at_output_limit(effort, request.max_output_tokens)
+    }
+
+    fn effort_use_at_output_limit(&self, effort: Effort, output: u32) -> EffortUse {
         match (self.selected_effort(effort), &self.reasoning_override) {
             (Some(level), Some(settings)) if settings.control.is_some() => {
-                settings.effort_use_for_output(level, request.max_output_tokens)
+                settings.effort_use_for_output(level, output)
             }
-            _ => self.effort_use(effort),
+            (Some(level), _) => self.inner.effort_use_at_output_limit(level, output),
+            (None, _) => self.effort_use(effort),
         }
     }
 

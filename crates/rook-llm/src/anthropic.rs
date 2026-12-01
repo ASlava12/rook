@@ -214,6 +214,8 @@ impl Provider for Anthropic {
             /// The context window; there is no `context_window` field.
             #[serde(default)]
             max_input_tokens: Option<usize>,
+            #[serde(default, deserialize_with = "crate::catalog::deserialize_output_limit")]
+            max_tokens: Option<u32>,
             #[serde(default)]
             capabilities: serde_json::Value,
         }
@@ -245,6 +247,7 @@ impl Provider for Anthropic {
                 context_window: e.max_input_tokens,
                 // A hosted model is neither loaded nor quantised from here.
                 max_context_window: None,
+                max_output_tokens: e.max_tokens,
                 loaded: None,
                 quantization: None,
                 capabilities: crate::ModelCapabilities::anthropic(&e.capabilities),

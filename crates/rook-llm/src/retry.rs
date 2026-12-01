@@ -327,8 +327,9 @@ impl Retrying {
         if self.effort_refused.load(std::sync::atomic::Ordering::Relaxed) {
             request.effort = None;
         }
-        let ceiling = self.output_ceiling.load(std::sync::atomic::Ordering::Relaxed);
-        if ceiling > 0 {
+        // Normalize before the leaf selects a thinking budget and before any
+        // output refusal is compared with the value this request sent.
+        if let Some(ceiling) = self.model_output_limit() {
             request.max_output_tokens = request.max_output_tokens.min(ceiling);
         }
         request
@@ -472,6 +473,11 @@ impl Provider for Retrying {
         self.inner.context_window()
     }
 
+    fn model_output_limit(&self) -> Option<u32> {
+        let learned = self.output_ceiling.load(std::sync::atomic::Ordering::Relaxed);
+        self.inner.model_output_limit().into_iter().chain([learned]).filter(|limit| *limit != 0).min()
+    }
+
     fn context_key(&self) -> Option<[u8; 32]> {
         self.inner.context_key()
     }
@@ -514,6 +520,14 @@ impl Provider for Retrying {
         } else {
             self.inner.effort_use(effort)
         }
+    }
+
+    fn effort_use_at_output_limit(&self, effort: crate::Effort, output: u32) -> crate::EffortUse {
+        if self.effort_refused.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.effort_use(effort);
+        }
+        let output = output.min(self.model_output_limit().unwrap_or(output));
+        self.inner.effort_use_at_output_limit(effort, output)
     }
 
     fn supports_streaming(&self) -> bool {

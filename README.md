@@ -1090,6 +1090,15 @@ are not used for generation, even when `--offline` can display an old observatio
 Normal provider construction performs no metadata network request. Runtime
 context discovery can populate the same cache for subsequent turns.
 
+`rook models --json` includes `max_output_tokens` where the catalog provides a
+positive generation limit. Rook applies the fresh limit on the physical route
+before it computes the thinking budget or sends the first request. The caller's
+smaller allowance still applies. Primary and fallback routes each use their
+own catalog observation, and a stricter ceiling reported during a refusal also
+applies for the lifetime of that provider instance. Gemini's native numeric
+thinking budgets fit the final output limit and reserve room for visible output
+when the model's minimum allows it.
+
 Routes in a fallback chain report context windows independently within one
 shared discovery deadline. Rook uses the smallest effective window, with each
 unresolved route contributing its configured or assumed limit. When the

@@ -727,6 +727,12 @@ pub trait Provider: Send + Sync {
     /// sent, rather than discovering the limit by being rejected.
     fn context_window(&self) -> usize;
 
+    /// Known generation ceiling of a single route, independent of input size.
+    /// Multi-route providers apply the answering route's ceiling at dispatch.
+    fn model_output_limit(&self) -> Option<u32> {
+        None
+    }
+
     /// Opaque identity of the actual endpoint, credential, model and window
     /// settings. None disables cross-turn learning for custom providers whose
     /// identity is unknown; a display name alone cannot identify a connection.
@@ -792,6 +798,11 @@ pub trait Provider: Send + Sync {
         EffortUse::Unknown
     }
 
+    /// Native effort mapping fitted to a specific generation budget.
+    fn effort_use_at_output_limit(&self, effort: Effort, _output: u32) -> EffortUse {
+        self.effort_use(effort)
+    }
+
     /// Accepted wire mapping for this attempt's actual output allocation.
     fn effort_use_for(&self, effort: Effort, request: &Request) -> EffortUse {
         if request.model_capabilities.reasoning == Some(false) {
@@ -803,7 +814,7 @@ pub trait Provider: Send + Sync {
             .as_ref()
             .filter(|settings| settings.control.is_some() || settings.supported == Some(false))
             .map(|settings| settings.effort_use_for_output(effort, request.max_output_tokens))
-            .unwrap_or_else(|| self.effort_use(effort))
+            .unwrap_or_else(|| self.effort_use_at_output_limit(effort, request.max_output_tokens))
     }
 
     async fn complete(&self, request: Request) -> Result<Response>;

@@ -191,6 +191,33 @@ async fn thinking_is_asked_for_only_when_an_effort_is() {
 }
 
 #[tokio::test]
+async fn thinking_budgets_respect_small_output_limits_and_model_minimums() {
+    for (model, limit, expected) in [
+        ("gemini-2.5-pro", 128, None),
+        ("gemini-2.5-pro", 180, Some(128)),
+        ("gemini-2.5-flash", 1, Some(0)),
+        ("gemini-2.5-flash-lite", 300, Some(0)),
+        ("gemini-2.5-flash-lite", 600, Some(512)),
+    ] {
+        let (url, sent_body) = serve(ANSWERED).await;
+        let config = Config::new(url, "test-key".into(), model);
+        let provider = Google::new("google/test", model, config).unwrap();
+        let mut request = Request::new(vec![Message::user("answer briefly")]);
+        request.effort = Some(rook_llm::Effort::High);
+        request.max_output_tokens = limit;
+        provider.complete(request).await.unwrap();
+        let body = sent(&sent_body.await.unwrap());
+        let config = &body["generationConfig"];
+        assert_eq!(config["maxOutputTokens"], limit);
+        assert_eq!(
+            config.pointer("/thinkingConfig/thinkingBudget").and_then(serde_json::Value::as_u64),
+            expected,
+            "{model} at {limit}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_listing_strips_the_prefix_every_name_carries() {
     let (url, _sent) = serve(
         r#"{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576}]}"#,

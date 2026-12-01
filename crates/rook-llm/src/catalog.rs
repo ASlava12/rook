@@ -69,6 +69,17 @@ impl CatalogLimits {
     }
 }
 
+pub(crate) fn output_token_limit(value: &serde_json::Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok().filter(|limit| *limit > 0)
+}
+
+pub(crate) fn deserialize_output_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error> {
+    // A bad optional limit must not make every entry in the catalog unusable.
+    serde_json::Value::deserialize(deserializer).map(|value| output_token_limit(&value))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelCapabilities {

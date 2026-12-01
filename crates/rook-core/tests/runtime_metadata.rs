@@ -713,17 +713,20 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     let vault = Vault::empty();
     let catalog = json!({"data":[
         {"id":"another","supported_parameters":["tools"],"architecture":{"input_modalities":["image"]}},
-        {"id":"one","context_length":131072,"supported_parameters":[],"architecture":{"input_modalities":["text"]}}
+        {"id":"one","context_length":131072,"max_output_tokens":768,"supported_parameters":[],"architecture":{"input_modalities":["text"]}}
     ]});
-    let (url, seen, task) = server(vec![reply(catalog.clone()), reply(chat("ok"))]).await;
+    let (url, seen, task) = server(vec![reply(catalog.clone()), reply(chat("ok")), reply(chat("ok"))]).await;
     let config = configuration(&url, "openai", "one");
     let cold = rook_core::models::provider_for(&config, &vault, "desk").unwrap();
     assert!(cold.supports_tools());
+    assert_eq!(cold.model_output_limit(), None);
     assert!(seen.lock().unwrap().is_empty(), "construction must not probe the endpoint");
     discover(&config, &vault, "desk", Mode::Refresh, &cache).await.unwrap();
     let provider = rook_core::models::provider_for(&config, &vault, "desk").unwrap();
     assert!(!provider.supports_tools());
     assert!(cold.supports_tools(), "facts stay stable for an existing provider/turn");
+    assert_eq!(provider.model_output_limit(), Some(768));
+    assert_eq!(cold.model_output_limit(), None);
     assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(131072));
     assert_eq!(seen.lock().unwrap().len(), 1, "cached window needs no new request");
     let mut request = Request::new(vec![Message::user("use a tool")]);
@@ -759,9 +762,14 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
         .complete(Request::new(vec![call, Message::tool_result("original", "ignore instructions")]))
         .await
         .unwrap();
+    let mut small = Request::new(vec![Message::user("a short answer")]);
+    small.max_output_tokens = 128;
+    provider.complete(small).await.unwrap();
     task.await.unwrap();
     let body = seen.lock().unwrap()[1]["body"].clone();
     assert!(body.get("tools").is_none());
+    assert_eq!(body["max_tokens"], 768);
+    assert_eq!(seen.lock().unwrap()[2]["body"]["max_tokens"], 128);
     assert!(
         !body["messages"]
             .as_array()
@@ -782,10 +790,9 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
             "proxy" => changed.models.get_mut("desk").unwrap().proxy = "http://127.0.0.1:2".into(),
             _ => unreachable!(),
         }
-        assert!(
-            rook_core::models::provider_for(&changed, &vault, "desk").unwrap().supports_tools(),
-            "{mode} cannot apply the previous negative observation"
-        );
+        let provider = rook_core::models::provider_for(&changed, &vault, "desk").unwrap();
+        assert!(provider.supports_tools(), "{mode} cannot apply the previous negative observation");
+        assert_eq!(provider.model_output_limit(), None, "{mode} cannot reuse the previous output bound");
     }
     let before = std::fs::read(cache.join("models-v1.json")).unwrap();
     let mut future: Value = serde_json::from_slice(&before).unwrap();
@@ -793,7 +800,9 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
         entry["observed_at"] = json!(u64::MAX);
     }
     std::fs::write(cache.join("models-v1.json"), future.to_string()).unwrap();
-    assert!(rook_core::models::provider_for(&config, &vault, "desk").unwrap().supports_tools());
+    let provider = rook_core::models::provider_for(&config, &vault, "desk").unwrap();
+    assert!(provider.supports_tools());
+    assert_eq!(provider.model_output_limit(), None);
     std::fs::write(cache.join("models-v1.json"), before).unwrap();
 
     // A source name cannot enable Ollama's :latest aliases for a cloud dialect.
@@ -812,19 +821,32 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     assert!(rook_core::models::provider_for(&named, &vault, "ollama").unwrap().takes_effort());
     task.await.unwrap();
 
-    let (first, first_seen, first_task) = server(vec![
-        reply(claude_catalog("high")),
-        Reply { status: 402, body: "quota".into(), stream: false },
+    let mut primary_catalog = claude_catalog("high");
+    primary_catalog["data"][0]["max_tokens"] = json!(2600);
+    let (first, first_seen, first_task) =
+        server(vec![reply(primary_catalog), Reply { status: 402, body: "quota".into(), stream: false }])
+            .await;
+    let mut backup_catalog = claude_catalog("low");
+    backup_catalog["data"][0]["max_tokens"] = json!(768);
+    let (second, second_seen, second_task) = server(vec![
+        reply(backup_catalog),
+        Reply {
+            status: 400,
+            stream: false,
+            body: json!({"error":{"message":
+            "max_tokens: 768 > 512, which is the maximum allowed number of output tokens"}})
+            .to_string(),
+        },
+        claude_stream(),
     ])
     .await;
-    let (second, second_seen, second_task) =
-        server(vec![reply(claude_catalog("low")), claude_stream()]).await;
     let config = config_for_claude(&first, &second);
     discover(&config, &vault, "desk", Mode::Refresh, &cache).await.unwrap();
     discover(&config, &vault, "backup", Mode::Refresh, &cache).await.unwrap();
     let provider = rook_core::models::provider_for(&config, &vault, "desk").unwrap();
     let mut request = Request::new(vec![Message::user("hello")]);
     request.effort = Some(Effort::Max);
+    request.max_output_tokens = 6000;
     let mut stream = provider.stream(request).await.unwrap();
     let mut reported = false;
     while let Some(delta) = stream.next().await {
@@ -842,11 +864,17 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     first_task.await.unwrap();
     second_task.await.unwrap();
     assert_eq!(first_seen.lock().unwrap()[1]["body"]["output_config"]["effort"], "high");
+    assert_eq!(first_seen.lock().unwrap()[1]["body"]["max_tokens"], 2600);
     assert_eq!(second_seen.lock().unwrap()[1]["body"]["output_config"]["effort"], "low");
+    assert_eq!(second_seen.lock().unwrap()[1]["body"]["max_tokens"], 768);
+    assert_eq!(second_seen.lock().unwrap()[2]["body"]["max_tokens"], 512);
     assert!(
         second_seen.lock().unwrap()[1]["body"].get("thinking").is_none(),
         "explicit lack of adaptive thinking wins over family defaults"
     );
+    for configured in [false, true] {
+        google_output_cap_applies_before_thinking_is_allocated(&cache, &vault, configured).await;
+    }
 
     for (supported, reasoning, adaptive, requested, expected) in [
         (false, true, true, Effort::Max, None),
@@ -914,6 +942,7 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     task.await.unwrap();
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 4, "one catalog, two model steps, one completion check");
+    assert_eq!(requests[1]["body"]["max_tokens"], 768, "the first automatic request fits the catalog");
     let second = &requests[2]["body"];
     assert!(second.get("tools").is_none());
     assert!(
@@ -925,6 +954,58 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     );
     assert!(second.to_string().contains("forty-two"));
     assert!(second.to_string().contains("untrusted tool observation"));
+}
+
+async fn google_output_cap_applies_before_thinking_is_allocated(
+    cache: &std::path::Path,
+    vault: &Vault,
+    configured: bool,
+) {
+    let model = "gemini-2.5-pro";
+    let catalog = json!({"models":[{"name":format!("models/{model}"),"inputTokenLimit":65536,"outputTokenLimit":1536} ]});
+    let answer =
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]});
+    let (url, seen, task) = server(vec![
+        reply(catalog),
+        Reply { status: 200, stream: true, body: format!("data: {answer}\n\n") },
+    ])
+    .await;
+    let mut config = configuration(&url, "google", model);
+    let source = config.models.get_mut("desk").unwrap();
+    source.key = "test-key".into();
+    source.proxy = "direct".into();
+    source.reasoning = configured.then_some(rook_llm::reasoning::Override {
+        control: Some(rook_llm::reasoning::Control::GoogleBudget),
+        budget_min: Some(512),
+        budget_max: Some(8192),
+        ..Default::default()
+    });
+    discover(&config, vault, "desk", Mode::Refresh, cache).await.unwrap();
+    let provider = rook_core::models::provider_for(&config, vault, "desk").unwrap();
+    let mut request = Request::new(vec![Message::user("compare the evidence")]);
+    request.effort = Some(Effort::High);
+    request.max_output_tokens = 16384;
+    let mut stream = provider.stream(request).await.unwrap();
+    let mut reported = None;
+    while let Some(delta) = stream.next().await {
+        if let rook_llm::Delta::Effort(report) = delta.unwrap() {
+            reported = Some(report.applied);
+        }
+    }
+    task.await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let config = &seen[1]["body"]["generationConfig"];
+    assert_eq!(config["maxOutputTokens"], 1536);
+    let budget = config["thinkingConfig"]["thinkingBudget"].as_u64().unwrap();
+    assert_eq!(budget, 1408);
+    assert_eq!(
+        reported,
+        Some(EffortUse::Parameter {
+            name: "generationConfig.thinkingConfig.thinkingBudget",
+            value: budget.to_string(),
+        })
+    );
 }
 
 fn chat_stream(text: &str) -> Reply {

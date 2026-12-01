@@ -134,7 +134,10 @@ async fn every_reported_effort_mapping_matches_the_bytes_the_dialect_sends() {
                 assert_eq!(value, "high");
             }
             if dialect == "google" && effort == Effort::Max {
-                assert_eq!(value, "32768");
+                assert_eq!(
+                    value.parse::<u64>().unwrap() + 128,
+                    seen[0]["generationConfig"]["maxOutputTokens"].as_u64().unwrap(),
+                );
             }
         }
     }
@@ -306,7 +309,9 @@ async fn model_specific_levels_and_reports_match_the_http_contract() {
             assert_eq!(provider.takes_effort(), !expected.is_empty(), "{model}");
             let preview = provider.effort_use(effort);
             let report = observed(provider.as_ref(), effort).await;
-            assert_eq!(report.applied, preview, "{model} {effort:?}");
+            let fitted =
+                provider.effort_use_at_output_limit(effort, Request::new(Vec::new()).max_output_tokens);
+            assert_eq!(report.applied, fitted, "{model} {effort:?}");
             let bodies = seen.lock().unwrap();
             assert_eq!(bodies.len(), 1, "{model}: no retry should be needed");
             let body = &bodies[0];
@@ -318,6 +323,15 @@ async fn model_specific_levels_and_reports_match_the_http_contract() {
                 continue;
             }
             let EffortUse::Parameter { name, value } = report.applied else { panic!("{model}") };
+            assert_eq!(preview, EffortUse::Parameter { name, value: expected.into() }, "{model} {effort:?}");
+            let expected = if dialect == "google"
+                && let Ok(budget) = expected.parse::<u64>()
+            {
+                let output = body["generationConfig"]["maxOutputTokens"].as_u64().unwrap();
+                budget.min(output - 128).to_string()
+            } else {
+                expected.to_owned()
+            };
             assert_eq!(value, expected, "{model} {effort:?}");
             let wire = body.pointer(&format!("/{}", name.replace('.', "/"))).unwrap();
             assert_eq!(

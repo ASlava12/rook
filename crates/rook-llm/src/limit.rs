@@ -124,6 +124,10 @@ impl Provider for Limited {
         self.inner.context_window()
     }
 
+    fn model_output_limit(&self) -> Option<u32> {
+        self.inner.model_output_limit()
+    }
+
     fn context_key(&self) -> Option<[u8; 32]> {
         self.inner.context_key()
     }
@@ -162,6 +166,10 @@ impl Provider for Limited {
 
     fn effort_use(&self, effort: crate::Effort) -> crate::EffortUse {
         self.inner.effort_use(effort)
+    }
+
+    fn effort_use_at_output_limit(&self, effort: crate::Effort, output: u32) -> crate::EffortUse {
+        self.inner.effort_use_at_output_limit(effort, output)
     }
 
     fn supports_streaming(&self) -> bool {
