@@ -2339,6 +2339,7 @@ fn as_event(progress: Progress<'_>, workspace: &std::path::Path) -> Option<ChatE
             Delta::Done { .. }
             | Delta::ReasoningDone(_)
             | Delta::Dispatch(_)
+            | Delta::IncompleteDetails(_)
             | Delta::ResponseMetadata { .. },
         ) => return None,
     })

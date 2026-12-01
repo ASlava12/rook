@@ -532,6 +532,95 @@ async fn sse_failover_retains_each_error_before_content_and_keeps_partial_respon
 }
 
 #[tokio::test]
+async fn unconfirmed_fallback_keeps_the_causes_of_the_previous_attempts() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    const KEY: &str = "fixture-diagnostic-secret";
+    let (primary_url, primary_seen, primary) = server(vec![Reply {
+        status: 200,
+        stream: true,
+        body: format!(
+            "event: error\ndata: {}\n\n",
+            json!({"error":{"message":format!("primary model failed to load ({KEY})")}})
+        ),
+    }])
+    .await;
+    let partial = json!({"choices":[{"index":0,"delta":{
+        "content":"Saved partial fallback reply.",
+        "tool_calls":[{"index":0,"id":"pending-write","type":"function","function":{
+            "name":"write_file","arguments":"{\"path\":\"incomplete.txt\",\"content\":\"unexpected\"}"
+        }}]
+    }}],"usage":{"prompt_tokens":11,"completion_tokens":7}});
+    let (backup_url, backup_seen, backup) = server(vec![
+        Reply {
+            status: 200,
+            stream: true,
+            body: "event: error\ndata: {\"error\":{\"status\":402,\"message\":\"can only afford 2048 tokens\"}}\n\n"
+                .into(),
+        },
+        Reply { status: 200, stream: true, body: format!("data: {partial}\n\n") },
+    ])
+    .await;
+    let primary_name = "incomplete-fallback-primary";
+    let backup_name = "incomplete-fallback-backup";
+    let mut config = configuration(&primary_url, "openai", "one");
+    let mut first = config.models.remove("desk").unwrap();
+    first.context_window = Some(32768);
+    first.key = KEY.into();
+    let mut reserve = first.clone();
+    reserve.url = backup_url;
+    config.models.insert(primary_name.into(), first);
+    config.models.insert(backup_name.into(), reserve);
+    config.agent.model = primary_name.into();
+    config.agent.fallbacks.main = Some(vec![backup_name.into()]);
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.one_script = false;
+    config.model_catalog.cache_enabled = false;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("unconfirmed fallback").unwrap();
+    let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), primary_name).unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        AgentLoop::new(&rook, provider.into(), session).run_with("Read fixture metadata.", |progress| {
+            assert!(!matches!(progress, Progress::Delta(rook_llm::Delta::IncompleteDetails(_))));
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap_err()
+    .to_string();
+    tokio::time::timeout(Duration::from_secs(5), primary).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), backup).await.unwrap().unwrap();
+    assert_eq!(primary_seen.lock().unwrap().len(), 1);
+    let requests = backup_seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["body"]["max_tokens"], 1984);
+    assert!(!workspace.path().join("incomplete.txt").exists());
+    let metadata = rook.store.get_session(session).unwrap().unwrap();
+    assert_eq!((metadata.tokens_in, metadata.tokens_out), (11, 7));
+    let history = rook.transcript(session, 0, 100, 4096).unwrap();
+    assert!(history.iter().any(|entry| entry.body.contains("Saved partial fallback reply.")));
+    assert!(!error.contains(KEY));
+    assert!(!history.iter().any(|entry| entry.label == "model incomplete" && entry.body.contains(KEY)));
+    for reason in
+        ["without confirmed completion", "primary model failed to load", "can only afford 2048 tokens"]
+    {
+        assert!(error.contains(reason), "missing {reason}: {error}");
+        assert!(history.iter().any(|entry| entry.label == "model incomplete" && entry.body.contains(reason)));
+    }
+}
+
+#[tokio::test]
 async fn a_catalog_timeout_keeps_the_loaded_window_on_the_actual_fallback_request() {
     use std::time::Duration;
 

@@ -991,6 +991,10 @@ impl<'a> AgentLoop<'a> {
         }
         drop(stream);
 
+        let unconfirmed = self.unconfirmed_reason(
+            &assembler,
+            "The side-question stream ended without confirmed completion. Its partial answer is saved in the transcript.",
+        );
         let mut completed = assembler.finish_with_metadata();
         let response = &completed.response;
         // A model that answers an aside with a tool call has nothing to say and
@@ -1041,10 +1045,8 @@ impl<'a> AgentLoop<'a> {
                 .label(if confirmed { "btw" } else { "btw incomplete" })
                 .usage(response.usage.input_tokens, response.usage.output_tokens),
         )?;
-        if !confirmed {
-            return Err(CoreError::Other(failure.unwrap_or_else(|| {
-                "side-question stream ended without confirmed completion; incomplete output is saved in the transcript".into()
-            })));
+        if let Some(reason) = failure.or(unconfirmed) {
+            return Err(CoreError::Other(reason));
         }
         on_delta(&Delta::Text(answer.clone()));
         Ok(answer)
@@ -1711,7 +1713,11 @@ impl<'a> AgentLoop<'a> {
                     .ok();
             }
             let dispatch = assembler.dispatch().cloned();
-            let route_complete = assembler.completion_confirmed();
+            let unconfirmed = self.unconfirmed_reason(
+                &assembler,
+                "The model stream ended without confirmed completion. Its partial text and reported usage were retained.",
+            );
+            let route_complete = unconfirmed.is_none();
             let route_usage_reported = assembler.usage_reported();
             let mut response = assembler.finish();
             // Read back either way. Without native tools the object is the
@@ -1817,10 +1823,9 @@ impl<'a> AgentLoop<'a> {
                 break;
             }
 
-            if !route_complete {
-                let note = "The model stream ended without confirmed completion. No tool calls from this response were executed; its partial text and reported usage were retained.";
-                self.rook.log(self.session, EventKind::Note, "model incomplete", note)?;
-                return Err(CoreError::Other(note.into()));
+            if let Some(note) = unconfirmed {
+                self.rook.log(self.session, EventKind::Note, "model incomplete", &note)?;
+                return Err(CoreError::Other(note));
             }
 
             // What goes back to the model at the next step, thinking and all.
@@ -2341,6 +2346,10 @@ impl<'a> AgentLoop<'a> {
                     &mut on_progress,
                 )
                 .await?;
+            let unconfirmed = self.unconfirmed_reason(
+                &assembler,
+                "The final-answer stream ended without confirmed completion. Its partial text and reported usage were retained.",
+            );
             let completed = assembler.finish_with_metadata();
             let response = &completed.response;
             outcome.input_tokens += response.usage.input_tokens;
@@ -2371,10 +2380,9 @@ impl<'a> AgentLoop<'a> {
                 started,
             )
             .record(self.rook, self.session, carrier)?;
-            if !completed.completion_confirmed {
-                let note = "The final-answer stream ended without confirmed completion. Its partial text and reported usage were retained; no output artifact was written from that response.";
-                self.rook.log(self.session, EventKind::Note, "model incomplete", note)?;
-                return Err(CoreError::Other(note.into()));
+            if let Some(note) = unconfirmed {
+                self.rook.log(self.session, EventKind::Note, "model incomplete", &note)?;
+                return Err(CoreError::Other(note));
             }
             if !response.message.content.is_empty() {
                 outcome.reply = completed.response.message.content;

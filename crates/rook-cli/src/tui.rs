@@ -4902,6 +4902,7 @@ impl App {
                             Delta::Done { .. }
                             | Delta::ReasoningDone(_)
                             | Delta::Dispatch(_)
+                            | Delta::IncompleteDetails(_)
                             | Delta::ResponseMetadata { .. },
                         ) => return,
                     };

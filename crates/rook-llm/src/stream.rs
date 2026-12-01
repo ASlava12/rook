@@ -5,6 +5,7 @@ use futures_util::Stream;
 use crate::{Message, Response, Result, StopReason, ToolCall, Usage};
 
 pub(crate) const MAX_TOOL_CALLS: usize = 256;
+const MAX_FAILURE_BATCH_BYTES: usize = 8192;
 
 /// One piece of a response as it arrives.
 ///
@@ -22,6 +23,8 @@ pub enum Delta {
         usage_reported: bool,
         completion_confirmed: bool,
     },
+    /// Earlier failures associated with an unconfirmed ending. Diagnostics may contain secrets.
+    IncompleteDetails(String),
     Text(String),
     Reasoning(String),
     /// A whole block of reasoning, as the provider will want it back. Text for
@@ -37,6 +40,49 @@ pub enum Delta {
 
 pub type ResponseStream = Pin<Box<dyn Stream<Item = Result<Delta>> + Send>>;
 
+#[derive(Default)]
+pub(crate) struct StreamCompletion {
+    done: bool,
+    confirmed: Option<bool>,
+}
+
+impl StreamCompletion {
+    pub(crate) fn observe(&mut self, delta: &Delta) {
+        match delta {
+            Delta::ResponseMetadata { completion_confirmed, .. } => {
+                self.confirmed = Some(*completion_confirmed)
+            }
+            Delta::Done { .. } => self.done = true,
+            _ => {}
+        }
+    }
+
+    pub(crate) fn confirmed(&self) -> bool {
+        // Legacy/custom Done retains its contract; native adapters distinguish EOF.
+        self.done && self.confirmed.unwrap_or(true)
+    }
+}
+
+pub(crate) fn incomplete_details(heading: &str, earlier: &[String]) -> Delta {
+    const INDENT: &str = "\n  ";
+    const OMITTED: &str = "\n  Some earlier failures exceeded the diagnostic size limit.";
+    let mut details = heading.to_owned();
+    let mut omitted = false;
+    for reason in earlier {
+        // Keep complete entries so a credential can still be masked downstream.
+        if details.len() + INDENT.len() + reason.len() + OMITTED.len() <= MAX_FAILURE_BATCH_BYTES {
+            details.push_str(INDENT);
+            details.push_str(reason);
+        } else {
+            omitted = true;
+        }
+    }
+    if omitted {
+        details.push_str(OMITTED);
+    }
+    Delta::IncompleteDetails(details)
+}
+
 /// Reassembles a [`ResponseStream`] into the same [`Response`] a non-streaming
 /// call would have produced, so a caller that does not care about deltas does
 /// not have to handle them.
@@ -50,14 +96,15 @@ pub struct Assembler {
     finished: Option<(StopReason, Usage, String)>,
     dispatch: Option<crate::Dispatch>,
     usage_reported: bool,
-    completion_confirmed: Option<bool>,
+    completion: StreamCompletion,
+    incomplete_details: String,
 }
 
 impl Assembler {
     pub fn push(&mut self, delta: Delta) -> Result<()> {
         let bytes = match &delta {
             Delta::Effort(report) => report.describe().len(),
-            Delta::ResponseMetadata { .. } => 0,
+            Delta::ResponseMetadata { .. } | Delta::IncompleteDetails(_) => 0,
             Delta::Dispatch(report) => {
                 if crate::Dispatch::bounded(&report.provider, &report.model, report.input_includes_cache)
                     .is_none()
@@ -84,12 +131,21 @@ impl Assembler {
                 "the reply passed its byte or block limit — the provider is not ending the stream".into(),
             ));
         }
+        self.completion.observe(&delta);
         match delta {
             Delta::Effort(_) => {}
             Delta::Dispatch(report) => self.dispatch = Some(report),
-            Delta::ResponseMetadata { usage_reported, completion_confirmed } => {
-                self.usage_reported = usage_reported;
-                self.completion_confirmed = Some(completion_confirmed);
+            Delta::ResponseMetadata { usage_reported, .. } => self.usage_reported = usage_reported,
+            Delta::IncompleteDetails(details) => {
+                // Allow one batch from same-route retry and one from failover.
+                if !details.is_empty()
+                    && self.incomplete_details.len() + 1 + details.len() <= 2 * MAX_FAILURE_BATCH_BYTES + 1
+                {
+                    if !self.incomplete_details.is_empty() {
+                        self.incomplete_details.push('\n');
+                    }
+                    self.incomplete_details.push_str(&details);
+                }
             }
             Delta::Text(t) => self.text.push_str(&t),
             Delta::Reasoning(t) => self.reasoning.push_str(&t),
@@ -117,8 +173,11 @@ impl Assembler {
     }
 
     pub fn completion_confirmed(&self) -> bool {
-        // Legacy/custom Done retains its contract; native adapters distinguish EOF.
-        self.has_done() && self.completion_confirmed.unwrap_or(true)
+        self.completion.confirmed()
+    }
+
+    pub fn incomplete_details(&self) -> &str {
+        &self.incomplete_details
     }
 
     pub fn finish(mut self) -> Response {

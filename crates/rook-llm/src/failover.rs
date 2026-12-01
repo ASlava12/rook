@@ -232,19 +232,29 @@ async fn start_stream(mut response: ResponseStream) -> Result<ResponseStream> {
     Ok(Box::pin(stream::iter(initial).chain(response)))
 }
 
-fn stream_failures(response: ResponseStream, endpoint: &str, earlier: Vec<String>) -> ResponseStream {
+fn stream_failures(mut response: ResponseStream, endpoint: &str, earlier: Vec<String>) -> ResponseStream {
     if earlier.is_empty() {
         return response;
     }
     let endpoint = endpoint.to_owned();
-    let earlier = earlier.join("\n  ");
-    Box::pin(response.map(move |event| {
-        event.map_err(|error| LlmError::Failover {
-            endpoint: endpoint.clone(),
-            error: Box::new(error),
-            earlier: earlier.clone(),
-        })
-    }))
+    Box::pin(async_stream::stream! {
+        let mut completion = crate::stream::StreamCompletion::default();
+        let mut failed = false;
+        while let Some(event) = response.next().await {
+            match &event {
+                Ok(delta) => completion.observe(delta),
+                Err(_) => failed = true,
+            }
+            yield event.map_err(|error| LlmError::Failover {
+                endpoint: endpoint.clone(),
+                error: Box::new(error),
+                earlier: earlier.join("\n  "),
+            });
+        }
+        if !failed && !completion.confirmed() {
+            yield Ok(crate::stream::incomplete_details("Earlier failed or skipped endpoints:", &earlier));
+        }
+    })
 }
 
 /// Runs `call` against each candidate until one answers, and collects what the

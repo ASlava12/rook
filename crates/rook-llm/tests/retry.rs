@@ -94,6 +94,9 @@ async fn credit_refusals_retry_at_stream_open_or_first_delta_but_never_after_tex
                 Ok(rook_llm::Delta::Text(value)) => text.push_str(&value),
                 Ok(rook_llm::Delta::Effort(_)) => effort += 1,
                 Ok(rook_llm::Delta::Dispatch(_)) => dispatch += 1,
+                Ok(rook_llm::Delta::IncompleteDetails(_)) => {
+                    panic!("a confirmed Done or explicit error already describes the stream ending")
+                }
                 Err(error) => failure = Some(error),
                 _ => {}
             }

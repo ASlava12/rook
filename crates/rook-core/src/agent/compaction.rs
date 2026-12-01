@@ -631,6 +631,10 @@ impl<'a> AgentLoop<'a> {
         // that says the span could not be summarised throws away a transcript
         // that exists.
         let thought = assembler.reasoning().trim().to_string();
+        let unconfirmed = self.unconfirmed_reason(
+            &assembler,
+            "The compaction stream ended without confirmed completion. Use the saved source log.",
+        );
         let completed = assembler.finish_with_metadata();
         crate::model_route::Auxiliary::new(
             &self.rook.config,
@@ -651,8 +655,8 @@ impl<'a> AgentLoop<'a> {
             .label("compaction usage")
             .usage(completed.response.usage.input_tokens, completed.response.usage.output_tokens),
         )?;
-        if !completed.completion_confirmed {
-            return Err(CoreError::Other("the compaction stream ended without confirmed completion; use the saved source log instead of its partial summary".into()));
+        if let Some(reason) = unconfirmed {
+            return Err(CoreError::Other(reason));
         }
         if matches!(
             completed.response.stop_reason,

@@ -699,6 +699,7 @@ impl Retrying {
             loop {
                 let mut delivered = false;
                 let mut metadata = Vec::new();
+                let mut completion = crate::stream::StreamCompletion::default();
                 let mut refused = None;
                 while let Some(delta) = stream.next().await {
                     match delta {
@@ -713,6 +714,7 @@ impl Retrying {
                                     yield fact;
                                 }
                             }
+                            completion.observe(&delta);
                             yield delta;
                         }
                         Err(error) => {
@@ -728,7 +730,12 @@ impl Retrying {
                         }
                     }
                 }
-                let Some((error, wait)) = refused else { break };
+                let Some((error, wait)) = refused else {
+                    if !completion.confirmed() && !recovery.earlier.is_empty() {
+                        yield crate::stream::incomplete_details("Earlier failed attempts:", &recovery.earlier);
+                    }
+                    break;
+                };
                 // Release the failed stream's endpoint permit and physical
                 // attempt before waiting or opening its replacement.
                 drop(stream);
