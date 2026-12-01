@@ -1230,12 +1230,12 @@ impl<'a> AgentLoop<'a> {
         // the caller's future so a native delegated turn fits Windows' stack.
         let run = async {
             if self.external_executor.is_some() {
-                Box::pin(self.run_acp(prompt, &mut on_progress)).await
+                Box::pin(self.run_acp(prompt, &mut on_progress)).await.map(|outcome| (outcome, false))
             } else {
                 Box::pin(self.run_inner(prompt, &mut on_progress)).await
             }
         };
-        let mut outcome = match Box::pin(run).await {
+        let (mut outcome, rejected_final_answer) = match Box::pin(run).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 journal.finish("failed", self.tool_ctx.jobs.as_deref())?;
@@ -1243,7 +1243,10 @@ impl<'a> AgentLoop<'a> {
             }
         };
         let unpriced = self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire);
-        let finalised = if unpriced || matches!(outcome.stopped.as_str(), "work_deferred" | "work_blocked") {
+        let finalised = if rejected_final_answer
+            || unpriced
+            || matches!(outcome.stopped.as_str(), "work_deferred" | "work_blocked")
+        {
             Ok(())
         } else {
             self.apply_output(&contract, &mut outcome, &mut on_progress).await
@@ -1294,7 +1297,7 @@ impl<'a> AgentLoop<'a> {
         &mut self,
         prompt: &str,
         mut on_progress: F,
-    ) -> Result<TurnOutcome> {
+    ) -> Result<(TurnOutcome, bool)> {
         self.unconfirmed_live_window = false;
         let loaded_recipe_skill = self.begin_turn(prompt, &mut on_progress).await?;
         self.init_tool_cycles()?;
@@ -1338,6 +1341,7 @@ impl<'a> AgentLoop<'a> {
         let mut cycle_warning_reported = false;
         let mut stuck = false;
         let mut checked_goal = false;
+        let mut open_goal_check = None;
         let mut completion_retries = 0;
         let mut worth_compacting = true;
         // Once per turn: an endpoint that refuses the length twice is not
@@ -2088,6 +2092,7 @@ impl<'a> AgentLoop<'a> {
                                      and making it come out otherwise would not be.",
                                     crate::sources::data("checker_report", "goal verification", &report)
                                 );
+                                open_goal_check = Some(report);
                                 messages.push(carried.clone());
                                 messages.push(Message::user(&told));
                                 needs_live_window_refresh = true;
@@ -2179,7 +2184,7 @@ impl<'a> AgentLoop<'a> {
                                 outcome.stopped = stopped.into();
                                 self.rook.log(self.session, EventKind::Note, stopped, &note)?;
                                 self.report(Reported::Open(note));
-                                return Ok(outcome);
+                                return Ok((outcome, false));
                             }
                         }
                     }
@@ -2214,7 +2219,7 @@ impl<'a> AgentLoop<'a> {
                             outcome.stopped
                         );
                     }
-                    return Ok(outcome);
+                    return Ok((outcome, false));
                 }
                 messages.push(carried.clone());
                 for text in said {
@@ -2388,6 +2393,17 @@ impl<'a> AgentLoop<'a> {
         // The limit is the model's, not the children's: what they were still
         // doing is waited for here as it is at the end of a turn that finished.
         let left = drain_uncollected(&mut nursery, &mut outcome).await;
+        let goal_check_pending = open_goal_check.is_some();
+        if let Some(report) = open_goal_check {
+            let note = "The turn stopped with a failed goal check and no revised final answer.";
+            let explanation = format!("{note}\n\n{report}");
+            outcome.open_questions.push(explanation.clone());
+            if outcome.stopped == "subrecipe_cost_unknown" {
+                outcome.reply.push_str(&format!("\n\n{explanation}"));
+            } else {
+                outcome.reply = explanation;
+            }
+        }
         // A turn that ran out of steps with a call as its last word has done
         // work nobody was told about. One more call, with nothing to reach
         // for, so the turn ends on what it found rather than on the limit —
@@ -2396,7 +2412,8 @@ impl<'a> AgentLoop<'a> {
         // the sentence it kept repeating on the way into the loop — "I will
         // answer, first let me check" — which is an announcement and not an
         // answer, and it is what the person would otherwise be handed.
-        if !self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire)
+        if !goal_check_pending
+            && !self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire)
             && !matches!(outcome.stopped.as_str(), "work_paused" | "work_deferred" | "work_blocked")
             && (stuck || outcome.reply.trim().is_empty())
             && !outcome.tools_called.is_empty()
@@ -2500,7 +2517,7 @@ impl<'a> AgentLoop<'a> {
             outcome.reply =
                 format!("(the model ended the turn without saying anything — {})", outcome.stopped);
         }
-        Ok(outcome)
+        Ok((outcome, goal_check_pending))
     }
 
     /// Skip every prompt: run whatever the deny list does not forbid.

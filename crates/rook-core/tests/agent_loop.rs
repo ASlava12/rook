@@ -1354,7 +1354,8 @@ async fn the_checker_is_told_about_what_is_not_a_file() {
     f.rook.set_goal(session, "the deploy procedure is written down").unwrap();
 
     let provider = Arc::new(ByPrompt(vec![
-        ("recorded deploy-notes as a skill", reply("VERDICT: holds")),
+        ("recorded deploy-notes as a skill", call("load_skill", serde_json::json!({"name":"deploy-notes"}))),
+        ("Run `make ship`.", reply("The skill contains the deploy procedure.\nVERDICT: holds")),
         ("wrote skill", reply("written down")),
         (
             "write it down",
@@ -1383,7 +1384,7 @@ async fn the_checker_is_told_about_what_is_not_a_file() {
         .map(|e| e.body)
         .collect();
     assert_eq!(notes.len(), 1, "the check ran: {notes:?}");
-    assert!(notes[0].contains("holds"), "and was told what to look for: {notes:?}");
+    assert!(notes[0].ends_with("\nVERDICT: holds"), "and verified the saved skill: {notes:?}");
 }
 
 /// Read from a real check, against a local model, of a turn that had just
@@ -1398,14 +1399,10 @@ async fn the_checker_is_told_what_the_turn_wrote() {
     let session = f.rook.start_session("s").unwrap();
     f.rook.set_goal(session, "notes.txt must say done").unwrap();
 
-    // The first rule is the assertion: without the list in the claim, nothing
-    // answers the checker and the turn fails with "nothing to say to …".
+    // The checker uses the recorded path and verifies the value on disk.
     let provider = Arc::new(ByPrompt(vec![
-        ("It wrote: notes.txt", reply("VERDICT: holds")),
-        // Never reached here; it is the shape a turn that wrote a skill sees,
-        // and a rule for it fails loudly rather than silently matching the one
-        // above.
-        ("recorded", reply("VERDICT: holds")),
+        (r"\tdone", reply("notes.txt contains done.\nVERDICT: holds")),
+        ("It wrote: notes.txt", call("read_file", serde_json::json!({"path":"notes.txt"}))),
         ("created", reply("done")),
         (
             "make it say done",
@@ -1427,7 +1424,7 @@ async fn the_checker_is_told_what_the_turn_wrote() {
         .map(|e| e.body)
         .collect();
     assert_eq!(notes.len(), 1, "the check is on the record: {notes:?}");
-    assert!(notes[0].contains("holds"), "and it settled the right question: {notes:?}");
+    assert!(notes[0].ends_with("\nVERDICT: holds"), "and it settled the right question: {notes:?}");
 }
 
 /// Somebody answering the approval prompt, one way or the other.
@@ -9152,8 +9149,10 @@ async fn the_goal_checker_gets_the_exact_answer_to_compare_with_the_file() {
     let seen = provider.share();
     let mut agent = AgentLoop::new(&f.rook, provider, session);
     agent.allow_everything_not_denied();
+    agent.options = rook_proto::TurnOptions { output: Some("report.txt".into()), ..Default::default() };
     let outcome = agent.run("What port does config.rs use? Answer with the number.").await.unwrap();
     assert_eq!(outcome.reply, "8443");
+    assert_eq!(std::fs::read_to_string(f.workspace.path().join("report.txt")).unwrap(), "8443");
 
     let requests = seen.lock().unwrap();
     let instruction = &requests[2].messages.last().unwrap().content;
@@ -9168,6 +9167,43 @@ async fn the_goal_checker_gets_the_exact_answer_to_compare_with_the_file() {
     assert_eq!(candidate["rook_source"]["authority"], "data");
     assert!(instruction.contains("Compare the proposed reply directly with the evidence"));
     assert!(requests[4].messages.last().unwrap().content.contains("the proposed reply says 1443"));
+}
+
+#[tokio::test]
+async fn a_goal_check_that_fails_at_the_step_limit_does_not_return_the_rejected_reply() {
+    let f = fixture();
+    let session = f.rook.start_session("port check with no steps left").unwrap();
+    std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+    let output_file = f.workspace.path().join("report.txt");
+    std::fs::write(&output_file, "existing report\n").unwrap();
+    let read = call("read_file", serde_json::json!({"path":"config.rs"}));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        read.clone(),
+        reply("1443"),
+        read,
+        reply("config.rs says 8443.\nVERDICT: fails"),
+    ]));
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    agent.max_steps = 2;
+    agent.options = rook_proto::TurnOptions { output: Some("report.txt".into()), ..Default::default() };
+    let outcome = agent.run("What port does config.rs use? Answer with the number.").await.unwrap();
+
+    assert_eq!(outcome.stopped, "max_steps");
+    assert_ne!(outcome.reply, "1443", "the rejected reply is not the final answer");
+    assert!(outcome.reply.contains("config.rs says 8443"), "{}", outcome.reply);
+    assert!(outcome.open_questions.iter().any(|note| note.contains("failed goal check")), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(output_file).unwrap(), "existing report\n");
+    assert_eq!(seen.lock().unwrap().len(), 4, "the limit permits no extra request to repair the answer");
+    assert!(
+        f.rook
+            .transcript(session, 0, 200, 4096)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "assistant" && entry.body == "1443"),
+        "the attempted answer remains in the transcript"
+    );
 }
 
 /// The goal check is shown what the turn did, not only what it left behind.
