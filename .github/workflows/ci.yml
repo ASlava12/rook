@@ -263,10 +263,9 @@ jobs:
   freebsd:
     name: test freebsd
     runs-on: ubuntu-latest
-    # The VM action has hung for hours, and a run that never completes holds
-    # every other job's log hostage: GitHub serves none until the whole run
-    # is done. The tests take about ten minutes when the VM comes up.
-    timeout-minutes: 45
+    # A cold serial build took 31 minutes before the integration tests, some
+    # of which run Cargo again. Keep the same overall timeout as the host tests.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -286,8 +285,9 @@ jobs:
           prepare: pkg install -y rust git python3
           run: |
             # The 6 GiB VM saw concurrent rustc test links killed by SIGKILL.
-            export CARGO_PROFILE_TEST_DEBUG=0
-            cargo test --locked --workspace --jobs 1 --no-fail-fast || {
+            # Apply the same resource limits to Cargo invoked by the tests.
+            export CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+            cargo test --locked --workspace --no-fail-fast || {
               status=$?
               dmesg | grep -Ei 'killed|out of swap|out of memory' | tail -n 12 || :
               exit "$status"
