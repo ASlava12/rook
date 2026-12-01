@@ -1315,7 +1315,7 @@ async fn an_autonomous_turn_is_checked_against_its_goal_before_it_may_end() {
             "Checked against the goal before finishing",
             call("write_file", serde_json::json!({ "path": "notes.txt", "content": "done" })),
         ),
-        ("the agent has just finished a turn", call("read_file", serde_json::json!({ "path": "notes.txt" }))),
+        ("\"kind\":\"user_goal\"", call("read_file", serde_json::json!({ "path": "notes.txt" }))),
         ("half", reply("VERDICT: fails — notes.txt says half, not done")),
         ("overwrote", reply("fixed: it said half")),
         ("created", reply("done")),
@@ -1520,7 +1520,7 @@ async fn a_goal_check_that_could_not_settle_is_an_open_question() {
     let session = f.rook.start_session("s").unwrap();
     f.rook.set_goal(session, "notes.txt must say done").unwrap();
     let provider = Arc::new(ByPrompt(vec![
-        ("the agent has just finished a turn", reply("VERDICT: holds")),
+        ("\"kind\":\"user_goal\"", reply("VERDICT: holds")),
         ("created", reply("done")),
         (
             "make it say done",
@@ -9173,6 +9173,53 @@ async fn the_goal_checker_gets_the_exact_answer_to_compare_with_the_file() {
 }
 
 #[tokio::test]
+async fn the_goal_checker_receives_the_turn_and_latest_instruction_as_separate_criteria() {
+    let f = fixture();
+    let session = f.rook.start_session("review steered work").unwrap();
+    let goal = "Review the project's deployment instructions.";
+    let task = "Read the deployment procedure in guide.txt and describe it.";
+    let instruction = "Answer with the deployment command only. Do not deploy the project.";
+    f.rook.set_goal(session, goal).unwrap();
+    std::fs::write(f.workspace.path().join("guide.txt"), "Run make ship, then read status.txt.\n").unwrap();
+    let read = call("read_file", serde_json::json!({"path":"guide.txt"}));
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        read.clone(),
+        reply("make ship"),
+        read,
+        reply("The command is correct. There is no deployment to verify.\nVERDICT: holds"),
+    ]));
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    let steer = agent.interjections.clone();
+    let outcome = agent
+        .run_with(task, |event| {
+            if matches!(event, rook_core::agent::Progress::Step { at: 2, .. }) {
+                steer.say(instruction);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.reply, "make ship");
+    let requests = seen.lock().unwrap();
+    let review = &requests[2].messages.last().unwrap().content;
+    let criteria: std::collections::BTreeMap<_, _> = review
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|record| {
+            let source = &record["rook_source"];
+            Some((source["kind"].as_str()?.to_owned(), source["content"].as_str()?.to_owned()))
+        })
+        .collect();
+    assert_eq!(criteria.get("user_goal").map(String::as_str), Some(goal));
+    assert_eq!(criteria.get("user_turn").map(String::as_str), Some(task));
+    assert_eq!(criteria.get("latest_instruction").map(String::as_str), Some(instruction));
+    assert_eq!(criteria.get("proposed_reply").map(String::as_str), Some("make ship"));
+    assert!(review.contains("compare proposed explanations with their sources"));
+    assert!(!review.contains("The person set this goal for the session"));
+}
+
+#[tokio::test]
 async fn a_goal_check_that_fails_at_the_step_limit_does_not_return_the_rejected_reply() {
     let f = fixture();
     let session = f.rook.start_session("port check with no steps left").unwrap();
@@ -9348,7 +9395,7 @@ async fn the_goal_check_is_shown_what_the_turn_did_and_not_only_what_it_left() {
         .collect();
     let check = asked
         .iter()
-        .find(|m| m.contains("has just finished a turn"))
+        .find(|m| m.contains("\"kind\":\"user_goal\""))
         .unwrap_or_else(|| panic!("the goal check never ran: {asked:?}"));
 
     assert!(check.contains("recorded excerpt of the turn"), "the history is offered as an excerpt: {check}");
@@ -9437,7 +9484,7 @@ async fn a_turn_may_say_the_check_is_mistaken_rather_than_make_it_true() {
 
     let claim = asked
         .iter()
-        .find(|m| m.contains("has just finished a turn"))
+        .find(|m| m.contains("\"kind\":\"user_goal\""))
         .unwrap_or_else(|| panic!("the goal check never ran: {asked:?}"));
     assert!(
         claim.contains("answered rather than built"),
@@ -9449,6 +9496,7 @@ async fn a_turn_may_say_the_check_is_mistaken_rather_than_make_it_true() {
         .find(|m| m.contains("Checked against the goal before finishing"))
         .unwrap_or_else(|| panic!("the failed check was never put to the turn: {asked:?}"));
     assert!(after.contains("the check is mistaken"), "and the turn may say so: {after}");
+    assert!(!after.contains("That is the answer to report."), "a goal review is evidence: {after}");
     // The precondition: the old words are what made a turn falsify its own
     // finding, so their absence is the change and not a coincidence of wording.
     assert!(!after.contains("Put it right, and say what was wrong."), "{after}");

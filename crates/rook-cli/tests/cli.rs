@@ -3486,9 +3486,9 @@ fn durable_recovery(in_conversation: bool, scheduled: bool) {
                 let classify = messages
                     .iter()
                     .any(|m| m["content"].as_str().is_some_and(|s| s.starts_with("Classify whether")));
-                let checking = messages.iter().any(|m| {
-                    m["content"].as_str().is_some_and(|s| s.contains("the agent has just finished a turn"))
-                });
+                let checking = messages
+                    .iter()
+                    .any(|m| m["content"].as_str().is_some_and(|s| s.contains("\"kind\":\"user_goal\"")));
                 let read = messages.iter().any(|m| m["role"] == "tool");
                 let content = if classify {
                     r#"{"action":"finish"}"#

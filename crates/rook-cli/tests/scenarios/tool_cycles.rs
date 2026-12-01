@@ -78,7 +78,7 @@ impl Model {
                         message["role"] == "user"
                             && message["content"]
                                 .as_str()
-                                .is_some_and(|text| text.contains("the agent has just finished a turn"))
+                                .is_some_and(|text| text.contains("\"kind\":\"user_goal\""))
                     })
                 });
                 let (mime, body) = if request["stream"] == true && checker {

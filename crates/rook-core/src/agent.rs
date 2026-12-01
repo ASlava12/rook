@@ -2064,16 +2064,14 @@ impl<'a> AgentLoop<'a> {
                         // set for the session, the task is what this turn was
                         // asked. Without that, `rook run` at autonomous checked
                         // nothing, which is the stance with nobody else to.
-                        let goal =
-                            self.rook.goal(self.session).ok().flatten().unwrap_or_else(|| prompt.to_string());
-                        let (report, verdict) = self
-                            .goal_check(
-                                &goal,
-                                Some(&response.message.content),
-                                &mut outcome,
-                                &mut on_progress,
-                            )
-                            .await;
+                        let goal = self.rook.goal(self.session).ok().flatten();
+                        let review = checks::GoalReview {
+                            goal: goal.as_deref().unwrap_or(prompt),
+                            turn: goal.as_ref().map(|_| prompt),
+                            latest: latest_user_instruction.as_deref(),
+                            reply: Some(&response.message.content),
+                        };
+                        let (report, verdict) = self.goal_check(review, &mut outcome, &mut on_progress).await;
                         self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
                         match verdict {
                             Some("fails") => {
@@ -2092,10 +2090,10 @@ impl<'a> AgentLoop<'a> {
                                 // turn is allowed to have.
                                 let told = format!(
                                     "Checked against the goal before finishing, and the check \
-                                     fails:\n\n{}\n\nEither put it right and say what was \
-                                     wrong, or say why the check is mistaken — if what you were \
-                                     asked for was a finding, the finding standing is the work, \
-                                     and making it come out otherwise would not be.",
+                                     fails:\n\n{}\n\nContinue the user's task and give your own \
+                                     answer. Address any supported discrepancy or explain why the \
+                                     check is mistaken. For a requested finding, preserve the \
+                                     subject you were asked to check.",
                                     crate::sources::data("checker_report", "goal verification", &report)
                                 );
                                 open_goal_check = Some(checks::GoalRejection {

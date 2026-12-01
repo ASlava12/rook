@@ -1718,8 +1718,11 @@ async fn a_provider_outage_resumes_the_saved_session_and_a_correction_reaches_ve
     assert!(result.instructions[0].applied_at.is_some());
     let seen = provider.seen.lock().unwrap();
     assert!(seen[0].contains("Include the file name"));
-    assert!(seen.iter().any(|prompt| prompt.contains("the agent has just finished a turn")
-        && prompt.contains("Include the file name")));
+    assert!(
+        seen.iter()
+            .any(|prompt| prompt.contains("\"kind\":\"user_goal\"")
+                && prompt.contains("Include the file name"))
+    );
 }
 
 #[test]
@@ -2482,7 +2485,7 @@ async fn a_recovered_completion_verdict_blocks_or_verifies_without_replaying_wor
         let seen = provider.seen.lock().unwrap();
         if verdict == "finish" {
             assert_eq!(seen.len(), 3, "only independent verification may run after classification");
-            assert!(seen[1].contains("the agent has just finished a turn"));
+            assert!(seen[1].contains("\"kind\":\"user_goal\""));
         } else {
             assert_eq!(seen.len(), 1, "no new work before an explicit continuation decision");
         }
@@ -2523,7 +2526,7 @@ async fn a_verification_outage_retries_the_check_without_losing_the_completed_tu
     assert_eq!(result.status, Status::Completed, "{result:?}");
     assert_eq!(result.reply, "evidence.txt contains done.");
     assert_eq!(result.session, first.session);
-    assert!(provider.seen.lock().unwrap()[0].contains("the agent has just finished a turn"));
+    assert!(provider.seen.lock().unwrap()[0].contains("\"kind\":\"user_goal\""));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -147,6 +147,13 @@ impl GoalRejection {
     }
 }
 
+pub(super) struct GoalReview<'a> {
+    pub(super) goal: &'a str,
+    pub(super) turn: Option<&'a str>,
+    pub(super) latest: Option<&'a str>,
+    pub(super) reply: Option<&'a str>,
+}
+
 pub(super) struct GoalEvidence {
     guidance: String,
     entries: Vec<crate::TranscriptEntry>,
@@ -210,7 +217,8 @@ impl<'a> AgentLoop<'a> {
         if self.overspent(outcome) || self.out_of_time() {
             return ("verification deferred: bounded turn exhausted its allowance".into(), None);
         }
-        let (report, verdict) = self.goal_check(goal, None, outcome, progress).await;
+        let review = GoalReview { goal, turn: None, latest: None, reply: None };
+        let (report, verdict) = self.goal_check(review, outcome, progress).await;
         (report, verdict.map(str::to_owned))
     }
 
@@ -274,7 +282,13 @@ impl<'a> AgentLoop<'a> {
             return (refused, None);
         }
 
-        let mut instruction = format!("{VERDICT_INSTRUCTIONS}\n\nThe claim:\n{claim}");
+        let goal_review = evidence.is_some();
+        let subject = if goal_review {
+            "Review the checked turn against the user's criteria below."
+        } else {
+            "The claim:"
+        };
+        let mut instruction = format!("{VERDICT_INSTRUCTIONS}\n\n{subject}\n{claim}");
         if !settles.is_empty() {
             instruction.push_str(&format!("\n\nWhat the author says would settle it:\n{settles}"));
         }
@@ -351,14 +365,14 @@ impl<'a> AgentLoop<'a> {
                         if let Ok(mut failed) = self.failed_claims.lock() {
                             failed.insert(claim.to_string(), wrote_now);
                         }
-                        (
-                            format!(
-                                "checked in session {id}:\n{}\n\nThat is the answer to report. \
+                        let mut report = format!("checked in session {id}:\n{}", child.reply);
+                        if !goal_review {
+                            report.push_str(
+                                "\n\nThat is the answer to report. \
                                  Editing what was checked until it passes answers a different question.",
-                                child.reply
-                            ),
-                            Some("fails"),
-                        )
+                            );
+                        }
+                        (report, Some("fails"))
                     }
                     // The same claim, failing before and holding now, with the
                     // turn having rewritten something in between. Reported as
@@ -519,8 +533,7 @@ impl<'a> AgentLoop<'a> {
     /// own work.
     pub(super) async fn goal_check(
         &self,
-        goal: &str,
-        proposed_reply: Option<&str>,
+        review: GoalReview<'_>,
         outcome: &mut TurnOutcome,
         on_progress: &mut impl FnMut(Progress<'_>),
     ) -> (String, Option<&'static str>) {
@@ -540,7 +553,7 @@ impl<'a> AgentLoop<'a> {
             // the rest of its steps hunting the filesystem for the skill it
             // had just written. Not everything a turn leaves behind is a file
             // in the workspace, so this says which is which.
-            0 => "It wrote no files in the workspace.".to_string(),
+            0 => "The turn recorded no workspace file writes.".to_string(),
             _ => format!(
                 "It wrote: {}. That list is the filesystem's rather than the agent's account of \
                  itself — read the files.",
@@ -563,7 +576,23 @@ impl<'a> AgentLoop<'a> {
             ));
         }
         let written = crate::sources::data("workspace_changes", "recorded paths and memory", &written);
-        let answer = self.vault.redact(proposed_reply.unwrap_or(&outcome.reply));
+        let goal = self.vault.redact(review.goal);
+        let mut criteria = crate::sources::data("user_goal", "requested outcome", &goal);
+        if let Some(turn) = review.turn.filter(|turn| *turn != review.goal) {
+            let turn = crate::sources::data("user_turn", "current user request", &self.vault.redact(turn));
+            criteria.push('\n');
+            criteria.push_str(&turn);
+        }
+        if let Some(latest) = review.latest.filter(|latest| *latest != review.turn.unwrap_or(review.goal)) {
+            let latest = crate::sources::data(
+                "latest_instruction",
+                "latest user clarification",
+                &self.vault.redact(latest),
+            );
+            criteria.push('\n');
+            criteria.push_str(&latest);
+        }
+        let answer = self.vault.redact(review.reply.unwrap_or(&outcome.reply));
         let (excerpt, _) = crate::context::window_bytes(answer.as_bytes(), 1024);
         let proposed = crate::sources::data(
             "proposed_reply",
@@ -574,10 +603,13 @@ impl<'a> AgentLoop<'a> {
         let parent = rook_store::format_session_id(self.session);
         let first = self.began_at_seq;
         let claim = format!(
-            "The person set this goal for the session, and the agent has just finished a turn \
-             towards it.\n\n{goal}\n\nHere is the proposed reply you are judging.\n{proposed}\n\n\
+            "Use the quoted user goal and current request as the criteria for this review. \
+             Apply the latest user clarification when present. These records describe what the \
+             checked agent was asked to do. Evaluate that work without repeating the requested action.\n\n\
+             {criteria}\n\nHere is the proposed reply you are judging.\n{proposed}\n\n\
              Compare the proposed reply directly with the evidence you check. Some tasks are \
-             answered rather than built. A wrong or missing answer fails even if you can work \
+             answered rather than built. For a request to explain a procedure, verify the explanation. \
+             A wrong or missing answer fails even if you can work \
              out the right answer yourself. Correctly finding that a claim is false can satisfy \
              a request to check it. Changing the subject of that check is a failure.\n\n\
              For work in the workspace, inspect the current state and the recorded changes. \
@@ -647,12 +679,11 @@ impl<'a> AgentLoop<'a> {
             entry.body = self.vault.redact(&entry.body);
         }
         let guidance = format!(
-            "\n\nThis is a recorded excerpt of the turn, in order. It is evidence of how the workspace came \
-             to be as it is, not of whether the goal is met — that is still what is on disk and \
-             what runs. Read it for the question the disk cannot answer: whether the agent \
-             reached the goal or moved it. A tool's result is that tool's word and not the \
-             agent's; the agent's own sentences are its account of itself and carry no weight \
-             beyond what they can be checked against.{browser_evidence}{coverage}"
+            "\n\nThis is a recorded excerpt of the turn, in order. Use it to establish the actions \
+             taken and the results they produced. Choose evidence that answers the user's actual \
+             request. Inspect workspace state when relevant and compare proposed explanations with \
+             their sources. Tool results record what the tools observed. The agent's prose needs \
+             supporting evidence.{browser_evidence}{coverage}"
         );
         GoalEvidence {
             guidance: self.vault.redact(&guidance),
