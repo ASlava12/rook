@@ -129,7 +129,8 @@ async fn ollama_prioritizes_the_selected_model_and_uses_running_context_not_gguf
     let (url,task)=server(vec![
         (200,list(&["other","chosen:latest"])),
         (200,json!({"parameters":"temperature 0.7\nnum_ctx 8192","capabilities":["tools","vision","thinking"],"thinking":{"values":[false,"low","high"]},"details":{"quantization_level":"Q5_K_M"},"model_info":{"general.architecture":"llama","llama.context_length":131072}})),
-        (200,json!({"models":[{"name":"chosen:latest","model":"chosen:latest","context_length":4096}]})),
+        (200,json!({"models":[{"name":"chosen:latest","context_length":8192},
+            {"model":"chosen","context_length":4096},{"name":"unrelated","context_length":"unknown"}]})),
         (200,json!({"capabilities":[],"model_info":{"general.architecture":"gemma4","gemma4.context_length":65536}})),
     ]).await;
     let models = provider(&url, MetadataApi::Ollama, "chosen").models().await.unwrap();
@@ -184,9 +185,11 @@ async fn native_requests_share_the_page_and_byte_budget_and_missing_details_stay
 
 #[tokio::test]
 async fn a_missing_native_list_does_not_claim_every_ollama_model_is_unloaded() {
-    let (url, task) = server(vec![(200, list(&["one"])), (200, json!({})), (200, json!({}))]).await;
+    let advertised = json!({"data":[{"id":"one","context_length":65536,"max_model_len":131072}]});
+    let (url, task) = server(vec![(200, advertised), (200, json!({})), (200, json!({}))]).await;
     let models = provider(&url, MetadataApi::Ollama, "one").models().await.unwrap();
     assert_eq!(models[0].loaded, None);
+    assert_eq!(models[0].context_window, None);
     assert_eq!(task.await.unwrap().len(), 3);
 }
 

@@ -435,7 +435,26 @@ async fn usage_updates_report_the_main_context_and_window_without_inventing_cost
 
 /// A model that asks for one tool call and then answers.
 async fn scripted_call(tool: &str, arguments: serde_json::Value) -> String {
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn generation(listener: &TcpListener) -> std::io::Result<TcpStream> {
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            let mut line = String::new();
+            if BufReader::new(&mut socket).read_line(&mut line).await? == 0 {
+                continue;
+            }
+            if line.starts_with("POST /v1/chat/completions ") {
+                return Ok(socket);
+            }
+            // These fixtures exercise ACP generation. Metadata probes must
+            // not consume a scripted response from the generation sequence.
+            socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await?;
+        }
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let frames = [
@@ -449,18 +468,14 @@ async fn scripted_call(tool: &str, arguments: serde_json::Value) -> String {
     ];
     tokio::spawn(async move {
         for frame in frames {
-            let Ok((mut socket, _)) = listener.accept().await else { return };
-            let mut scratch = [0u8; 32768];
-            let _ = socket.read(&mut scratch).await;
+            let Ok(mut socket) = generation(&listener).await else { return };
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
                 .await;
             let _ = socket.write_all(format!("data: {frame}\n\ndata: [DONE]\n\n").as_bytes()).await;
             let _ = socket.flush().await;
         }
-        let Ok((mut socket, _)) = listener.accept().await else { return };
-        let mut scratch = [0u8; 32768];
-        let _ = socket.read(&mut scratch).await;
+        let Ok(mut socket) = generation(&listener).await else { return };
         let body = serde_json::json!({"choices": [{"message": {"role": "assistant",
             "content": "{\"action\":\"finish\"}"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1}})

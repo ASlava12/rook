@@ -1,20 +1,19 @@
 //! Generation uses a fresh, credential-matched snapshot of catalog facts.
 //!
-//! Freeze it for the provider lifetime: changing tool mode during a turn would
-//! invalidate the prompt/schema prefix. A catalog refresh affects the next
-//! provider construction, without adding network probes to ordinary turns.
+//! Freeze capabilities for the provider lifetime to keep the prompt and tool
+//! schemas consistent. Native local context allocations can change during a turn.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rook_llm::{
-    CatalogLimits, Effort, EffortUse, Endpoint, LlmError, ModelCapabilities, ModelInfo, Provider, Request,
-    Response, ResponseStream,
+    CatalogLimits, Effort, EffortUse, Endpoint, LlmError, MetadataApi, ModelCapabilities, ModelInfo,
+    Provider, Request, Response, ResponseStream,
 };
 
 use super::{
-    Entry, LiveProbe, LoadedWindow, Settings, credential, decode_cache, now, read, read_loaded_window,
-    remember,
+    Entry, LiveProbe, LoadedWindow, Settings, confirmed_window, credential, decode_cache, now, read,
+    read_loaded_window, remember,
 };
 use crate::{Config, Vault};
 
@@ -44,8 +43,10 @@ impl Snapshot {
         // Native local metadata is only used by these generation dialects.
         // A cloud source merely named "ollama" must still match exact ids.
         let metadata_api = match endpoint.api {
-            rook_llm::Api::OpenAi | rook_llm::Api::Responses => endpoint.metadata_api,
-            _ => rook_llm::MetadataApi::None,
+            rook_llm::Api::OpenAi | rook_llm::Api::Responses => {
+                endpoint.metadata_api.resolved(&endpoint.name)
+            }
+            _ => MetadataApi::None,
         };
         let (mut observed, cached_window) =
             self.entries
@@ -65,7 +66,11 @@ impl Snapshot {
                         None
                     };
                     let cached_window = if inner.live_context_window() {
-                        entry.fresh_loaded_window(observed.as_ref(), self.current, self.settings)
+                        entry.fresh_loaded_window(
+                            observed.as_ref().and_then(confirmed_window),
+                            self.current,
+                            self.settings,
+                        )
                     } else {
                         None
                     };
@@ -100,7 +105,7 @@ struct Observed {
     scope: String,
     credential: String,
     model: String,
-    metadata_api: rook_llm::MetadataApi,
+    metadata_api: MetadataApi,
     reasoning_override: Option<rook_llm::reasoning::Override>,
 }
 
@@ -109,7 +114,15 @@ impl Observed {
         if !self.settings.cache_enabled {
             return None;
         }
-        read_loaded_window(&self.directory, self.settings, &self.scope, &self.credential, &self.model, now())
+        read_loaded_window(
+            &self.directory,
+            self.settings,
+            &self.scope,
+            &self.credential,
+            &self.model,
+            self.metadata_api,
+            now(),
+        )
     }
 
     fn retain_loaded_window(&self, candidate: Option<LoadedWindow>) -> bool {
@@ -353,29 +366,49 @@ impl Provider for Observed {
         self.models_with(self.settings.limits).await
     }
     async fn models_with(&self, limits: CatalogLimits) -> rook_llm::Result<Vec<ModelInfo>> {
-        let live_probe = self.live_context_window().then(|| LiveProbe::start(&self.model));
+        let live_probe = self.live_context_window().then(|| LiveProbe::start(&self.model, self.metadata_api));
         let models = self.inner.models_with(limits).await?;
         self.record_models(&models, live_probe, now());
         Ok(models)
     }
     async fn discover_context_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
-        let probe = self.live_context_window().then(|| LiveProbe::start(&self.model));
+        let probe = self.live_context_window().then(|| LiveProbe::start(&self.model, self.metadata_api));
         if probe.is_none()
             && let Some(window) = self.known_context_window()
         {
             return Ok(Some(window));
         }
+        let ollama = self.metadata_api == MetadataApi::Ollama;
         let reply = self.inner.models_with(limits).await;
         let observed_at = now();
         if let Some(probe) = probe {
-            if let Ok(models) = &reply
-                && probe.window(models, observed_at).is_some()
-            {
-                self.record_models(models, Some(probe), observed_at);
-                return Ok(self.known_context_window());
+            let mut configured_default = None;
+            if let Ok(models) = &reply {
+                if ollama {
+                    configured_default = models
+                        .iter()
+                        .filter(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model))
+                        .filter(|model| model.loaded != Some(true))
+                        .filter_map(|model| model.context_window)
+                        .filter(|window| *window > 0)
+                        .min();
+                }
+                let confirmed = probe.window(models, observed_at).is_some();
+                if confirmed || configured_default.is_some() {
+                    self.record_models(models, Some(probe), observed_at);
+                }
+                if confirmed {
+                    return Ok(self.known_context_window());
+                }
             }
             // This provider may predate a confirmation published by another turn.
-            if self.retain_loaded_window(self.cached_loaded_window()) {
+            let retained = self.retain_loaded_window(self.cached_loaded_window());
+            if let Some(window) = configured_default {
+                // After unload the next request can reload with a smaller
+                // Modelfile default than the previous running allocation.
+                return Ok(Some(self.known_context_window().map_or(window, |known| known.min(window))));
+            }
+            if retained {
                 return Ok(self.known_context_window());
             }
             return reply.map(|_| None);
@@ -507,7 +540,7 @@ metadata_api = 'lmstudio'
                     &account,
                     now(),
                     &[model],
-                    Some(LiveProbe::start(&backup.model)),
+                    Some(LiveProbe::start(&backup.model, MetadataApi::LmStudio)),
                 )
                 .unwrap();
             };

@@ -33,7 +33,8 @@ impl MetadataApi {
             || (self.resolved(provider) == Self::Ollama
                 && (id.strip_suffix(":latest") == Some(wanted) || wanted.strip_suffix(":latest") == Some(id)))
     }
-    pub(crate) fn resolved(self, name: &str) -> Self {
+    /// Resolve automatic metadata selection for a source name.
+    pub fn resolved(self, name: &str) -> Self {
         if self != Self::Auto {
             return self;
         }

@@ -287,7 +287,7 @@ async fn ollama(
         #[serde(default)]
         model: String,
         #[serde(default)]
-        context_length: Option<usize>,
+        context_length: serde_json::Value,
     }
     let running = match budget
         .text(request(provider, reqwest::Method::GET, "/api/ps"), &provider.config.base_url)
@@ -303,13 +303,21 @@ async fn ollama(
     }
     if let Some(running) = running {
         for model in models {
-            let entry = running.iter().find(|entry| {
-                matches(MetadataApi::Ollama, &entry.name, &model.id)
-                    || matches(MetadataApi::Ollama, &entry.model, &model.id)
-            });
-            model.loaded = Some(entry.is_some());
-            if let Some(entry) = entry {
-                model.context_window = entry.context_length.filter(|window| *window > 0);
+            let mut matching = running
+                .iter()
+                .filter(|entry| {
+                    matches(MetadataApi::Ollama, &entry.name, &model.id)
+                        || matches(MetadataApi::Ollama, &entry.model, &model.id)
+                })
+                .peekable();
+            let loaded = matching.peek().is_some();
+            model.loaded = Some(loaded);
+            if loaded {
+                model.context_window = matching
+                    .filter_map(|entry| {
+                        usize::try_from(entry.context_length.as_u64()?).ok().filter(|window| *window > 0)
+                    })
+                    .min();
             }
         }
     }

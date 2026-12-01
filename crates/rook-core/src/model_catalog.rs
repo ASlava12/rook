@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rook_llm::{CatalogLimits, LlmError, ModelInfo};
+use rook_llm::{CatalogLimits, LlmError, MetadataApi, ModelInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -134,11 +134,12 @@ impl LoadedWindow {
 #[derive(Clone, Copy)]
 struct LiveProbe<'a> {
     model: &'a str,
+    metadata_api: MetadataApi,
     started_at: u64,
 }
 
 impl<'a> LiveProbe<'a> {
-    fn start(model: &'a str) -> Self {
+    fn start(model: &'a str, metadata_api: MetadataApi) -> Self {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let wall = u64::try_from(wall).unwrap_or(u64::MAX);
@@ -149,28 +150,44 @@ impl<'a> LiveProbe<'a> {
         let previous = LAST
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(next(last)))
             .unwrap_or_else(|last| last);
-        Self { model, started_at: next(previous) }
+        Self { model, metadata_api, started_at: next(previous) }
     }
 
     fn window(self, models: &[ModelInfo], observed_at: u64) -> Option<LoadedWindow> {
-        let tokens = confirmed_window(models.iter().find(|model| model.id == self.model)?)?;
+        let tokens = models
+            .iter()
+            .filter(|model| self.metadata_api.matches_model("", &model.id, self.model))
+            .filter_map(confirmed_window)
+            .min()?;
         Some(LoadedWindow { tokens, observed_at, probe_started_at: Some(self.started_at) })
     }
 }
 
 impl Entry {
-    fn fresh_loaded_window_for(&self, id: &str, current: u64, settings: Settings) -> Option<LoadedWindow> {
-        let legacy_model = if self.loaded_window.is_none() {
-            decode_cache(self, current, settings, true).ok()?.models.into_iter().find(|model| model.id == id)
+    fn fresh_loaded_window_for(
+        &self,
+        id: &str,
+        metadata_api: MetadataApi,
+        current: u64,
+        settings: Settings,
+    ) -> Option<LoadedWindow> {
+        let legacy_tokens = if self.loaded_window.is_none() {
+            decode_cache(self, current, settings, true)
+                .ok()?
+                .models
+                .into_iter()
+                .filter(|model| metadata_api.matches_model("", &model.id, id))
+                .filter_map(|model| confirmed_window(&model))
+                .min()
         } else {
             None
         };
-        self.fresh_loaded_window(legacy_model.as_ref(), current, settings)
+        self.fresh_loaded_window(legacy_tokens, current, settings)
     }
 
     fn fresh_loaded_window(
         &self,
-        model: Option<&ModelInfo>,
+        legacy_tokens: Option<usize>,
         current: u64,
         settings: Settings,
     ) -> Option<LoadedWindow> {
@@ -178,7 +195,7 @@ impl Entry {
         self.loaded_window
             .or_else(|| {
                 Some(LoadedWindow {
-                    tokens: confirmed_window(model?)?,
+                    tokens: legacy_tokens?,
                     observed_at: self.observed_at,
                     probe_started_at: self.probe_started_at,
                 })
@@ -277,6 +294,7 @@ async fn discover_observed(
         .unwrap_or_else(|| rook_llm::endpoint_from_spec(name, config.agent.context_window))?;
     let credential = credential(&scope, &endpoint);
     let model = endpoint.model.clone();
+    let metadata_api = endpoint.metadata_api.resolved(&endpoint.name);
     // Constructing the provider checks endpoint/key transport policy even when
     // a fresh cache exists. Resolving a different account invalidates the entry.
     let provider = rook_llm::from_endpoints_with(
@@ -294,7 +312,7 @@ async fn discover_observed(
     {
         return Ok(listing);
     }
-    let live_probe = provider.live_context_window().then(|| LiveProbe::start(&model));
+    let live_probe = provider.live_context_window().then(|| LiveProbe::start(&model, metadata_api));
     match provider.models_with(settings.limits).await {
         Ok(models) => {
             let observed_at = now();
@@ -383,6 +401,7 @@ fn read_loaded_window(
     scope: &str,
     credential: &str,
     model: &str,
+    metadata_api: MetadataApi,
     current: u64,
 ) -> Option<LoadedWindow> {
     // The catalog file is replaced atomically. Read the last published value
@@ -396,7 +415,7 @@ fn read_loaded_window(
                 && entry.complete
                 && entry.observed_at <= current
         })?
-        .fresh_loaded_window_for(model, current, settings)
+        .fresh_loaded_window_for(model, metadata_api, current, settings)
 }
 
 /// A bounded serializer does not first allocate an oversize JSON string and
@@ -463,12 +482,12 @@ fn remember(
         .iter()
         .position(|entry| entry.scope == scope && entry.complete && entry.observed_at <= observed_at);
     let previous_window = previous.and_then(|index| {
-        let id = live_probe?.model;
+        let probe = live_probe?;
         let previous = &entries[index];
         if previous.credential != credential {
             return None;
         }
-        previous.fresh_loaded_window_for(id, observed_at, settings)
+        previous.fresh_loaded_window_for(probe.model, probe.metadata_api, observed_at, settings)
     });
     let loaded_window = LoadedWindow::latest(previous_window, confirmed);
     let probe_started_at = live_probe.map(|probe| probe.started_at);
@@ -536,18 +555,19 @@ mod tests {
     fn retaining_a_loaded_window_preserves_its_age_and_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings { cache_ttl_secs: 10, ..Default::default() };
-        let loaded = ModelInfo { loaded: Some(true), context_window: Some(8192), ..model("one") };
-        let unloaded = ModelInfo { loaded: Some(false), max_context_window: Some(65536), ..model("one") };
-        let lm_studio = Some(LiveProbe { model: "one", started_at: 1 });
+        let loaded = ModelInfo { loaded: Some(true), context_window: Some(8192), ..model("one:latest") };
+        let unloaded =
+            ModelInfo { loaded: Some(false), max_context_window: Some(65536), ..model("one:latest") };
+        let ollama = Some(LiveProbe { model: "one", metadata_api: MetadataApi::Ollama, started_at: 1 });
         // Simulate the old file format without the independent observation.
         remember(dir.path(), settings, "route", "account", 10, std::slice::from_ref(&loaded), None).unwrap();
         let read_window = |scope, credential, current| {
-            read_loaded_window(dir.path(), settings, scope, credential, "one", current)
+            read_loaded_window(dir.path(), settings, scope, credential, "one", MetadataApi::Ollama, current)
         };
         assert_eq!(read_window("route", "account", 11).unwrap().tokens, 8192);
-        remember(dir.path(), settings, "route", "account", 12, std::slice::from_ref(&unloaded), lm_studio)
+        remember(dir.path(), settings, "route", "account", 12, std::slice::from_ref(&unloaded), ollama)
             .unwrap();
-        remember(dir.path(), settings, "route", "account", 19, &[model("another")], lm_studio).unwrap();
+        remember(dir.path(), settings, "route", "account", 19, &[model("another")], ollama).unwrap();
         let entries = read(dir.path(), settings).unwrap();
         let cached = &entries[0];
         assert_eq!(cached.observed_at, 19);
@@ -559,12 +579,12 @@ mod tests {
         assert_eq!(read_window("route", "account", 20), None);
         assert!(cached.fresh_loaded_window(None, 20, settings).is_none());
         assert!(cached.fresh_loaded_window(None, 9, settings).is_none());
-        remember(dir.path(), settings, "route", "account", 20, std::slice::from_ref(&unloaded), lm_studio)
+        remember(dir.path(), settings, "route", "account", 20, std::slice::from_ref(&unloaded), ollama)
             .unwrap();
         assert!(read(dir.path(), settings).unwrap()[0].loaded_window.is_none());
 
-        remember(dir.path(), settings, "route", "account", 21, &[loaded], lm_studio).unwrap();
-        remember(dir.path(), settings, "route", "new-account", 22, &[unloaded], lm_studio).unwrap();
+        remember(dir.path(), settings, "route", "account", 21, &[loaded], ollama).unwrap();
+        remember(dir.path(), settings, "route", "new-account", 22, &[unloaded], ollama).unwrap();
         assert!(read(dir.path(), settings).unwrap()[0].loaded_window.is_none());
     }
 
@@ -574,7 +594,8 @@ mod tests {
         let settings = Settings::default();
         let loaded = ModelInfo { loaded: Some(true), context_window: Some(8192), ..model("one") };
         let unloaded = ModelInfo { loaded: Some(false), max_context_window: Some(65536), ..model("one") };
-        let probe = |started_at| Some(LiveProbe { model: "one", started_at });
+        let probe =
+            |started_at| Some(LiveProbe { model: "one", metadata_api: MetadataApi::LmStudio, started_at });
         remember(dir.path(), settings, "route", "account", 10, &[unloaded], probe(2)).unwrap();
         let window =
             remember(dir.path(), settings, "route", "account", 11, &[loaded], probe(1)).unwrap().unwrap();

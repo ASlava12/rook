@@ -729,6 +729,90 @@ values = {{ low = false, high = true }}
 }
 
 #[tokio::test]
+async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    let listing = || reply(json!({"data":[{"id":"chosen:latest","context_length":131072}]}));
+    let settings = |window| {
+        reply(json!({"parameters":format!("num_ctx {window}"),"capabilities":["tools"],
+        "model_info":{"general.architecture":"llama","llama.context_length":131072}}))
+    };
+    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}
+    }]},"finish_reason":"tool_calls"}]});
+    let (url, seen, task) = server(vec![
+        listing(),
+        settings(12288),
+        reply(json!({"models":[{"name":"other:latest","context_length":512}]})),
+        Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") },
+        listing(),
+        settings(12288),
+        reply(json!({"models":[{"name":"other:latest","context_length":512},
+            {"name":"chosen:latest","context_length":4096}]})),
+        chat_stream("Read and reported."),
+        listing(),
+        settings(3072),
+        reply(json!({"models":[]})),
+    ])
+    .await;
+    let mut config = configuration(&url, "openai", "chosen");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.one_script = false;
+    config.agent.max_steps = 1;
+    config.agent.max_output_tokens = 0;
+    config.model_catalog.cache_enabled = false;
+    let model = config.models.get_mut("desk").unwrap();
+    model.metadata_api = rook_llm::MetadataApi::Ollama;
+    model.context_window = Some(65536);
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("fixture.txt"), b"OLLAMA_TOOL_EVIDENCE").unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("Ollama cold and loaded windows").unwrap();
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap().into();
+    let mut budgets = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(12),
+        AgentLoop::new(&rook, provider.clone(), session).run_with(
+            "Read fixture.txt and report it.",
+            |event| {
+                if let Progress::Context { used, size } = event {
+                    budgets.push((used, size));
+                }
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    {
+        let requests = seen.lock().unwrap();
+        assert!(requests[0]["head"].as_str().unwrap().starts_with("GET /v1/models "));
+        assert_eq!(requests.len(), 8);
+        for (index, window) in [(3, 12288), (7, 4096)] {
+            assert!(requests[index - 1]["head"].as_str().unwrap().starts_with("GET /api/ps "));
+            let body = &requests[index]["body"];
+            let cap = body["max_tokens"].as_u64().unwrap() as usize;
+            assert!(cap < window);
+            assert!(budgets.contains(&(window - cap, window)));
+            assert!(body["messages"].to_string().contains("Read fixture.txt and report it."));
+        }
+        assert!(requests[7]["body"]["messages"].to_string().contains("OLLAMA_TOOL_EVIDENCE"));
+    }
+    assert_eq!(result.unwrap().reply, "Read and reported.");
+    assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(3072));
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn sse_failover_retains_each_error_before_content_and_keeps_partial_responses() {
     use std::time::Duration;
 

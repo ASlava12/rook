@@ -1156,10 +1156,12 @@ JSON `context_window` is the active or configured context, while
 unloaded model's maximum does not become the agent's operating budget. For an
 LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
-Rook reads the loaded window at the start of each LM Studio turn and before
-the next model request after tool execution, including the final response at
-the step limit. Later checks can tighten the current turn's budget. The cache
-keeps the last confirmed window until its original expiry, even if a newer
+Rook reads the loaded window at the start of each LM Studio or Ollama turn and
+before the next model request after tool execution, including the final response
+at the step limit. Later checks can tighten the current turn's budget. For Ollama,
+the selected model's Modelfile `num_ctx` supplies the default when no running
+allocation is confirmed. The cache keeps the last confirmed window until its
+original expiry, even if a newer
 catalog lists the model as unloaded. The catalog still shows the latest
 reported load state. When probes overlap, Rook uses their start order so a
 delayed reply cannot replace a newer confirmed window. If a probe cannot

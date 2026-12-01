@@ -110,7 +110,7 @@ impl Provider for OpenAiCompatible {
     }
 
     fn live_context_window(&self) -> bool {
-        self.config.metadata_api == crate::MetadataApi::LmStudio
+        matches!(self.config.metadata_api, crate::MetadataApi::LmStudio | crate::MetadataApi::Ollama)
     }
 
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
@@ -262,8 +262,8 @@ impl Provider for OpenAiCompatible {
             .map(|e| crate::ModelInfo {
                 id: e.id,
                 owned_by: e.owned_by,
-                // For LM Studio the compatibility fields cannot identify the
-                // active allocation. Only the native enrichment sets it.
+                // Native local servers can advertise the architectural context
+                // in the compatible listing. Native enrichment sets the window.
                 context_window: if self.live_context_window() {
                     None
                 } else {
