@@ -15,6 +15,16 @@ const MAX_BYTES: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 64;
 const MAX_WORKSPACE_BYTES: usize = 1024;
 
+struct StopRetryLock(std::fs::File);
+
+impl Drop for StopRetryLock {
+    fn drop(&mut self) {
+        // An inherited Unix descriptor can outlive the operation that holds
+        // the lock. Release it explicitly before closing our own descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Journal {
     home: PathBuf,
@@ -87,11 +97,16 @@ impl Journal {
         Ok(())
     }
 
-    fn lock(&self) -> io::Result<std::fs::File> {
+    fn lock(&self) -> io::Result<StopRetryLock> {
         rook_core::paths::private_dir(&self.home)?;
         let file = rook_contain::files::lock_file(&self.home, Path::new(LOCK))?;
-        file.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Stop retry file is busy"))?;
-        Ok(file)
+        match file.try_lock() {
+            Ok(()) => Ok(StopRetryLock(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "Stop retry file is busy"))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
     }
 
     fn read(&self) -> io::Result<Vec<Entry>> {
@@ -161,6 +176,20 @@ fn validate_attempt(attempt: &StopAttempt) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_handle_does_not_keep_the_lock_after_the_operation() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = Journal::new(home.path().to_path_buf(), workspace.path()).unwrap();
+        let lock = journal.lock().unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        let next = journal.lock();
+        drop(inherited);
+        assert!(next.is_ok(), "a duplicate handle must not block the next operation");
+    }
 
     #[test]
     fn saved_stop_survives_reopen_and_cannot_clear_a_newer_id() {
