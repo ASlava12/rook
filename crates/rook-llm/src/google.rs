@@ -24,7 +24,9 @@ mod schema;
 
 const MAX_FRAME_BYTES: usize = 8 << 20;
 const REPLAY: &str = "rook_google_parts_v1";
+const STOP: &str = "STOP";
 const MAX_TOKENS: &str = "MAX_TOKENS";
+const CONTINUATION: &str = "CONTINUATION";
 
 pub struct Config {
     pub base_url: String,
@@ -261,9 +263,9 @@ impl Provider for Google {
         let usage = wire.usage.unwrap_or_default();
         let usage_reported = usage.reported();
         let candidate = wire.candidates.into_iter().next();
-        let finish = candidate.as_ref().and_then(|c| c.finish_reason.clone());
+        let finish = candidate.as_ref().and_then(|c| terminal_reason(c.finish_reason.as_deref()));
         let called = candidate.as_ref().is_some_and(|candidate| candidate.content.parts.iter().any(has_call));
-        if let Some((reason, retryable)) = invalid_finish(finish.as_deref(), called) {
+        if let Some((reason, retryable)) = invalid_finish(finish, called) {
             return Err(LlmError::IncompleteResponse {
                 provider: "google",
                 reason,
@@ -272,26 +274,25 @@ impl Provider for Google {
             });
         }
 
-        let stop_reason = stop_reason(finish.as_deref(), called);
-        let completion_confirmed = finish.is_some();
-        let admit_state = completion_confirmed && stop_reason.allows_tool_calls();
+        let stop_reason = stop_reason(finish, called);
+        let completion_confirmed = confirmed_finish(finish);
+        let admit_state = finish == Some(STOP);
         let mut content = String::new();
         let mut tool_calls = Vec::new();
         let parts = candidate.map(|candidate| candidate.content.parts).unwrap_or_default();
         for part in &parts {
-            if !stop_reason.allows_tool_calls() && has_call(part) {
+            if !admit_state && has_call(part) {
                 continue;
             }
             match Part::project(part, tool_calls.len())? {
                 Piece::Text(text) => content.push_str(&text),
                 Piece::Thought(_) => {}
-                Piece::Call(call) if admit_state => {
+                Piece::Call(call) => {
                     if tool_calls.len() >= crate::stream::MAX_TOOL_CALLS {
                         return Err(LlmError::Decode("Gemini response exceeded the tool call limit".into()));
                     }
                     tool_calls.push(call);
                 }
-                Piece::Call(_) => {}
             }
         }
 
@@ -376,7 +377,8 @@ impl Provider for Google {
                     }
                     for candidate in wire.candidates {
                         let called = call_count > 0 || candidate.content.parts.iter().any(has_call);
-                        if let Some((reason, retryable)) = invalid_finish(candidate.finish_reason.as_deref(), called) {
+                        let reason = terminal_reason(candidate.finish_reason.as_deref());
+                        if let Some((reason, retryable)) = invalid_finish(reason, called) {
                             Err(LlmError::IncompleteResponse {
                                 provider: "google",
                                 reason,
@@ -385,10 +387,10 @@ impl Provider for Google {
                                 usage: usage.reported().then(|| usage.into()),
                             })?;
                         }
-                        if let Some(reason) = candidate.finish_reason {
+                        if let Some(reason) = reason {
                             if finish.is_none() { patience.progress(); }
-                            if finish.as_deref() != Some(MAX_TOKENS) {
-                                finish = Some(reason);
+                            if !matches!(finish.as_deref(), Some(MAX_TOKENS | CONTINUATION)) {
+                                finish = Some(reason.to_owned());
                             }
                         }
                         // A call can be incomplete until the finish reason arrives.
@@ -420,24 +422,26 @@ impl Provider for Google {
             }
 
             if let Some(error) = frames.trailing_error() { Err(error)?; }
-            let stop_reason = stop_reason(finish.as_deref(), call_count > 0);
-            if stop_reason.allows_tool_calls() {
+            let finish = finish.as_deref();
+            let stop_reason = stop_reason(finish, call_count > 0);
+            if finish == Some(STOP) {
                 let mut calls = Vec::with_capacity(call_count);
                 for part in parts.iter().filter(|part| has_call(part)) {
                     if let Piece::Call(call) = Part::project(part, calls.len())? {
                         calls.push(call);
                     }
                 }
-                if finish.is_some() {
-                    if let Some(state) = replay_block(parts, scope) {
-                        yield Delta::ReasoningDone(state);
-                    }
-                    for call in calls {
-                        yield Delta::ToolCall(call);
-                    }
+                if let Some(state) = replay_block(parts, scope) {
+                    yield Delta::ReasoningDone(state);
+                }
+                for call in calls {
+                    yield Delta::ToolCall(call);
                 }
             }
-            yield Delta::ResponseMetadata { usage_reported: usage.reported(), completion_confirmed: finish.is_some() };
+            if finish == Some(CONTINUATION) {
+                yield Delta::IncompleteDetails("Gemini reported CONTINUATION and requires a continuation token to resume.".into());
+            }
+            yield Delta::ResponseMetadata { usage_reported: usage.reported(), completion_confirmed: confirmed_finish(finish) };
             yield Delta::Done {
                 stop_reason,
                 usage: usage.into(),
@@ -447,16 +451,22 @@ impl Provider for Google {
     }
 }
 
-/// `STOP` is what a turn ending in tool calls also reports, so the calls
-/// themselves are what says the turn is not over.
+fn terminal_reason(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|reason| !matches!(*reason, "" | "FINISH_REASON_UNSPECIFIED"))
+}
+
+fn confirmed_finish(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| reason != CONTINUATION)
+}
+
+/// A tool batch can be admitted only after the provider's normal stop.
 fn stop_reason(raw: Option<&str>, called_tools: bool) -> StopReason {
-    let reason = match raw {
+    match raw {
         raw if refused(raw) => StopReason::Refusal,
         Some(MAX_TOKENS) => StopReason::MaxTokens,
-        Some("STOP") => StopReason::EndTurn,
+        Some(STOP) => StopReason::EndTurn.with_tool_calls(called_tools),
         _ => StopReason::Other,
-    };
-    reason.with_tool_calls(called_tools)
+    }
 }
 
 fn refused(raw: Option<&str>) -> bool {

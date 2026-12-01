@@ -11,19 +11,19 @@ use tokio::net::TcpListener;
 
 /// Answers once and hands back what it was sent, so the request can be asserted
 /// on rather than assumed.
-async fn serve(body: &'static str) -> (String, tokio::sync::oneshot::Receiver<String>) {
+async fn serve(body: &str) -> (String, tokio::sync::oneshot::Receiver<String>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut scratch = vec![0u8; 65536];
         let read = socket.read(&mut scratch).await.unwrap_or(0);
         let _ = tx.send(String::from_utf8_lossy(&scratch[..read]).into_owned());
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
         let _ = socket.write_all(response.as_bytes()).await;
     });
     (format!("http://{addr}/v1beta"), rx)
@@ -280,7 +280,7 @@ async fn the_listing_strips_the_prefix_every_name_carries() {
 
 /// Frames as the SSE transport delivers them: each is a whole response object
 /// carrying the next slice, not a diff of one.
-async fn serve_sse(frames: &'static [&'static str]) -> String {
+async fn serve_sse(frames: &[&str]) -> String {
     serve_sse_body(frames.iter().map(|f| format!("data: {f}\n\n")).collect()).await
 }
 
@@ -473,6 +473,54 @@ async fn gemini_accounts_for_thinking_in_buffered_and_streamed_usage() {
     assert!(assembler.completion_confirmed() && assembler.usage_reported());
     let usage = assembler.finish().usage;
     assert_eq!((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (11, 3, 27));
+}
+
+#[tokio::test]
+async fn gemini_releases_tools_only_after_an_explicit_stop() {
+    use futures_util::StreamExt;
+
+    for (reason, confirmed) in [
+        ("", false),
+        ("FINISH_REASON_UNSPECIFIED", false),
+        ("CONTINUATION", false),
+        ("OTHER", true),
+        ("STOP", true),
+    ] {
+        let request = Request::new(vec![Message::user("go")]);
+        let frame = serde_json::json!({"candidates":[{
+            "content":{"parts":[{"text":"visible"},{"functionCall":{"name":"look","args":{}},"thoughtSignature":"signed"}]},
+            "finishReason":reason
+        }],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":3}})
+        .to_string();
+        let (url, _) = serve(&frame).await;
+        let buffered = provider(url).complete_with_metadata(request.clone()).await.unwrap();
+
+        let mut frames = vec![frame.as_str()];
+        if reason == "CONTINUATION" {
+            frames.push(r#"{"candidates":[{"finishReason":"STOP"}]}"#);
+        } else if reason == "STOP" {
+            frames.push(r#"{"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED"}]}"#);
+        }
+        let url = serve_sse(&frames).await;
+        let mut stream = provider(url).stream(request).await.unwrap();
+        let mut assembler = rook_llm::Assembler::default();
+        while let Some(delta) = stream.next().await {
+            assembler.push(delta.unwrap()).unwrap();
+        }
+        if reason == "CONTINUATION" {
+            assert!(assembler.incomplete_details().contains("CONTINUATION"));
+        }
+        assert_eq!(assembler.completion_confirmed(), confirmed, "streamed {reason:?}");
+        assert_eq!(buffered.completion_confirmed, confirmed, "buffered {reason:?}");
+        assert!(assembler.usage_reported() && buffered.usage_reported);
+        let allowed = reason == "STOP";
+        for response in [buffered.response, assembler.finish()] {
+            assert_eq!(response.message.content, "visible");
+            assert_eq!(response.message.tool_calls.len(), usize::from(allowed), "{reason:?}");
+            assert_eq!(response.message.reasoning.len(), usize::from(allowed), "{reason:?}");
+            assert_eq!(response.stop_reason, if allowed { StopReason::ToolUse } else { StopReason::Other });
+        }
+    }
 }
 
 #[tokio::test]
