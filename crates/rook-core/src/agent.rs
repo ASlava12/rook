@@ -56,7 +56,7 @@ mod tool_catalog;
 mod tool_cycles;
 mod tools;
 
-use budget::{cacheable, images_in, measure, prepare_request};
+use budget::{cacheable, fit_tool_results, images_in, measure, prepare_request};
 use compaction::TOO_MUCH_COMPACTION;
 use delegation::{Nursery, drain_uncollected};
 use effects::CHANGES_FILES;
@@ -1506,10 +1506,6 @@ impl<'a> AgentLoop<'a> {
                 }
             }
 
-            // Compaction summarises history; it cannot make one message smaller.
-            // A pasted build log larger than the window would otherwise be sent
-            // whole and come back as a provider error about a limit the user
-            // never saw.
             if images_in(&messages) > crate::attachments::MAX_ATTACHMENTS
                 && messages.iter().any(|message| message.role == Role::Tool && !message.images.is_empty())
                 && crate::tool_images::bound(&mut messages) > 0
@@ -1534,16 +1530,29 @@ impl<'a> AgentLoop<'a> {
                     (request, estimated)
                 }
             };
+            let usable = self.budget.usable();
+            let fixed = tool_tokens.saturating_add(input_overhead);
+            let estimated = if estimated.saturating_add(input_overhead) > usable && fixed < usable {
+                // Only stored tool output can give up room here. Keep the
+                // user's instructions, schemas and reserved generation space.
+                fit_tool_results(
+                    &mut messages,
+                    &mut request,
+                    native_tools,
+                    usable - fixed,
+                    estimated - tool_tokens,
+                )
+                .saturating_add(tool_tokens)
+            } else {
+                estimated
+            };
             let used = estimated.saturating_add(input_overhead);
             if compacted {
                 worth_compacting = used < used_before_compaction;
             }
             on_progress(Progress::Context { used, size: self.budget.window });
-            if used > self.budget.usable() {
-                return Err(CoreError::Llm(rook_llm::LlmError::ContextOverflow {
-                    used,
-                    window: self.budget.usable(),
-                }));
+            if used > usable {
+                return Err(CoreError::Llm(rook_llm::LlmError::ContextOverflow { used, window: usable }));
             }
 
             if images_in(&messages) > crate::attachments::MAX_ATTACHMENTS {
@@ -2340,11 +2349,22 @@ impl<'a> AgentLoop<'a> {
             messages.push(Message::user(told));
             let why = if stuck { "looping" } else { "out of steps" };
             self.rook.log(self.session, EventKind::Note, why, told).ok();
-            let mut request = prepare_request(Cow::Owned(messages), self.native_tools());
-            let used = measure(&request.messages);
+            let native_tools = self.native_tools();
+            let mut request = prepare_request(Cow::Borrowed(&messages), native_tools);
+            let estimate = measure(&request.messages);
             let mut window = self.budget.window;
-            if self.provider.live_context_window() {
+            let live_window = self.provider.live_context_window();
+            if live_window {
                 window = self.refresh_live_ceiling().await;
+            }
+            let used = fit_tool_results(
+                &mut messages,
+                &mut request,
+                native_tools,
+                window.saturating_sub(1),
+                estimate,
+            );
+            if live_window {
                 on_progress(Progress::Context { used, size: window });
             }
             request.effort = Some(self.effort);

@@ -87,6 +87,13 @@ rendered span's limit, including a single oversized entry. The original result
 and event number remain in the journal. This prevents one compiler dump from
 displacing all the surrounding decisions; it does not prune the saved result.
 
+After rebuilding the work request, Rook checks the combined size of its
+messages and tool schemas with room reserved for generation. If more space is
+needed, it shortens saved tool output in the request, starting with older
+results. The result ID still points to the full output through `read_result`.
+User instructions, structured answers from `ask`, and scoped skill text keep
+their existing admission rules.
+
 If a new summary fails, the fallback now retains a bounded beginning and end of
 the previously committed prose summary, labels it as earlier history only, and
 explains that the new span remains unsummarized in `rook session show`. Retained

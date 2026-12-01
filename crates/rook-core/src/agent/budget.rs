@@ -47,6 +47,22 @@ pub(super) fn measure(messages: &[Message]) -> usize {
     messages.iter().map(|m| crate::attachments::tokens(m) + 4).sum()
 }
 
+pub(super) fn fit_tool_results(
+    messages: &mut [Message],
+    request: &mut Request,
+    native_tools: bool,
+    limit: usize,
+    mut used: usize,
+) -> usize {
+    while used > limit && crate::results::shorten_for_context(messages, used - limit) {
+        *request = prepare_request(Cow::Borrowed(messages), native_tools);
+        // Prompted results are quoted again and may join user messages. Each
+        // pass reduces the canonical text, even if wire rounding takes another.
+        used = measure(&request.messages);
+    }
+    used
+}
+
 impl<'a> AgentLoop<'a> {
     /// The system prompt: identity, environment, and the skill catalog.
     ///
@@ -186,5 +202,34 @@ impl<'a> AgentLoop<'a> {
         let asked = self.rook.config.agent.max_output_tokens;
         let cap = if asked == 0 { AUTOMATIC_OUTPUT_LIMIT } else { asked };
         cap_output(window, used, cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prompted_request_is_measured_after_escaping_the_result() {
+        let body = format!("FIRST {} LAST", "evidence \"with quotes\"\n".repeat(400));
+        let result = serde_json::json!({"result_id":9, "rook_source":{
+            "kind":"tool_result", "origin":"read_file", "authority":"data", "content":body
+        }});
+        let mut history = [
+            Message::system("Preserve system instructions."),
+            Message::tool_result("same-call", result.to_string()),
+            Message::user("Preserve current user instructions."),
+        ];
+        let mut request = prepare_request(Cow::Borrowed(&history), false);
+        let used = measure(&request.messages);
+        let limit = used - 1000;
+        let fitted = fit_tool_results(&mut history, &mut request, false, limit, used);
+        assert_eq!(fitted, measure(&request.messages));
+        assert!(fitted <= limit);
+        assert_eq!(request.messages[0].content, "Preserve system instructions.");
+        let combined = &request.messages[1].content;
+        for expected in ["FIRST", "LAST", "same-call", "read_result", "Preserve current user instructions."] {
+            assert!(combined.contains(expected));
+        }
     }
 }

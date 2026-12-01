@@ -60,6 +60,54 @@ pub(crate) fn render(rook: &Rook, event: &Event, body: &str, through: Option<u64
     envelope(name, event.seq, &kept)
 }
 
+/// Free room in the current request while keeping the result's provenance and
+/// retrieval ID. Start with older results so the latest evidence stays intact
+/// whenever there is enough room. The journal and pruning watermark stay as saved.
+pub(crate) fn shorten_for_context(messages: &mut [Message], mut needed: usize) -> bool {
+    let original_need = needed;
+    for message in messages.iter_mut().filter(|message| message.role == Role::Tool) {
+        if needed == 0 {
+            break;
+        }
+        let Ok(mut value) = serde_json::from_str::<Value>(&message.content) else { continue };
+        if value["result_id"].as_u64().is_none() {
+            continue;
+        }
+        let source = &value["rook_source"];
+        if source["kind"] != "tool_result"
+            || source["authority"] != "data"
+            || source["origin"].as_str().is_none_or(protected)
+        {
+            continue;
+        }
+        let original = std::mem::take(&mut value["rook_source"]["content"]);
+        let Some(text) = original.as_str() else { continue };
+        let before = estimate_tokens(&message.content);
+        let mut limit = estimate_tokens(text).saturating_sub(needed);
+        loop {
+            let mut kept =
+                if limit == 0 { String::new() } else { crate::context::shorten_result(text, limit) };
+            let reference_only = kept.is_empty();
+            if reference_only {
+                kept = "[Result exceeds the available context. Use read_result with this result_id to recover it.]".into();
+            }
+            value["rook_source"]["content"] = Value::String(kept);
+            let shown = value.to_string();
+            let cut = before.saturating_sub(estimate_tokens(&shown));
+            if cut >= needed || reference_only {
+                if cut > 0 {
+                    message.content = shown;
+                    needed = needed.saturating_sub(cut);
+                }
+                break;
+            }
+            // Count the escaped envelope and the omission marker as well.
+            limit = limit.saturating_sub(needed - cut);
+        }
+    }
+    needed < original_need
+}
+
 /// Batch changes to the old prefix, rather than invalidating it at every step.
 /// The durable watermark makes resumed turns render precisely the same stubs.
 pub(crate) fn prune(rook: &Rook, session: u128, messages: &mut [Message]) -> Result<usize> {
@@ -281,6 +329,31 @@ pub(crate) fn read(rook: &Rook, session: u128, args: &Value) -> Result<rook_tool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_pressure_shortens_only_stored_tool_data() {
+        let ask =
+            envelope("ask", 1, &json!({"answers":[{"chosen":["user answer".repeat(400)]}]}).to_string());
+        let skill = envelope("load_skill", 2, &"scoped instructions".repeat(400));
+        let transient = crate::sources::tool_result("read_file", &"unsaved result".repeat(400));
+        let stored = envelope("read_file", 3, &format!("FIRST {} LAST", "evidence \n".repeat(700)));
+        let mut messages = [
+            Message::tool_result("question", &ask),
+            Message::tool_result("skill", &skill),
+            Message::tool_result("transient", &transient),
+            Message::tool_result("stored", &stored),
+        ];
+        assert!(shorten_for_context(&mut messages, 700));
+        assert_eq!(messages[0].content, ask);
+        assert_eq!(messages[1].content, skill);
+        assert_eq!(messages[2].content, transient);
+        assert!(messages[3].content.len() < stored.len());
+        assert!(messages[3].content.contains("FIRST") && messages[3].content.contains("LAST"));
+        let result: Value = serde_json::from_str(&messages[3].content).unwrap();
+        assert_eq!(result["result_id"], 3);
+        assert_eq!(result["rook_source"]["authority"], "data");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("stored"));
+    }
     fn read_text(rook: &Rook, session: u128, args: &Value) -> Result<String> {
         read(rook, session, args).map(|result| result.content)
     }

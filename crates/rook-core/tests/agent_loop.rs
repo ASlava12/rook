@@ -8002,6 +8002,66 @@ async fn context_overflow_retries_with_the_unread_tool_result_still_attached() {
 }
 
 #[tokio::test]
+async fn context_overflow_shortens_saved_tool_output_to_fit_the_complete_retry() {
+    use rook_core::context::{ContextBudget, estimate_tokens};
+    use rook_store::EventKind;
+
+    let mut config = Config::default();
+    config.agent.max_replayed_result_tokens = 0;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("saved result with a large fixed request prefix").unwrap();
+    let instructions = format!("PROJECT_INSTRUCTIONS {}", "i".repeat(10_000));
+    std::fs::write(f.workspace.path().join("AGENTS.md"), &instructions).unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Earlier request").unwrap();
+    f.rook.log(session, EventKind::AssistantMessage, "", &"earlier evidence ".repeat(450)).unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Inspect the saved result.").unwrap();
+    let call = f.rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"recent.txt"}"#).unwrap();
+    let output = format!("UNREAD_START {} UNREAD_END", "x".repeat(12_800));
+    let result_id = f.rook.log(session, EventKind::ToolResult, "read_file", &output).unwrap();
+    let provider = Arc::new(RefusesOnce { refused: Mutex::new(false), seen: Default::default() });
+    let seen = provider.seen.clone();
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("Use that result to finish.").await.unwrap();
+    assert_eq!(outcome.reply, "done");
+    let requests = seen.lock().unwrap();
+    let retry = requests.last().unwrap();
+    let used = retry
+        .messages
+        .iter()
+        .map(|message| {
+            estimate_tokens(&message.content)
+                + 4
+                + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string()))
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
+        + serde_json::to_vec(&retry.tools).unwrap().len().div_ceil(4);
+    assert!(used <= ContextBudget::new(8192, f.rook.config.agent.compact_at).usable());
+    assert!(used + retry.max_output_tokens as usize <= 8192);
+    assert!(retry.messages.iter().any(|message| message.role == Role::System && !message.content.is_empty()));
+    assert!(retry.messages.iter().any(|message| message.content.contains("PROJECT_INSTRUCTIONS")));
+    assert!(retry.messages.iter().any(|message| message.content.contains("Use that result to finish.")));
+    assert!(!retry.tools.is_empty());
+    let id = format!("call_{call}");
+    let at = retry
+        .messages
+        .iter()
+        .position(|message| message.tool_call_id.as_deref() == Some(id.as_str()))
+        .expect("the retry still contains an excerpt of the unread result");
+    assert_eq!(retry.messages[at - 1].tool_calls[0].id, id);
+    let result = &retry.messages[at].content;
+    assert!(
+        result.contains("UNREAD_START") && result.contains("UNREAD_END") && result.contains("read_result")
+    );
+    assert!(!result.contains(&output));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(result).unwrap()["result_id"], result_id);
+    let saved = f.rook.store.events(session, result_id, 1).unwrap().remove(0);
+    assert_eq!(f.rook.store.get(&saved.record.body).unwrap(), output.into_bytes());
+}
+
+#[tokio::test]
 async fn what_the_endpoint_refused_is_remembered_for_the_next_turn() {
     let f = fixture();
     let session = f.rook.start_session("window").unwrap();
