@@ -1402,9 +1402,9 @@ impl<'a> AgentLoop<'a> {
             let incoming = self.incoming()?;
             if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
                 latest_user_instruction = Some(instruction);
-                if let Some(rejection) = &mut open_goal_check {
-                    rejection.draft = None;
-                }
+                checked_goal = false;
+                open_goal_check = None;
+                outcome.reply.clear();
             }
             self.hear_agents(&mut messages)?;
             if self.managed_stopped()? {
@@ -2046,7 +2046,7 @@ impl<'a> AgentLoop<'a> {
                     // Autonomy is a task and its boundaries, and this is the
                     // boundary being held: before the turn ends, a checker asks
                     // whether the goal is met and whether anything forbidden was
-                    // done. Once, and only for a turn that did something.
+                    // done. Once per user instruction, and only for a turn that did something.
                     // The front end's turn only: a checker checking itself
                     // against the claim it was handed, or a sub-task checked
                     // against its errand, is a checker per step at every depth.
@@ -2072,6 +2072,22 @@ impl<'a> AgentLoop<'a> {
                             reply: Some(&response.message.content),
                         };
                         let (report, verdict) = self.goal_check(review, &mut outcome, &mut on_progress).await;
+                        let said = self.incoming()?;
+                        if !said.is_empty() {
+                            messages.push(carried.clone());
+                            if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
+                                self.rook
+                                    .log(self.session, EventKind::Note, "goal check superseded", &report)
+                                    .ok();
+                                latest_user_instruction = Some(instruction);
+                                checked_goal = false;
+                                open_goal_check = None;
+                                outcome.reply.clear();
+                                needs_live_window_refresh = true;
+                                continue;
+                            }
+                            messages.pop();
+                        }
                         self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
                         match verdict {
                             Some("fails") => {
@@ -2151,9 +2167,9 @@ impl<'a> AgentLoop<'a> {
                             messages.push(carried.clone());
                             if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
                                 latest_user_instruction = Some(instruction);
-                                if let Some(rejection) = &mut open_goal_check {
-                                    rejection.draft = None;
-                                }
+                                checked_goal = false;
+                                open_goal_check = None;
+                                outcome.reply.clear();
                             }
                             continue;
                         }
@@ -2247,9 +2263,9 @@ impl<'a> AgentLoop<'a> {
                 messages.push(carried.clone());
                 if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
                     latest_user_instruction = Some(instruction);
-                    if let Some(rejection) = &mut open_goal_check {
-                        rejection.draft = None;
-                    }
+                    checked_goal = false;
+                    open_goal_check = None;
+                    outcome.reply.clear();
                 }
                 continue;
             }

@@ -9312,6 +9312,57 @@ async fn the_same_confirmation_can_follow_a_successful_correction() {
 }
 
 #[tokio::test]
+async fn steering_during_a_goal_review_supersedes_its_verdict() {
+    let task = "Read the port in config.rs and report it.";
+    let new_task = "Give me only a plan to check the port. Leave the file unchanged.";
+    for verdict in ["holds", "fails"] {
+        let f = fixture();
+        let session = f.rook.start_session("steer during goal review").unwrap();
+        std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+        let read = call("read_file", serde_json::json!({"path":"config.rs"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            read.clone(),
+            reply("The port is 8443."),
+            read.clone(),
+            reply(&format!("Old verdict marker.\nVERDICT: {verdict}")),
+            reply("Plan: read config.rs and report the PORT constant."),
+            read,
+            reply("The plan names the relevant file and constant.\nVERDICT: holds"),
+        ]));
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        let steer = agent.interjections.clone();
+        let mut sent = false;
+        let outcome = agent
+            .run_with(task, |event| {
+                if matches!(event, rook_core::agent::Progress::Delegating { .. }) && !sent {
+                    sent = true;
+                    steer.say(new_task);
+                }
+            })
+            .await
+            .unwrap();
+        assert!(sent);
+        assert_eq!(outcome.stopped, "end_turn");
+        assert_eq!(outcome.reply, "Plan: read config.rs and report the PORT constant.");
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 7, "the latest criteria get their own review");
+        let review = &requests[5].messages.last().unwrap().content;
+        assert!(review.contains(new_task));
+        assert!(review.contains("\"kind\":\"latest_instruction\""));
+        assert!(requests[4].messages.iter().all(|message| !message.content.contains("Old verdict marker")));
+        let notes = f.rook.transcript(session, 0, 100, 2048).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|entry| entry.label == "goal check superseded"
+                    && entry.body.contains("Old verdict marker"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn steering_can_change_what_a_repeated_answer_means() {
     let f = fixture();
     let session = f.rook.start_session("steer the revision").unwrap();
@@ -9320,9 +9371,11 @@ async fn steering_can_change_what_a_repeated_answer_means() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         read.clone(),
         reply("1443"),
-        read,
+        read.clone(),
         reply("config.rs says 8443.\nVERDICT: fails"),
         reply("1443"),
+        read,
+        reply("The user requested the literal code 1443.\nVERDICT: holds"),
     ]));
     let requests = provider.share();
     let mut agent = AgentLoop::new(&f.rook, provider, session);
