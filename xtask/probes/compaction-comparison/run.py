@@ -136,25 +136,28 @@ context_window=65536
                             and record['checks'] == [{'term': 'default unchanged', 'preserved': True}]
                             for record in records))
 
-        rejected = [cases[mode]['records'][0] for mode in ['incomplete', 'empty', 'unreported']
+        rejected = [cases[mode]['records'][0] for mode in ['incomplete', 'empty', 'unreported', 'limited']
                     if cases[mode]['records']]
         checks = {
             'incomplete_response_stops_comparison': stopped(cases['incomplete']),
             'empty_summary_stops_comparison': stopped(cases['empty']),
             'unreported_usage_stops_comparison': stopped(cases['unreported']),
-            'ineligible_arms_have_no_quality_scores': len(rejected) == 3 and all(record['checks'] == [] for record in rejected),
-            'diagnostics_and_usage_are_retained': (len(rejected) == 3 and all(record['usage'] and record.get('model_receipt') for record in rejected)
+            'ineligible_arms_have_no_quality_scores': len(rejected) == 4 and all(record['checks'] == [] for record in rejected),
+            'diagnostics_and_usage_are_retained': (len(rejected) == 4 and all(record['usage'] and record.get('model_receipt') for record in rejected)
                 and rejected[0].get('compaction_outcome') == 'source_fallback'
                 and rejected[0].get('model_receipt', {}).get('complete') is False
                 and rejected[1].get('compaction_outcome') == 'source_fallback'
                 and rejected[2].get('compaction_outcome') == 'summary'
-                and rejected[2].get('model_receipt', {}).get('usage_reported') is False),
+                and rejected[2].get('model_receipt', {}).get('usage_reported') is False
+                and rejected[3].get('compaction_outcome') == 'source_fallback'
+                and rejected[3].get('model_receipt', {}).get('complete') is True
+                and rejected[3].get('model_receipt', {}).get('usage_reported') is True),
             'confirmed_summary_retains_abba': paired(cases['confirmed']),
             'confirmed_reasoning_summary_retains_abba': paired(cases['reasoning']),
             'admitted_output_budget_recorded': all(record.get('admitted_output_tokens') == record['output_budget']
                                                   for case in cases.values() for record in case['records']),
-            'termination_and_truncation_reported': (len(rejected) == 3 and paired(cases['limited'])
-                and all(record.get('stop_reason') == 'max_tokens' and record.get('truncated') is True for record in cases['limited']['records'])
+            'termination_and_truncation_reported': (len(rejected) == 4 and stopped(cases['limited'])
+                and rejected[3].get('stop_reason') == 'max_tokens' and rejected[3].get('truncated') is True
                 and all(record.get('stop_reason') == 'end_turn' and record.get('truncated') is False
                         for mode in ['confirmed', 'reasoning'] for record in cases[mode]['records'])
                 and rejected[0].get('truncated') is None),
@@ -163,7 +166,8 @@ context_window=65536
                 and all(record.get('text_bytes', 0) > 0 and record.get('reasoning_text_bytes') == 0 for record in cases['confirmed']['records'])),
             'all_fixtures_admitted_before_any_request': (admission['exit'] != 0 and admission['requests'] == 0
                 and not admission['stdout'].strip() and 'fixture entry/check ceiling exceeded' in admission['stderr']),
-            'exact_owned_streaming_requests': len(calls) == 15 and all(call['stream'] is True and call['model'] == 'fixture' for call in calls),
+            'exact_owned_streaming_requests': ([call['budget'] for call in calls] == [2048] * 3 + [2048, 4096, 4096, 2048] * 2 + [2048]
+                and all(call['stream'] is True and call['model'] == 'fixture' for call in calls)),
         }
         report = {'binary': str(binary), 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                   'checks': checks, 'cases': cases, 'calls': calls, 'admission': admission, 'quality_experiment': False}
