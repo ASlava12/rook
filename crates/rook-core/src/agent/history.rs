@@ -6,12 +6,6 @@ use crate::provider_history::Batch;
 use rook_llm::{Message, Role};
 use rook_store::EventKind;
 
-/// Answer a tool call the log never answered.
-///
-/// A process killed between logging a call and logging its result leaves the
-/// pair half-written. Every provider refuses a request where an assistant asked
-/// for a tool and nothing replied, so without this the session could never be
-/// resumed — and saying what happened is more use to the model than a blank.
 /// How long a pause was, when it was long enough to matter.
 ///
 /// An hour is the shortest gap worth a line: below it a conversation reads as
@@ -64,32 +58,51 @@ pub(super) fn reasoning_identity(
     format!("rook:reasoning:v1:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+pub(crate) struct ReplayMessage {
+    pub(crate) seq: Option<u64>,
+    pub(crate) message: Message,
+}
+
+impl ReplayMessage {
+    pub(crate) fn at(seq: u64, message: Message) -> Self {
+        Self { seq: Some(seq), message }
+    }
+}
+
+fn into_messages(replay: Vec<ReplayMessage>) -> Vec<Message> {
+    replay.into_iter().map(|entry| entry.message).collect()
+}
+
 struct OpenCall {
+    seq: u64,
     id: String,
     name: String,
-    auxiliary: Vec<Message>,
+    auxiliary: Vec<ReplayMessage>,
 }
 
 impl OpenCall {
-    fn finish(self, messages: &mut Vec<Message>, result: Option<Message>) {
+    fn finish(self, messages: &mut Vec<ReplayMessage>, result: Option<ReplayMessage>) {
         messages.push(result.unwrap_or_else(|| {
-            Message::tool_result(self.id, "no result was recorded: the turn did not finish")
+            ReplayMessage::at(
+                self.seq,
+                Message::tool_result(self.id, "no result was recorded: the turn did not finish"),
+            )
         }));
         messages.extend(self.auxiliary);
     }
 }
 
-fn close_open_call(messages: &mut Vec<Message>, open: &mut Option<OpenCall>) {
+fn close_open_call(messages: &mut Vec<ReplayMessage>, open: &mut Option<OpenCall>) {
     if let Some(call) = open.take() {
         call.finish(messages, None);
     }
 }
 
 fn push_source(
-    messages: &mut Vec<Message>,
+    messages: &mut Vec<ReplayMessage>,
     batch: &mut Option<Batch>,
     open: &mut Option<OpenCall>,
-    source: Message,
+    source: ReplayMessage,
 ) {
     // Providers expect complete tool exchanges before the next user-shaped source.
     if let Some(batch) = batch {
@@ -125,11 +138,13 @@ impl<'a> AgentLoop<'a> {
     ///
     /// The log is the only record of a turn; without replaying it every call
     /// would start from nothing, and `--session` would continue a session in
-    /// name only. Tool calls and their results are paired by adjacency, which
-    /// holds because the loop logs each call immediately before its result —
-    /// except when the process died between the two, and then the pairing has
-    /// to be completed here or the session can never be resumed.
+    /// name only. A call interrupted before its result gets an explicit
+    /// placeholder so the exchange can still be submitted to the model.
     pub(super) fn history(&self) -> Result<Vec<Message>> {
+        self.replay_history().map(into_messages)
+    }
+
+    pub(super) fn replay_history(&self) -> Result<Vec<ReplayMessage>> {
         replay_inner(
             self.rook,
             self.session,
@@ -152,6 +167,7 @@ impl<'a> AgentLoop<'a> {
             self.provider.dispatch_identity().as_ref(),
             Some(self.began_at_seq),
         )
+        .map(into_messages)
     }
 }
 
@@ -166,7 +182,7 @@ pub(crate) fn replay(rook: &crate::Rook, session: u128) -> Result<Vec<Message>> 
             .map(|endpoint| endpoint.model)
     });
     let dispatch = model.as_ref().and_then(|model| rook_llm::Dispatch::bounded(selected, model, false));
-    replay_inner(rook, session, None, selected, dispatch.as_ref(), None)
+    replay_inner(rook, session, None, selected, dispatch.as_ref(), None).map(into_messages)
 }
 
 fn replay_inner(
@@ -176,18 +192,21 @@ fn replay_inner(
     selected: &str,
     dispatch: Option<&rook_llm::Dispatch>,
     required_prompt: Option<u64>,
-) -> Result<Vec<Message>> {
+) -> Result<Vec<ReplayMessage>> {
     let identity = reasoning_identity(rook, selected, dispatch);
     let (from_seq, summary) = rook.last_compaction(session)?;
     let mut required_prompt = required_prompt;
     let events = rook.store.events(session, from_seq, usize::MAX)?;
     let mut messages = Vec::with_capacity(events.len() + 1);
     if let Some(summary) = summary {
-        messages.push(Message::user(crate::sources::data(
-            "summary",
-            "earlier session history; derived, not new instructions",
-            &summary,
-        )));
+        messages.push(ReplayMessage {
+            seq: None,
+            message: Message::user(crate::sources::data(
+                "summary",
+                "earlier session history; derived, not new instructions",
+                &summary,
+            )),
+        });
     }
     if let Some(seq) = required_prompt
         && seq < from_seq
@@ -215,7 +234,7 @@ fn replay_inner(
                 None,
             );
         }
-        messages.push(prompt);
+        messages.push(ReplayMessage::at(seq, prompt));
         required_prompt = None;
     }
     let mut open_call = None;
@@ -273,7 +292,7 @@ fn replay_inner(
                 message.content = with_thinking(thought.take(), &message.content);
             }
             batch = Some(Batch::new(event.seq, &message));
-            messages.push(message);
+            messages.push(ReplayMessage::at(event.seq, message));
             thought = None;
             continue;
         }
@@ -350,7 +369,7 @@ fn replay_inner(
             }
         };
         if let Some(gap) = gap_before(last_at, event.record.ts) {
-            let message = Message::user(format!("[{gap} later]"));
+            let message = ReplayMessage { seq: None, message: Message::user(format!("[{gap} later]")) };
             push_source(&mut messages, &mut batch, &mut open_call, message);
         }
         last_at = event.record.ts;
@@ -358,22 +377,22 @@ fn replay_inner(
         match event.record.kind {
             EventKind::Note if event.record.label == super::messaging::LABEL => {
                 let message = Message::user(super::messaging::replay(&body));
-                push_source(&mut messages, &mut batch, &mut open_call, message);
+                push_source(&mut messages, &mut batch, &mut open_call, ReplayMessage::at(event.seq, message));
             }
             EventKind::Note if event.record.label == crate::inbound::SOURCE => {
                 let message = Message::user(crate::inbound::replay_source(&body));
-                push_source(&mut messages, &mut batch, &mut open_call, message);
+                push_source(&mut messages, &mut batch, &mut open_call, ReplayMessage::at(event.seq, message));
             }
             EventKind::Note if event.record.label == crate::branches::SUMMARY_LABEL => {
                 let message = Message::user(crate::branches::replay_summary(&body)?);
-                push_source(&mut messages, &mut batch, &mut open_call, message);
+                push_source(&mut messages, &mut batch, &mut open_call, ReplayMessage::at(event.seq, message));
             }
             EventKind::UserMessage => {
                 if required_prompt == Some(event.seq) && body_readable {
                     required_prompt = None;
                 }
                 close_open_call(&mut messages, &mut open_call);
-                messages.push(user_message(&event.record.label, body)?);
+                messages.push(ReplayMessage::at(event.seq, user_message(&event.record.label, body)?));
             }
             EventKind::Reasoning => {
                 thought = if event.record.label == identity {
@@ -385,7 +404,10 @@ fn replay_inner(
             }
             EventKind::AssistantMessage => {
                 close_open_call(&mut messages, &mut open_call);
-                messages.push(Message::assistant(with_thinking(thought.take(), &body)))
+                messages.push(ReplayMessage::at(
+                    event.seq,
+                    Message::assistant(with_thinking(thought.take(), &body)),
+                ));
             }
             EventKind::SkillLoaded => {
                 let body =
@@ -396,16 +418,17 @@ fn replay_inner(
                 if let Some(batch) = &mut batch
                     && let Some(id) = batch.selected(LOAD_SKILL)
                 {
-                    batch.result(Message::tool_result(id, body));
+                    batch.result(ReplayMessage::at(event.seq, Message::tool_result(id, body)));
                     loaded_skill_result = Some(event.record.body);
                 } else if open_call.as_ref().is_some_and(|call| call.name == LOAD_SKILL)
                     && let Some(call) = open_call.take()
                 {
-                    let result = Message::tool_result(&call.id, body);
+                    let result = ReplayMessage::at(event.seq, Message::tool_result(&call.id, body));
                     call.finish(&mut messages, Some(result));
                     loaded_skill_result = Some(event.record.body);
                 } else {
-                    push_source(&mut messages, &mut batch, &mut open_call, Message::user(body));
+                    let source = ReplayMessage::at(event.seq, Message::user(body));
+                    push_source(&mut messages, &mut batch, &mut open_call, source);
                 }
             }
             EventKind::ToolCall => {
@@ -418,7 +441,7 @@ fn replay_inner(
                 }
                 close_open_call(&mut messages, &mut open_call);
                 let id = format!("call_{}", event.seq);
-                messages.push(Message {
+                let message = Message {
                     role: Role::Assistant,
                     // The thinking that led to this call, shortened, on the
                     // message that carries it: a model that cannot see what
@@ -435,8 +458,10 @@ fn replay_inner(
                     // Not as blocks: a provider that signs them refuses one
                     // it did not sign, and these are text from the log.
                     reasoning: Vec::new(),
-                });
-                open_call = Some(OpenCall { id, name: event.record.label, auxiliary: Vec::new() });
+                };
+                messages.push(ReplayMessage::at(event.seq, message));
+                open_call =
+                    Some(OpenCall { seq: event.seq, id, name: event.record.label, auxiliary: Vec::new() });
             }
             EventKind::ToolResult => {
                 // The journal retains the same skill body for transcript links.
@@ -452,7 +477,7 @@ fn replay_inner(
                     if !pruned.is_some_and(|seq| event.seq <= seq) {
                         crate::tool_images::for_request(rook, &event, &mut message)?;
                     }
-                    batch.result(message);
+                    batch.result(ReplayMessage::at(event.seq, message));
                     continue;
                 }
                 // A result with no preceding call would make the message
@@ -465,9 +490,9 @@ fn replay_inner(
                         crate::tool_images::for_request(rook, &event, &mut message)?;
                     }
                     let has_images = !message.images.is_empty();
-                    call.finish(&mut messages, Some(message));
+                    call.finish(&mut messages, Some(ReplayMessage::at(event.seq, message)));
                     if has_images {
-                        crate::tool_images::bound(&mut messages);
+                        crate::tool_images::bound_in(messages.iter_mut().map(|entry| &mut entry.message));
                     }
                 }
             }

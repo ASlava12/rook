@@ -259,9 +259,13 @@ pub(crate) fn tokens(rook: &Rook, event: &Event) -> Result<usize> {
 /// during admission, not only after all those calls have accumulated images.
 /// The newest pixels win; omitted originals stay in their companion events.
 pub(crate) fn bound(messages: &mut [rook_llm::Message]) -> usize {
+    bound_in(messages.iter_mut())
+}
+
+pub(crate) fn bound_in<'a>(messages: impl DoubleEndedIterator<Item = &'a mut rook_llm::Message>) -> usize {
     let mut room = crate::attachments::MAX_ATTACHMENTS;
     let mut omitted = 0;
-    for message in messages.iter_mut().rev() {
+    for message in messages.rev() {
         let keep = room.min(message.images.len());
         let dropped = message.images.len() - keep;
         room -= keep;

@@ -5401,6 +5401,101 @@ async fn skill_completion_links_each_saved_answer_without_wrapping_loaded_instru
 }
 
 #[tokio::test]
+async fn compaction_keeps_a_parallel_batch_that_fits_the_replayed_tail() {
+    use rook_core::context::{ContextBudget, estimate_tokens};
+    use rook_store::EventKind;
+
+    const WINDOW: usize = 4000;
+    let f = fixture();
+    let session = f.rook.start_session("parallel batch in the retained tail").unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Earlier request").unwrap();
+    let earlier =
+        f.rook.log(session, EventKind::AssistantMessage, "", &"earlier evidence ".repeat(300)).unwrap();
+    std::fs::write(f.workspace.path().join("one.txt"), "first saved evidence").unwrap();
+    std::fs::write(f.workspace.path().join("two.txt"), "second saved evidence").unwrap();
+    let mut batch = call("read_file", serde_json::json!({"path":"one.txt", "padding":"a".repeat(900)}));
+    batch.message.content = "Inspecting both files.".into();
+    batch.message.tool_calls[0].id = "first-original".into();
+    batch.message.tool_calls.push(ToolCall {
+        id: "second-original".into(),
+        name: "read_file".into(),
+        arguments: serde_json::json!({"path":"two.txt", "padding":"b".repeat(900)}),
+    });
+    let provider = Arc::new(ScriptedProvider::new(vec![batch, reply("Both files were inspected.")]));
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("Inspect the files.").await.unwrap();
+    assert_eq!(outcome.tools_called, ["read_file", "read_file"]);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("The earlier request was answered.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.set_window_for_test(WINDOW);
+    let keep = ContextBudget::new(WINDOW, f.rook.config.agent.compact_at).threshold() / 3;
+    let history = agent.history_for_test().unwrap();
+    let at = history.iter().position(|message| message.tool_calls.len() == 2).unwrap();
+    let arguments =
+        history[at].tool_calls.iter().map(|call| estimate_tokens(&call.arguments.to_string())).sum::<usize>();
+    let tail =
+        arguments + history[at..].iter().map(|message| estimate_tokens(&message.content)).sum::<usize>();
+    assert!(
+        tail < keep && tail + arguments > keep,
+        "replayed={tail}, journal duplicates={arguments}, keep={keep}"
+    );
+
+    agent.compact_now().await;
+    let (from, summary) = f.rook.last_compaction(session).unwrap();
+    assert!(summary.is_some() && earlier < from, "fixture did not compact its old prefix");
+    let history = agent.history_for_test().unwrap();
+    let at = history
+        .iter()
+        .position(|message| message.tool_calls.len() == 2)
+        .expect("the batch fits in the retained tail");
+    for (result, (id, evidence)) in history[at + 1..at + 3]
+        .iter()
+        .zip([("first-original", "first saved evidence"), ("second-original", "second saved evidence")])
+    {
+        assert_eq!(result.tool_call_id.as_deref(), Some(id));
+        assert!(result.content.contains(evidence));
+    }
+}
+
+#[tokio::test]
+async fn compaction_budgets_the_pruned_result_stub_at_its_replayed_size() {
+    use rook_store::EventKind;
+
+    let mut config = Config::default();
+    config.agent.prune_tool_results_keep_tokens = 0;
+    config.agent.prune_tool_results_min_tokens = 1;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("pruned result in the retained tail").unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Earlier request").unwrap();
+    f.rook.log(session, EventKind::AssistantMessage, "", &"earlier evidence ".repeat(300)).unwrap();
+    f.rook.log(session, EventKind::UserMessage, "", "Inspect the saved outputs.").unwrap();
+    let call = f.rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"old.txt"}"#).unwrap();
+    let raw = "large archived evidence ".repeat(500);
+    let result = f.rook.log(session, EventKind::ToolResult, "read_file", &raw).unwrap();
+    for _ in 0..8 {
+        f.rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"new.txt"}"#).unwrap();
+        f.rook.log(session, EventKind::ToolResult, "read_file", "small result").unwrap();
+    }
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("The outputs were inspected.")]));
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("Review their status.").await.unwrap();
+    assert_eq!(outcome.compactions, 0);
+
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("The earlier request was answered.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.set_window_for_test(4000);
+    let id = format!("call_{call}");
+    let stub = |message: &Message| {
+        message.tool_call_id.as_deref() == Some(id.as_str()) && message.content.contains("Old result omitted")
+    };
+    assert!(agent.history_for_test().unwrap().iter().any(stub));
+    agent.compact_now().await;
+    assert!(f.rook.last_compaction(session).unwrap().1.is_some());
+    assert!(agent.history_for_test().unwrap().iter().any(stub));
+    let event = f.rook.store.events(session, result, 1).unwrap().remove(0);
+    assert_eq!(f.rook.store.get(&event.record.body).unwrap(), raw.into_bytes());
+}
+
+#[tokio::test]
 async fn compaction_keeps_the_load_skill_call_with_its_result() {
     use rook_core::context::{ContextBudget, estimate_tokens};
     use rook_store::EventKind;
@@ -5423,9 +5518,10 @@ async fn compaction_keeps_the_load_skill_call_with_its_result() {
     assert!(call.seq < skill.seq && skill.seq < result.seq);
     let cost = estimate_tokens(&result.body);
     assert_eq!(estimate_tokens(&skill.body), cost);
-    // Fit the result but leave only half a copy of the skill in the tail budget.
+    // The duplicate tool-result record costs nothing. Leave enough room to
+    // reach that record but only half the budget needed for the real skill.
     let keep = ContextBudget::new(WINDOW, f.rook.config.agent.compact_at).threshold() / 3;
-    let tail = "x".repeat(4 * (keep - estimate_tokens("Loaded.") - cost - cost / 2));
+    let tail = "x".repeat(4 * (keep - estimate_tokens("Loaded.") - cost / 2));
     f.rook.log(session, EventKind::AssistantMessage, "", &tail).unwrap();
 
     let provider = Arc::new(ScriptedProvider::new(vec![reply("The earlier request was answered.")]));

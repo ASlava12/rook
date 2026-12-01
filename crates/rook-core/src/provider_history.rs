@@ -8,7 +8,7 @@ use rook_llm::{Message, Response, Role};
 use rook_store::{Event, EventKind, Kind, NewEvent};
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, Result, Rook, Vault};
+use crate::{CoreError, Result, Rook, Vault, agent::history::ReplayMessage};
 
 pub(crate) const LABEL: &str = "rook:assistant-state:v1";
 pub(crate) const CALL: &str = "rook:call-state:v1";
@@ -204,8 +204,8 @@ pub(crate) struct Batch {
     pub seq: u64,
     calls: Vec<rook_llm::ToolCall>,
     selected: Option<String>,
-    results: Vec<Message>,
-    pub auxiliary: Vec<Message>,
+    results: Vec<ReplayMessage>,
+    pub auxiliary: Vec<ReplayMessage>,
 }
 
 impl Batch {
@@ -238,33 +238,38 @@ impl Batch {
         self.selected.as_deref().filter(|id| self.calls.iter().any(|c| c.id == *id && c.name == name))
     }
 
-    pub fn result(&mut self, message: Message) {
-        if let Some(slot) = self.results.iter_mut().find(|old| old.tool_call_id == message.tool_call_id) {
-            *slot = message;
+    pub fn result(&mut self, result: ReplayMessage) {
+        if let Some(slot) =
+            self.results.iter_mut().find(|old| old.message.tool_call_id == result.message.tool_call_id)
+        {
+            *slot = result;
         } else {
-            self.results.push(message);
+            self.results.push(result);
         }
-        crate::tool_images::bound(&mut self.results);
+        crate::tool_images::bound_in(self.results.iter_mut().map(|entry| &mut entry.message));
     }
 
-    pub fn finish(mut self, messages: &mut Vec<Message>) {
-        let has_images = self.results.iter().any(|message| !message.images.is_empty());
+    pub fn finish(mut self, messages: &mut Vec<ReplayMessage>) {
+        let has_images = self.results.iter().any(|result| !result.message.images.is_empty());
         for call in self.calls {
             let result = self
                 .results
                 .iter()
-                .position(|m| m.tool_call_id.as_deref() == Some(call.id.as_str()))
+                .position(|result| result.message.tool_call_id.as_deref() == Some(call.id.as_str()))
                 .map(|at| self.results.remove(at));
             messages.push(result.unwrap_or_else(|| {
-                Message::tool_result(
-                    call.id,
-                    "no result was recorded: the turn did not finish; inspect effects before retrying",
+                ReplayMessage::at(
+                    self.seq,
+                    Message::tool_result(
+                        call.id,
+                        "no result was recorded: the turn did not finish; inspect effects before retrying",
+                    ),
                 )
             }));
         }
         messages.append(&mut self.auxiliary);
         if has_images {
-            crate::tool_images::bound(messages);
+            crate::tool_images::bound_in(messages.iter_mut().map(|entry| &mut entry.message));
         }
     }
 }

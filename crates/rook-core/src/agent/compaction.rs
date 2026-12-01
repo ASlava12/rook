@@ -1,7 +1,6 @@
 //! Bounded history summaries and context-window recovery.
 
 use super::AgentLoop;
-use super::budget::images_in;
 use crate::context::estimate_tokens;
 use crate::error::{CoreError, Result};
 use futures_util::StreamExt;
@@ -249,9 +248,17 @@ impl<'a> AgentLoop<'a> {
             })
             .collect();
 
-        let mut text_costs: std::collections::BTreeMap<_, _> =
-            entries.iter().map(|entry| (entry.seq, estimate_tokens(&entry.body))).collect();
-        let mut attachment_costs = std::collections::BTreeMap::new();
+        // Several journal entries can describe one message. Charge the message
+        // that replay produced, including any result pruning or omitted images.
+        let mut costs = std::collections::BTreeMap::<u64, usize>::new();
+        let mut image_count = 0;
+        for entry in self.replay_history()? {
+            image_count += entry.message.images.len();
+            if let Some(seq) = entry.seq {
+                *costs.entry(seq).or_default() += crate::attachments::tokens(&entry.message);
+            }
+        }
+        let cost = |entry: &crate::TranscriptEntry| costs.get(&entry.seq).copied().unwrap_or_default();
         let mut tool_images = std::collections::BTreeSet::new();
         let events = self.rook.store.events(self.session, from_seq, usize::MAX)?;
         // Usage is logged for a tool-only model reply; otherwise the assistant
@@ -265,36 +272,11 @@ impl<'a> AgentLoop<'a> {
             })
             .map(|event| event.seq);
         for event in &events {
-            if event.record.kind == EventKind::Note && event.record.label == crate::provider_history::LABEL {
-                // The transcript shows only a preview. Count the arguments
-                // and any opaque state retained with the response.
-                let saved = crate::provider_history::load(self.rook, event)?;
-                attachment_costs.insert(event.seq, crate::attachments::tokens(&saved.message));
-            } else if event.record.kind == EventKind::UserMessage
-                && event.record.label == crate::attachments::LABEL
+            if event.record.kind == EventKind::ToolResult
+                && (event.record.label != crate::browser::TOOL || self.rook.config.browser.include_images)
+                && crate::tool_images::companion(self.rook, event)?.is_some()
             {
-                let bytes = self.rook.store.get(&event.record.body)?;
-                let message = crate::attachments::decode(&String::from_utf8_lossy(&bytes))?;
-                attachment_costs.insert(event.seq, crate::attachments::tokens(&message));
-            } else if event.record.kind == EventKind::ToolResult {
-                let mut image_message = Message::tool_result("", "");
-                crate::tool_images::for_request(self.rook, event, &mut image_message)?;
-                if !image_message.content.is_empty() {
-                    *text_costs.entry(event.seq).or_default() +=
-                        crate::context::estimate_tokens(&image_message.content);
-                }
-                if !image_message.images.is_empty() {
-                    tool_images.insert(event.seq);
-                    let text = text_costs.get(&event.seq).copied().unwrap_or(0);
-                    attachment_costs.insert(
-                        event.seq,
-                        text + image_message
-                            .images
-                            .iter()
-                            .map(rook_llm::Image::estimated_tokens)
-                            .sum::<usize>(),
-                    );
-                }
+                tool_images.insert(event.seq);
             }
         }
 
@@ -307,7 +289,7 @@ impl<'a> AgentLoop<'a> {
         let mut kept = 0;
         let mut split = entries.len();
         for entry in entries.iter().rev() {
-            kept += attachment_costs.get(&entry.seq).copied().unwrap_or_else(|| estimate_tokens(&entry.body));
+            kept += cost(entry);
             if kept > keep {
                 break;
             }
@@ -316,8 +298,7 @@ impl<'a> AgentLoop<'a> {
         if let Some(latest) = entries.iter().rposition(|e| e.kind == "user") {
             // Bound wire size as well as token estimates: even a one-pixel image
             // can contain megabytes of metadata. Keep the newest user request.
-            let history = self.history()?;
-            if images_in(&history) > crate::attachments::MAX_ATTACHMENTS
+            if image_count > crate::attachments::MAX_ATTACHMENTS
                 && let Some(old) =
                     entries[..latest].iter().rposition(|e| e.label == crate::attachments::LABEL)
             {
@@ -340,7 +321,7 @@ impl<'a> AgentLoop<'a> {
                 }
             }
         }
-        if images_in(&self.history()?) > crate::attachments::MAX_ATTACHMENTS
+        if image_count > crate::attachments::MAX_ATTACHMENTS
             && let Some(old) = entries.iter().rposition(|entry| {
                 tool_images.contains(&entry.seq) && seen_through.is_some_and(|seen| entry.seq < seen)
             })
@@ -359,17 +340,14 @@ impl<'a> AgentLoop<'a> {
             let before = entries.partition_point(|entry| entry.seq < start);
             let end = crate::provider_history::batch_end(&events, start);
             let after = end.map(|seq| entries.partition_point(|entry| entry.seq < seq));
-            let cost: usize = entries[before..after.unwrap_or(entries.len())]
-                .iter()
-                .map(|entry| {
-                    attachment_costs.get(&entry.seq).copied().unwrap_or_else(|| estimate_tokens(&entry.body))
-                })
-                .sum();
+            let batch_cost: usize = entries[before..after.unwrap_or(entries.len())].iter().map(cost).sum();
             // A batch larger than the retained tail must eventually leave as
             // a whole. Keep unseen results; once a later response consumed
             // them, retaining the huge state forever would prevent compaction.
             split = match (end, after) {
-                (Some(end), Some(after)) if cost > keep && seen_through.is_some_and(|seq| seq >= end) => {
+                (Some(end), Some(after))
+                    if batch_cost > keep && seen_through.is_some_and(|seq| seq >= end) =>
+                {
                     after
                 }
                 _ => before,

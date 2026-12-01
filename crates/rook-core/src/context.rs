@@ -338,7 +338,10 @@ pub fn reaches_the_model(kind: rook_store::EventKind) -> bool {
 pub(crate) fn record_reaches_the_model(kind: rook_store::EventKind, label: &str) -> bool {
     reaches_the_model(kind)
         || (kind == rook_store::EventKind::Note
-            && (label == crate::branches::SUMMARY_LABEL || label == crate::agent::messaging::LABEL))
+            && matches!(
+                label,
+                crate::branches::SUMMARY_LABEL | crate::agent::messaging::LABEL | crate::inbound::SOURCE
+            ))
 }
 
 /// How much of a thought is carried into the next request.
