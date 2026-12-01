@@ -94,7 +94,7 @@ jobs:
     needs: [plan, tag, build]
     if: always() && needs.tag.result == 'success' && (needs.build.result == 'success' || needs.plan.outputs.has_draft == 'true')
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: write
       actions: read
@@ -109,6 +109,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: python xtask/periodic-release/verify.py $env:RELEASE_TAG
         env:
           GH_TOKEN: ${{ github.token }}

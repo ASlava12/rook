@@ -45,7 +45,8 @@ def main():
     (evidence / "source.json").write_text(json.dumps({
         "tag": tag, "source": source, "recipe": recipe, "run_url": build["url"],
     }), encoding="utf-8")
-    binaries = Path(json.loads(verify)["host_package"]) / "bin"
+    package = Path(json.loads(verify)["host_package"])
+    binaries = package / "bin"
     for probe in ("credit-output", "deferred-work"):
         args = [sys.executable, f"xtask/probes/{probe}/run.py", "--bin-dir", str(binaries)]
         if probe == "credit-output":
@@ -53,6 +54,24 @@ def main():
         native = output(*args, env=runtime_env)
         print(native, end="")
         (evidence / f"{probe}.json").write_text(native, encoding="utf-8")
+    browser = output(
+        "node", "xtask/probes/web-workspace/run.mjs", "--bin-dir", str(binaries),
+        "--web-dir", str(package / "share/rook/web"), env=runtime_env,
+    )
+    print(browser, end="")
+    (evidence / "web-workspace.log").write_text(browser, encoding="utf-8")
+    profile = Path(os.environ["RUNNER_TEMP"]) / "rook-release-test-profile"
+    profile.mkdir()
+    runtime_env.update(ROOK_HOME=str(profile), ROOK_CONFIG_DIR=str(profile), ROOK_TEST_BIN_DIR=str(binaries))
+    for test in (
+        "remote_agents::two_owned_daemons_exchange_agent_tasks_and_live_messages_and_keep_receipts_after_restart",
+        "unicode_history_search_keeps_original_coordinates_locally_and_through_the_daemon",
+        "model_call_cli::registered_secrets_are_scrubbed_in_native_compaction_requests_and_saved_prose",
+        "model_call_cli::model_call_native_compaction_adds_its_own_purpose_without_rewriting_earlier_snapshots",
+    ):
+        native = output("cargo", "test", "--locked", "-p", "rook-cli", "--test", "cli", test, "--", "--exact", env=runtime_env)
+        print(native, end="")
+        (evidence / f"{test.rsplit('::', 1)[-1]}.log").write_text(native, encoding="utf-8")
 
 
 if __name__ == "__main__":
