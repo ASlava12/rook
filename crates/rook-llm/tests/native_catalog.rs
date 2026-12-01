@@ -205,14 +205,12 @@ async fn an_arbitrary_named_compatible_server_is_not_probed_for_native_apis() {
 
 #[tokio::test]
 async fn shorthand_default_is_an_assumption_and_context_discovery_accepts_ollamas_latest_alias() {
-    let (url,task)=server(vec![
-        (200,list(&["chosen:latest"])),
-        (200,json!({"capabilities":["tools"],"model_info":{"general.architecture":"llama","llama.context_length":131072}})),
-        (200,json!({"models":[{"name":"chosen:latest","model":"chosen:latest","context_length":16384}]})),
-    ]).await;
+    let (url, task) =
+        server(vec![(200, json!({"models":[{"name":"chosen:latest","context_length":16384}]}))]).await;
     let mut endpoint = rook_llm::endpoint_from_spec("ollama/chosen", None).unwrap();
     assert!(endpoint.context_window.is_none());
-    endpoint.url = format!("{url}/v1");
+    endpoint.url = format!("{url}/gateway/v1");
+    endpoint.key = Some("native-key".into());
     let provider = rook_llm::from_endpoints_with(
         vec![endpoint],
         std::time::Duration::from_secs(30),
@@ -221,8 +219,12 @@ async fn shorthand_default_is_an_assumption_and_context_discovery_accepts_ollama
     .unwrap();
     assert!(!provider.context_is_explicit());
     assert_eq!(provider.context_window(), 32768);
-    assert_eq!(provider.discover_context_window(CatalogLimits::default()).await.unwrap(), Some(16384));
-    assert_eq!(task.await.unwrap().len(), 3);
+    let one_request = CatalogLimits { max_pages: 1, ..Default::default() };
+    assert_eq!(provider.discover_context_window(one_request).await.unwrap(), Some(16384));
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /gateway/api/ps "));
+    assert!(requests[0].to_ascii_lowercase().contains("authorization: bearer native-key"));
     for spec in ["ollama/chosen", "lmstudio/chosen", "openai/chosen"] {
         let endpoint = rook_llm::endpoint_from_spec(spec, None).unwrap();
         assert!(
@@ -231,6 +233,29 @@ async fn shorthand_default_is_an_assumption_and_context_discovery_accepts_ollama
         );
         let configured = rook_llm::endpoint_from_spec(spec, Some(16384)).unwrap();
         assert_eq!(configured.context_window, Some(16384));
+    }
+}
+
+#[tokio::test]
+async fn ollama_context_probe_preserves_authorization_failures() {
+    for (running_status, expected_status) in [(401, 401), (404, 403)] {
+        let mut replies = vec![(running_status, json!({"error":"running model list unavailable"}))];
+        if running_status == 404 {
+            replies.push((403, json!({"error":"model details denied"})));
+        }
+        let expected_requests = replies.len();
+        let (url, task) = server(replies).await;
+        let error = provider(&url, MetadataApi::Ollama, "one")
+            .discover_context_window(Default::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, rook_llm::LlmError::Status {status, ..} if status == expected_status));
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), expected_requests);
+        assert!(requests[0].starts_with("GET /gateway/api/ps "));
+        if running_status == 404 {
+            assert!(requests[1].starts_with("POST /gateway/api/show "));
+        }
     }
 }
 

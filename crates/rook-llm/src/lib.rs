@@ -347,7 +347,7 @@ pub mod prompted;
 pub mod proxy;
 pub use proxy::Proxy;
 pub mod catalog;
-pub use catalog::{CatalogLimits, MetadataApi, ModelCapabilities};
+pub use catalog::{CatalogLimits, LocalContext, MetadataApi, ModelCapabilities};
 
 pub mod effort;
 pub mod images;
@@ -789,6 +789,11 @@ pub trait Provider: Send + Sync {
     /// A routing provider must account for every candidate, not whichever
     /// catalog happened to answer first.
     async fn discover_context_window(&self, _limits: CatalogLimits) -> Result<Option<usize>> {
+        Ok(None)
+    }
+
+    /// Read native context information without enriching the model catalog.
+    async fn probe_local_context(&self, _limits: CatalogLimits) -> Result<Option<LocalContext>> {
         Ok(None)
     }
 

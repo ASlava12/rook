@@ -733,7 +733,6 @@ async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias
     use rook_core::agent::{AgentLoop, Progress};
     use std::time::Duration;
 
-    let listing = || reply(json!({"data":[{"id":"chosen:latest","context_length":131072}]}));
     let settings = |window| {
         reply(json!({"parameters":format!("num_ctx {window}"),"capabilities":["tools"],
         "model_info":{"general.architecture":"llama","llama.context_length":131072}}))
@@ -742,18 +741,14 @@ async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias
         "index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}
     }]},"finish_reason":"tool_calls"}]});
     let (url, seen, task) = server(vec![
-        listing(),
-        settings(12288),
         reply(json!({"models":[{"name":"other:latest","context_length":512}]})),
-        Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") },
-        listing(),
         settings(12288),
+        Reply { status: 200, stream: true, body: format!("data: {call}\n\ndata: [DONE]\n\n") },
         reply(json!({"models":[{"name":"other:latest","context_length":512},
             {"name":"chosen:latest","context_length":4096}]})),
         chat_stream("Read and reported."),
-        listing(),
-        settings(3072),
         reply(json!({"models":[]})),
+        settings(3072),
     ])
     .await;
     let mut config = configuration(&url, "openai", "chosen");
@@ -795,20 +790,29 @@ async fn ollama_budgets_from_the_configured_default_then_the_loaded_latest_alias
     .unwrap();
     {
         let requests = seen.lock().unwrap();
-        assert!(requests[0]["head"].as_str().unwrap().starts_with("GET /v1/models "));
-        assert_eq!(requests.len(), 8);
-        for (index, window) in [(3, 12288), (7, 4096)] {
-            assert!(requests[index - 1]["head"].as_str().unwrap().starts_with("GET /api/ps "));
+        assert_eq!(requests.len(), 5);
+        for index in [0, 3] {
+            assert!(requests[index]["head"].as_str().unwrap().starts_with("GET /api/ps "));
+        }
+        assert!(requests[1]["head"].as_str().unwrap().starts_with("POST /api/show "));
+        for (index, window) in [(2, 12288), (4, 4096)] {
             let body = &requests[index]["body"];
             let cap = body["max_tokens"].as_u64().unwrap() as usize;
             assert!(cap < window);
             assert!(budgets.contains(&(window - cap, window)));
             assert!(body["messages"].to_string().contains("Read fixture.txt and report it."));
         }
-        assert!(requests[7]["body"]["messages"].to_string().contains("OLLAMA_TOOL_EVIDENCE"));
+        assert!(requests[4]["body"]["messages"].to_string().contains("OLLAMA_TOOL_EVIDENCE"));
     }
     assert_eq!(result.unwrap().reply, "Read and reported.");
     assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(3072));
+    {
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 7);
+        assert!(requests[5]["head"].as_str().unwrap().starts_with("GET /api/ps "));
+        assert!(requests[6]["head"].as_str().unwrap().starts_with("POST /api/show "));
+        assert_eq!(requests[6]["body"]["model"], "chosen");
+    }
     task.await.unwrap();
 }
 

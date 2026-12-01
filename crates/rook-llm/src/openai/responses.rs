@@ -95,6 +95,9 @@ impl Provider for Responses {
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
         self.inner.discover_context_window(limits).await
     }
+    async fn probe_local_context(&self, limits: crate::CatalogLimits) -> Result<Option<crate::LocalContext>> {
+        self.inner.probe_local_context(limits).await
+    }
     fn supports_streaming(&self) -> bool {
         true
     }

@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rook_llm::{
-    CatalogLimits, Effort, EffortUse, Endpoint, LlmError, MetadataApi, ModelCapabilities, ModelInfo,
-    Provider, Request, Response, ResponseStream,
+    CatalogLimits, Effort, EffortUse, Endpoint, LlmError, LocalContext, MetadataApi, ModelCapabilities,
+    ModelInfo, Provider, Request, Response, ResponseStream,
 };
 
 use super::{
     Entry, LiveProbe, LoadedWindow, Settings, confirmed_window, credential, decode_cache, now, read,
-    read_loaded_window, remember,
+    read_loaded_window, remember, remember_window,
 };
 use crate::{Config, Vault};
 
@@ -48,35 +48,38 @@ impl Snapshot {
             }
             _ => MetadataApi::None,
         };
-        let (mut observed, cached_window) =
-            self.entries
-                .iter()
-                .find(|entry| {
-                    entry.scope == scope
-                        && entry.credential == credential
-                        && entry.complete
-                        && entry.observed_at <= self.current
-                })
-                .and_then(|entry| {
-                    let observed = if self.current - entry.observed_at < self.settings.cache_ttl_secs {
-                        decode_cache(entry, self.current, self.settings, true).ok()?.models.into_iter().find(
-                            |model| metadata_api.matches_model(&endpoint.name, &model.id, &endpoint.model),
-                        )
+        let (mut observed, cached_window) = self
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.scope == scope
+                    && entry.credential == credential
+                    && (entry.complete || entry.loaded_window.is_some())
+                    && entry.observed_at <= self.current
+            })
+            .map(|entry| {
+                let observed =
+                    if entry.complete && self.current - entry.observed_at < self.settings.cache_ttl_secs {
+                        decode_cache(entry, self.current, self.settings, true).ok().and_then(|listing| {
+                            listing.models.into_iter().find(|model| {
+                                metadata_api.matches_model(&endpoint.name, &model.id, &endpoint.model)
+                            })
+                        })
                     } else {
                         None
                     };
-                    let cached_window = if inner.live_context_window() {
-                        entry.fresh_loaded_window(
-                            observed.as_ref().and_then(confirmed_window),
-                            self.current,
-                            self.settings,
-                        )
-                    } else {
-                        None
-                    };
-                    Some((observed, cached_window))
-                })
-                .unwrap_or_default();
+                let cached_window = if inner.live_context_window() {
+                    entry.fresh_loaded_window(
+                        observed.as_ref().and_then(confirmed_window),
+                        self.current,
+                        self.settings,
+                    )
+                } else {
+                    None
+                };
+                (observed, cached_window)
+            })
+            .unwrap_or_default();
         // Normalize once before reuse in generation and effort-control lookup.
         if let Some(levels) = observed.as_mut().and_then(|model| model.capabilities.effort_levels.as_mut()) {
             *levels = Effort::ALL.into_iter().filter(|level| levels.contains(level)).collect();
@@ -110,6 +113,44 @@ struct Observed {
 }
 
 impl Observed {
+    async fn discover_ollama_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
+        let probe = LiveProbe::start(&self.model, self.metadata_api);
+        let observed = self.inner.probe_local_context(limits).await;
+        if let Ok(Some(LocalContext::Loaded(tokens))) = observed {
+            let window =
+                LoadedWindow { tokens, observed_at: now(), probe_started_at: Some(probe.started_at) };
+            let published = if self.settings.cache_enabled {
+                match remember_window(
+                    &self.directory,
+                    self.settings,
+                    &self.scope,
+                    &self.credential,
+                    probe,
+                    window,
+                ) {
+                    Ok(published) => published,
+                    Err(error) => {
+                        tracing::debug!(kind=?error.kind(), "running model window could not be cached");
+                        self.cached_loaded_window()
+                    }
+                }
+            } else {
+                None
+            };
+            self.retain_loaded_window(LoadedWindow::latest(Some(window), published));
+            return Ok(self.known_context_window());
+        }
+        let retained = self.retain_loaded_window(self.cached_loaded_window());
+        if let Ok(Some(LocalContext::Configured(window))) = observed {
+            // An unloaded model can return with a smaller Modelfile default.
+            return Ok(Some(self.known_context_window().map_or(window, |known| known.min(window))));
+        }
+        if retained {
+            return Ok(self.known_context_window());
+        }
+        observed.map(|_| None)
+    }
+
     fn cached_loaded_window(&self) -> Option<LoadedWindow> {
         if !self.settings.cache_enabled {
             return None;
@@ -372,43 +413,26 @@ impl Provider for Observed {
         Ok(models)
     }
     async fn discover_context_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
+        if self.metadata_api == MetadataApi::Ollama {
+            return self.discover_ollama_window(limits).await;
+        }
         let probe = self.live_context_window().then(|| LiveProbe::start(&self.model, self.metadata_api));
         if probe.is_none()
             && let Some(window) = self.known_context_window()
         {
             return Ok(Some(window));
         }
-        let ollama = self.metadata_api == MetadataApi::Ollama;
         let reply = self.inner.models_with(limits).await;
         let observed_at = now();
         if let Some(probe) = probe {
-            let mut configured_default = None;
-            if let Ok(models) = &reply {
-                if ollama {
-                    configured_default = models
-                        .iter()
-                        .filter(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model))
-                        .filter(|model| model.loaded != Some(true))
-                        .filter_map(|model| model.context_window)
-                        .filter(|window| *window > 0)
-                        .min();
-                }
-                let confirmed = probe.window(models, observed_at).is_some();
-                if confirmed || configured_default.is_some() {
-                    self.record_models(models, Some(probe), observed_at);
-                }
-                if confirmed {
-                    return Ok(self.known_context_window());
-                }
+            if let Ok(models) = &reply
+                && probe.window(models, observed_at).is_some()
+            {
+                self.record_models(models, Some(probe), observed_at);
+                return Ok(self.known_context_window());
             }
             // This provider may predate a confirmation published by another turn.
-            let retained = self.retain_loaded_window(self.cached_loaded_window());
-            if let Some(window) = configured_default {
-                // After unload the next request can reload with a smaller
-                // Modelfile default than the previous running allocation.
-                return Ok(Some(self.known_context_window().map_or(window, |known| known.min(window))));
-            }
-            if retained {
+            if self.retain_loaded_window(self.cached_loaded_window()) {
                 return Ok(self.known_context_window());
             }
             return reply.map(|_| None);

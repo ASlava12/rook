@@ -1,7 +1,7 @@
 //! Optional local-server facts. Never load a model or trust its architectural
 //! maximum as the context currently configured for an instance.
 use super::OpenAiCompatible;
-use crate::{CatalogLimits, Effort, MetadataApi, ModelInfo, catalog};
+use crate::{CatalogLimits, Effort, LlmError, LocalContext, MetadataApi, ModelInfo, Result, catalog};
 use serde::Deserialize;
 
 pub(super) fn matches(api: MetadataApi, id: &str, wanted: &str) -> bool {
@@ -217,11 +217,34 @@ struct Thinking {
     values: Option<Vec<serde_json::Value>>,
 }
 
-async fn show(provider: &OpenAiCompatible, model: &mut ModelInfo, budget: &mut catalog::Budget) -> bool {
+impl Show {
+    fn configured_window(&self) -> Option<usize> {
+        self.parameters
+            .as_deref()
+            .into_iter()
+            .flat_map(str::lines)
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                if parts.next()? != "num_ctx" {
+                    return None;
+                }
+                parts.next()?.parse::<usize>().ok().filter(|window| *window > 0)
+            })
+            .min()
+    }
+}
+
+async fn show_info(provider: &OpenAiCompatible, id: &str, budget: &mut catalog::Budget) -> Result<Show> {
     let req = request(provider, reqwest::Method::POST, "/api/show")
-        .json(&serde_json::json!({"model":model.id,"verbose":false}));
-    let Ok(text) = budget.text(req, &provider.config.base_url).await else { return false };
-    let Ok(info) = serde_json::from_str::<Show>(&text) else { return false };
+        .json(&serde_json::json!({"model":id,"verbose":false}));
+    let text = budget.text(req, &provider.config.base_url).await?;
+    serde_json::from_str(&text)
+        .map_err(|error| LlmError::Decode(format!("invalid Ollama model details: {error}")))
+}
+
+async fn show(provider: &OpenAiCompatible, model: &mut ModelInfo, budget: &mut catalog::Budget) -> bool {
+    let Ok(info) = show_info(provider, &model.id, budget).await else { return false };
+    let configured = info.configured_window();
     if let Some(capabilities) = info.capabilities {
         let has = |name: &str| capabilities.iter().any(|value| value == name);
         model.capabilities.tools = Some(has("tools"));
@@ -253,21 +276,62 @@ async fn show(provider: &OpenAiCompatible, model: &mut ModelInfo, budget: &mut c
         .filter(|window| *window > 0);
     // A Modelfile's num_ctx is an actual configured default; the GGUF maximum
     // above is only a capacity. A running instance, read below, takes priority.
-    let configured = info
-        .parameters
-        .as_deref()
-        .into_iter()
-        .flat_map(str::lines)
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            if parts.next()? != "num_ctx" {
-                return None;
-            }
-            parts.next()?.parse::<usize>().ok().filter(|window| *window > 0)
-        })
-        .min();
     model.context_window = configured.or(model.context_window);
     true
+}
+
+#[derive(Deserialize)]
+struct Running {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    context_length: serde_json::Value,
+}
+
+async fn running_models(
+    provider: &OpenAiCompatible,
+    limits: CatalogLimits,
+    budget: &mut catalog::Budget,
+) -> Result<Vec<Running>> {
+    let response =
+        budget.text(request(provider, reqwest::Method::GET, "/api/ps"), &provider.config.base_url).await?;
+    models_in(&response, limits.bounded().max_models)
+        .ok_or_else(|| LlmError::Decode("invalid Ollama running model list".into()))
+}
+
+fn matching_runners<'a>(running: &'a [Running], id: &'a str) -> impl Iterator<Item = &'a Running> {
+    running.iter().filter(move |entry| {
+        matches(MetadataApi::Ollama, &entry.name, id) || matches(MetadataApi::Ollama, &entry.model, id)
+    })
+}
+
+impl Running {
+    fn window(&self) -> Option<usize> {
+        usize::try_from(self.context_length.as_u64()?).ok().filter(|window| *window > 0)
+    }
+}
+
+pub(super) async fn ollama_context(
+    provider: &OpenAiCompatible,
+    limits: CatalogLimits,
+) -> Result<Option<LocalContext>> {
+    let mut budget = catalog::Budget::new(limits);
+    let running = running_models(provider, limits, &mut budget).await;
+    if let Ok(running) = &running {
+        let mut matches = matching_runners(running, &provider.model).peekable();
+        if matches.peek().is_some() {
+            return Ok(matches.filter_map(Running::window).min().map(LocalContext::Loaded));
+        }
+    } else if matches!(&running, Err(LlmError::Status { status: 401 | 403, .. })) {
+        return running.map(|_| None);
+    }
+    match show_info(provider, &provider.model, &mut budget).await {
+        Ok(info) => Ok(info.configured_window().map(LocalContext::Configured)),
+        Err(error @ LlmError::Status { status: 401 | 403, .. }) => Err(error),
+        Err(error) => Err(running.err().unwrap_or(error)),
+    }
 }
 
 async fn ollama(
@@ -280,22 +344,7 @@ async fn ollama(
     if let Some(index) = selected {
         show(provider, &mut models[index], budget).await;
     }
-    #[derive(Deserialize)]
-    struct Running {
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        model: String,
-        #[serde(default)]
-        context_length: serde_json::Value,
-    }
-    let running = match budget
-        .text(request(provider, reqwest::Method::GET, "/api/ps"), &provider.config.base_url)
-        .await
-    {
-        Ok(text) => models_in::<Running>(&text, limits.bounded().max_models),
-        Err(_) => None,
-    };
+    let running = running_models(provider, limits, budget).await.ok();
     for (index, model) in models.iter_mut().enumerate() {
         if selected != Some(index) && !show(provider, model, budget).await {
             break;
@@ -303,21 +352,11 @@ async fn ollama(
     }
     if let Some(running) = running {
         for model in models {
-            let mut matching = running
-                .iter()
-                .filter(|entry| {
-                    matches(MetadataApi::Ollama, &entry.name, &model.id)
-                        || matches(MetadataApi::Ollama, &entry.model, &model.id)
-                })
-                .peekable();
+            let mut matching = matching_runners(&running, &model.id).peekable();
             let loaded = matching.peek().is_some();
             model.loaded = Some(loaded);
             if loaded {
-                model.context_window = matching
-                    .filter_map(|entry| {
-                        usize::try_from(entry.context_length.as_u64()?).ok().filter(|window| *window > 0)
-                    })
-                    .min();
+                model.context_window = matching.filter_map(Running::window).min();
             }
         }
     }

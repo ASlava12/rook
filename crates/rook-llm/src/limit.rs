@@ -152,6 +152,10 @@ impl Provider for Limited {
         self.inner.discover_context_window(limits).await
     }
 
+    async fn probe_local_context(&self, limits: crate::CatalogLimits) -> Result<Option<crate::LocalContext>> {
+        self.inner.probe_local_context(limits).await
+    }
+
     fn supports_tools(&self) -> bool {
         self.inner.supports_tools()
     }

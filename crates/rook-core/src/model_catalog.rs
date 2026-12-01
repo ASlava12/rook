@@ -171,7 +171,7 @@ impl Entry {
         current: u64,
         settings: Settings,
     ) -> Option<LoadedWindow> {
-        let legacy_tokens = if self.loaded_window.is_none() {
+        let legacy_tokens = if self.complete && self.loaded_window.is_none() {
             decode_cache(self, current, settings, true)
                 .ok()?
                 .models
@@ -412,7 +412,7 @@ fn read_loaded_window(
         .find(|entry| {
             entry.scope == scope
                 && entry.credential == credential
-                && entry.complete
+                && (entry.complete || entry.loaded_window.is_some())
                 && entry.observed_at <= current
         })?
         .fresh_loaded_window_for(model, metadata_api, current, settings)
@@ -471,6 +471,49 @@ fn remember(
     }
     let models = String::from_utf8(encode(&Models { data: models }, settings.cache_max_bytes)?)
         .map_err(io::Error::other)?;
+    save_observation(
+        directory,
+        settings,
+        scope,
+        credential,
+        observed_at,
+        Observation { models: Some(models), live_probe, confirmed },
+    )
+}
+
+fn remember_window(
+    directory: &Path,
+    settings: Settings,
+    scope: &str,
+    credential: &str,
+    probe: LiveProbe<'_>,
+    window: LoadedWindow,
+) -> io::Result<Option<LoadedWindow>> {
+    save_observation(
+        directory,
+        settings,
+        scope,
+        credential,
+        window.observed_at,
+        Observation { models: None, live_probe: Some(probe), confirmed: Some(window) },
+    )
+}
+
+struct Observation<'a> {
+    models: Option<String>,
+    live_probe: Option<LiveProbe<'a>>,
+    confirmed: Option<LoadedWindow>,
+}
+
+fn save_observation(
+    directory: &Path,
+    settings: Settings,
+    scope: &str,
+    credential: &str,
+    observed_at: u64,
+    observation: Observation<'_>,
+) -> io::Result<Option<LoadedWindow>> {
+    let Observation { models, live_probe, confirmed } = observation;
     crate::paths::private_dir(directory)?;
     let lock = rook_contain::files::lock_file(directory, Path::new(LOCK))?;
     lock.try_lock().map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "model cache is being updated"))?;
@@ -478,9 +521,11 @@ fn remember(
     // No networking under the lock. Atomic replacement allows readers to keep
     // using the previous complete file, and a killed writer leaves it intact.
     let mut entries = read(directory, settings).unwrap_or_default();
-    let previous = entries
-        .iter()
-        .position(|entry| entry.scope == scope && entry.complete && entry.observed_at <= observed_at);
+    let previous = entries.iter().position(|entry| {
+        entry.scope == scope
+            && (entry.complete || entry.loaded_window.is_some())
+            && entry.observed_at <= observed_at
+    });
     let previous_window = previous.and_then(|index| {
         let probe = live_probe?;
         let previous = &entries[index];
@@ -492,15 +537,32 @@ fn remember(
     let loaded_window = LoadedWindow::latest(previous_window, confirmed);
     let probe_started_at = live_probe.map(|probe| probe.started_at);
     if let Some(index) = previous
-        && let Some((saved, incoming)) = entries[index].probe_started_at.zip(probe_started_at)
-        && saved > incoming
+        && entries[index].credential != credential
+        && let Some(started_at) = probe_started_at
+        && entries[index]
+            .probe_started_at
+            .into_iter()
+            .chain(entries[index].loaded_window.and_then(|window| window.probe_started_at))
+            .any(|saved| saved > started_at)
     {
+        return Ok(loaded_window);
+    }
+    let update_window_only = previous.filter(|index| {
+        let entry = &entries[*index];
+        entry.credential == credential
+            && (models.is_none()
+                || entry
+                    .probe_started_at
+                    .zip(probe_started_at)
+                    .is_some_and(|(saved, incoming)| saved > incoming))
+    });
+    if let Some(index) = update_window_only {
         let entry = &mut entries[index];
-        if entry.credential != credential || entry.loaded_window == loaded_window {
+        if entry.loaded_window == loaded_window {
             return Ok(loaded_window);
         }
-        // An older successful probe can still fill in a window if the newer
-        // catalog had none. Keep the newer listing and its observation time.
+        // A runtime probe can publish its allocation without refreshing the
+        // listing or invalidating its capability, pricing and output facts.
         entry.loaded_window = loaded_window;
     } else {
         entries.retain(|entry| entry.scope != scope && entry.observed_at <= observed_at);
@@ -512,10 +574,10 @@ fn remember(
             scope: scope.into(),
             credential: credential.into(),
             observed_at,
-            complete: true,
-            probe_started_at,
+            complete: models.is_some(),
+            probe_started_at: probe_started_at.filter(|_| models.is_some()),
             loaded_window,
-            models,
+            models: models.unwrap_or_default(),
         });
     }
     #[derive(Serialize)]
@@ -586,6 +648,48 @@ mod tests {
         remember(dir.path(), settings, "route", "account", 21, &[loaded], ollama).unwrap();
         remember(dir.path(), settings, "route", "new-account", 22, &[unloaded], ollama).unwrap();
         assert!(read(dir.path(), settings).unwrap()[0].loaded_window.is_none());
+    }
+
+    #[test]
+    fn a_runtime_window_survives_independently_of_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { cache_ttl_secs: 10, ..Default::default() };
+        let probe = |started_at| LiveProbe { model: "one", metadata_api: MetadataApi::Ollama, started_at };
+        let publish = |credential, tokens, observed_at, started_at| {
+            let window = LoadedWindow { tokens, observed_at, probe_started_at: Some(started_at) };
+            remember_window(dir.path(), settings, "route", credential, probe(started_at), window).unwrap()
+        };
+        let get_window = |credential, current| {
+            read_loaded_window(dir.path(), settings, "route", credential, "one", MetadataApi::Ollama, current)
+        };
+        let first = publish("account", 4096, 10, 2);
+        assert_eq!(get_window("account", 10), first);
+        assert_eq!(get_window("other", 10), None);
+        let entries = read(dir.path(), settings).unwrap();
+        assert!(!entries[0].complete);
+        assert!(entries[0].models.is_empty());
+
+        let unloaded = ModelInfo {
+            loaded: Some(false),
+            max_output_tokens: Some(2048),
+            max_context_window: Some(65536),
+            ..model("one:latest")
+        };
+        remember(dir.path(), settings, "route", "account", 11, &[unloaded], Some(probe(1))).unwrap();
+        assert_eq!(get_window("account", 11), first);
+        let current = publish("account", 3072, 12, 3);
+        assert_eq!(publish("account", 65536, 13, 1), current);
+        publish("other", 1024, 14, 2);
+        assert_eq!(get_window("other", 14), None);
+
+        let entries = read(dir.path(), settings).unwrap();
+        let listing = decode_cache(&entries[0], 14, settings, true).unwrap();
+        assert!(entries[0].complete);
+        assert_eq!(listing.observed_at, Some(11));
+        assert_eq!(listing.models[0].loaded, Some(false));
+        assert_eq!(listing.models[0].max_output_tokens, Some(2048));
+        assert_eq!(get_window("account", 21), current);
+        assert_eq!(get_window("account", 22), None);
     }
 
     #[test]

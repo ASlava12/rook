@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Effort, LlmError, Result};
 
+/// Native context information for the exact generation route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalContext {
+    Loaded(usize),
+    Configured(usize),
+}
+
 /// Optional native metadata beside the generation API. Auto recognizes the
 /// legacy provider/model shorthand only; a named source can declare its server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

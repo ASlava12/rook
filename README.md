@@ -1099,7 +1099,9 @@ does not rewrite the prompt/tool prefix. `rook models --refresh` affects the nex
 provider construction. Expired, future-dated, incomplete or mismatched entries
 are not used for generation, even when `--offline` can display an old observation.
 Normal provider construction performs no metadata network request. Runtime
-context discovery can populate the same cache for subsequent turns.
+context discovery can populate the same cache for subsequent turns. On Ollama,
+it refreshes the active allocation. Use `rook models --refresh` to fetch the
+full Ollama catalog and its capabilities.
 
 `rook models --json` includes `max_output_tokens` where the catalog provides a
 positive generation limit. Rook applies the fresh limit on the physical route
@@ -1146,8 +1148,9 @@ or `api = "responses"` if the server supports that transport.
 `none` disables native requests. The interactive config editor lists these
 choices. Native requests use the same address prefix, authorization and shared
 metadata budgets. LM Studio tries `/api/v1/models`, then v0 only for 404/405.
-Ollama asks `/api/show` for the selected model first, reads `/api/ps`, and enriches
-other listed models while the remaining budget allows. It never loads models.
+When listing Ollama models, Rook asks `/api/show` for the selected model first,
+reads `/api/ps`, and enriches other listed models while the remaining budget
+allows. Metadata requests never load models.
 Missing or unavailable native facts remain unknown; they do not invalidate a
 successful compatible model listing.
 
@@ -1159,11 +1162,11 @@ before their minimum is used; an instance alias uses its own context.
 Rook reads the loaded window at the start of each LM Studio or Ollama turn and
 before the next model request after tool execution, including the final response
 at the step limit. Later checks can tighten the current turn's budget. For Ollama,
-the selected model's Modelfile `num_ctx` supplies the default when no running
-allocation is confirmed. The cache keeps the last confirmed window until its
-original expiry, even if a newer
-catalog lists the model as unloaded. The catalog still shows the latest
-reported load state. When probes overlap, Rook uses their start order so a
+the budget check reads `/api/ps` directly. If the selected model is absent or
+the running list is unavailable, the selected model's Modelfile `num_ctx` from
+`/api/show` supplies the default when available. Rook caches the last confirmed
+allocation independently of the catalog, with its own observation time and
+expiry. When probes overlap, Rook uses their start order so a
 delayed reply cannot replace a newer confirmed window. If a probe cannot
 confirm the window or the cache is busy, Rook can still use the latest
 confirmed window already published for the route. At the shared fallback

@@ -117,6 +117,14 @@ impl Provider for OpenAiCompatible {
         if self.context_is_explicit() && !self.live_context_window() {
             return Ok(Some(self.context_window()));
         }
+        if self.config.metadata_api == crate::MetadataApi::Ollama {
+            return Ok(self.probe_local_context(limits).await?.map(|observation| {
+                let window = match observation {
+                    crate::LocalContext::Loaded(window) | crate::LocalContext::Configured(window) => window,
+                };
+                if self.context_is_explicit() { window.min(self.context_window()) } else { window }
+            }));
+        }
         Ok(self
             .models_with(limits)
             .await?
@@ -127,6 +135,14 @@ impl Provider for OpenAiCompatible {
             .map(
                 |window| if self.context_is_explicit() { window.min(self.context_window()) } else { window },
             ))
+    }
+
+    async fn probe_local_context(&self, limits: crate::CatalogLimits) -> Result<Option<crate::LocalContext>> {
+        if self.config.metadata_api == crate::MetadataApi::Ollama {
+            native::ollama_context(self, limits).await
+        } else {
+            Ok(None)
+        }
     }
 
     fn supports_streaming(&self) -> bool {
