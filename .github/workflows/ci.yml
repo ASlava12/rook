@@ -60,6 +60,9 @@ jobs:
       - name: archive verifier regressions
         if: matrix.os == 'ubuntu-latest'
         run: python3 xtask/probes/release-packages/check.py
+      - name: periodic release preparation regressions
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 xtask/periodic-release/check.py
       - name: model preparation regressions
         if: matrix.os == 'ubuntu-latest'
         run: python3 xtask/probes/model-smoke/check.py

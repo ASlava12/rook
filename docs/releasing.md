@@ -12,7 +12,9 @@ already prepared on `main`. It runs CI on the exact candidate before tagging,
 builds the draft through the same five-target release workflow, and downloads
 the draft for archive verification and Windows runtime probes. A failed gate
 leaves the release unpublished. A subsequent run can resume a draft created by
-this workflow. Existing manual tags stay with the manual release process.
+this workflow. Before a tag exists, a retry refreshes the generated notes for
+the new candidate when `main` has moved. Manual edits to the notes take
+precedence. Existing manual tags stay with the manual release process.
 Run the workflow manually with `dry_run` to check the selected version without
 changing Git or GitHub.
 
