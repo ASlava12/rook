@@ -190,7 +190,8 @@ try {
     await click(inspectorTab('Context'));await wait('!!document.querySelector(".context-number")');await capture('context');
     await click(inspectorTab('Agents'));await wait('document.querySelector(".inspector-content").textContent.includes("Explore family")');
     await wait(`!!document.querySelector('[data-session="${session}"]')`);
-    await click('document.querySelector("#new-session")');await wait('(async()=>!(await import("/lib.js")).state.chat.session)()');
+    await click('document.querySelector("#new-session")');
+    await wait('(async()=>!(await import("/lib.js")).state.chat.session && !!document.querySelector("#chat-input"))()');
     assert.equal(await evaluate('document.querySelector("#chat-input").value'),'','another session receives its own draft');
     await click(`document.querySelector('[data-session="${session}"]')`);await wait(`document.querySelector('#chat-input')?.value===${JSON.stringify(draft)}`);
     await command('Page.reload');await wait(`document.querySelector('#chat-input')?.value===${JSON.stringify(draft)}`);
@@ -219,6 +220,7 @@ try {
     await typeInto('document.querySelector("#project-path")',second);await click('document.querySelector("#project-form button[type=submit]")');
     await wait('(!document.querySelector("#project-dialog").open && document.querySelector("#workspace-name").textContent==="second-project") || !!document.querySelector("#project-error").textContent');
     assert.equal(await evaluate('document.querySelector("#project-error").textContent'),'');
+    await wait('!!document.querySelector("#chat-input")');
     await typeInto('document.querySelector("#chat-input")','@only-second');await wait('document.querySelector("#naming").textContent.includes("only-second.txt")');
     assert.equal(fs.readFileSync(path.join(second,'only-second.txt'),'utf8'),'second project');
     const headers={authorization:`Bearer ${apiToken}`,'content-type':'application/json'};
