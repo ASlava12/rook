@@ -188,6 +188,16 @@ impl<'a> AgentLoop<'a> {
             .min(self.budget.window)
     }
 
+    pub(super) async fn refresh_live_budget(&mut self) -> bool {
+        let window = self.refresh_live_ceiling().await;
+        if window == self.budget.window {
+            return false;
+        }
+        self.budget =
+            crate::compaction_policy::budget(&self.rook.config, self.provider.configured_source(), window);
+        true
+    }
+
     /// Limit both automatic and configured generation to the remaining window.
     pub(super) fn room_for_output(&self, window: usize, used: usize) -> crate::Result<u32> {
         const AUTOMATIC_OUTPUT_LIMIT: u32 = 16_384;

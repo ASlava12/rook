@@ -314,7 +314,7 @@ impl<'a> AgentLoop<'a> {
         spent.input_tokens = 0;
         spent.output_tokens = 0;
         spent.cached_tokens = 0;
-        let decision = self.completion_check(task, task, &outcome.reply, &mut spent, on_progress).await;
+        let decision = self.completion_check(task, task, &outcome.reply, &mut spent, true, on_progress).await;
         outcome.input_tokens = outcome.input_tokens.saturating_add(spent.input_tokens);
         outcome.output_tokens = outcome.output_tokens.saturating_add(spent.output_tokens);
         outcome.cached_tokens = outcome.cached_tokens.saturating_add(spent.cached_tokens);
@@ -329,11 +329,12 @@ impl<'a> AgentLoop<'a> {
     }
 
     pub(super) async fn completion_check(
-        &self,
+        &mut self,
         task: &str,
         latest: &str,
         reply: &str,
         outcome: &mut TurnOutcome,
+        refresh_window: bool,
         on_progress: &mut impl FnMut(Progress<'_>),
     ) -> std::result::Result<crate::completion::Action, String> {
         if self.overspent(outcome) {
@@ -343,14 +344,6 @@ impl<'a> AgentLoop<'a> {
             return Err(self.time_note());
         }
         let mut request = crate::completion::request(task, latest, reply);
-        if self.provider.live_context_window() {
-            request.max_output_tokens = super::budget::cap_output(
-                self.budget.window,
-                super::budget::measure(&request.messages),
-                request.max_output_tokens,
-            )
-            .map_err(|error| error.to_string())?;
-        }
         if self.max_turn_tokens > 0 {
             request.max_output_tokens =
                 u64::from(request.max_output_tokens).min(self.left_to_spend(outcome)) as u32;
@@ -359,15 +352,28 @@ impl<'a> AgentLoop<'a> {
         if let Some(by) = self.by {
             patience = patience.min(by.saturating_duration_since(std::time::Instant::now()));
         }
-        let started = std::time::Instant::now();
-        let completed = saying_it_waits(
-            tokio::time::timeout(
-                patience,
-                self.provider.complete_observed(
-                    request,
-                    self.attempt_observer(crate::model_route::Purpose::CompletionCheck),
-                ),
-            ),
+        let (completed, started) = saying_it_waits(
+            tokio::time::timeout(patience, async {
+                if self.provider.live_context_window() {
+                    if refresh_window {
+                        self.refresh_live_budget().await;
+                    }
+                    request.max_output_tokens = super::budget::cap_output(
+                        self.budget.window,
+                        super::budget::measure(&request.messages),
+                        request.max_output_tokens,
+                    )?;
+                }
+                let started = std::time::Instant::now();
+                let completed = self
+                    .provider
+                    .complete_observed(
+                        request,
+                        self.attempt_observer(crate::model_route::Purpose::CompletionCheck),
+                    )
+                    .await?;
+                Ok::<_, crate::CoreError>((completed, started))
+            }),
             patience,
             &mut *on_progress,
         )

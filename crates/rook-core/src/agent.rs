@@ -1336,7 +1336,7 @@ impl<'a> AgentLoop<'a> {
         // meet the same wall.
         let mut shrunk = false;
         let mut checked_window = false;
-        let mut tools_since_window_check = false;
+        let mut needs_live_window_refresh = false;
         // How much the last trustworthy provider count exceeded our estimate
         // of the same request. Calibrate until the request prefix changes.
         let mut input_overhead = 0;
@@ -1434,18 +1434,10 @@ impl<'a> AgentLoop<'a> {
             if live_window && !checked_window {
                 self.ask_the_window().await;
                 checked_window = true;
-            } else if live_window && tools_since_window_check {
-                let window = self.refresh_live_ceiling().await;
-                if window < self.budget.window {
-                    self.budget = crate::compaction_policy::budget(
-                        &self.rook.config,
-                        self.provider.configured_source(),
-                        window,
-                    );
-                    worth_compacting = true;
-                }
+            } else if live_window && needs_live_window_refresh {
+                worth_compacting |= self.refresh_live_budget().await;
             }
-            tools_since_window_check = false;
+            needs_live_window_refresh = false;
             // Prompted tools wrap calls and observations as JSON. Measure the
             // finished messages and reuse them unless the history changes.
             let request = prepare_request(Cow::Borrowed(&messages), native_tools);
@@ -2041,6 +2033,7 @@ impl<'a> AgentLoop<'a> {
                                 );
                                 messages.push(carried.clone());
                                 messages.push(Message::user(&told));
+                                needs_live_window_refresh = true;
                                 continue;
                             }
                             Some("holds") => {}
@@ -2060,6 +2053,7 @@ impl<'a> AgentLoop<'a> {
                         && response.stop_reason == rook_llm::StopReason::EndTurn
                         && !response.message.content.trim().is_empty()
                     {
+                        let window = self.budget.window;
                         let decision = self
                             .completion_check(
                                 prompt,
@@ -2071,9 +2065,11 @@ impl<'a> AgentLoop<'a> {
                                     .unwrap_or(prompt),
                                 &response.message.content,
                                 &mut outcome,
+                                did_something,
                                 &mut on_progress,
                             )
                             .await;
+                        worth_compacting |= self.budget.window < window;
                         // A new instruction can arrive during the check too.
                         let said = self.incoming()?;
                         if self.managed_stopped()? {
@@ -2286,7 +2282,7 @@ impl<'a> AgentLoop<'a> {
                     break 'turn;
                 }
             }
-            tools_since_window_check = true;
+            needs_live_window_refresh = true;
 
             // Told three times that it is asking the same thing again, and
             // asking it again. The refusal was written for a model that would

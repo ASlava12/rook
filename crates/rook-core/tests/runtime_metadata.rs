@@ -1559,7 +1559,8 @@ async fn requests_after_tools_respect_a_reloaded_lm_studio_fallback() {
             replies.push(chat_stream("Saved final answer."));
         }
         if steps > 1 {
-            replies.push(reply(chat(r#"{"action":"finish"}"#)));
+            // The provider reloads again after sending its final text, just before classification.
+            replies.extend([compatible(), loaded(2048), reply(chat(r#"{"action":"finish"}"#))]);
         }
         let (backup_url, backup_seen, backup) = server(replies).await;
         let primary_name = format!("after-tools-live-primary-{steps}-{window}");
@@ -1629,7 +1630,22 @@ metadata_api = 'lmstudio'
                 assert_eq!(budgets.iter().find(|(_, size)| *size == window), Some(&(window - cap, window)));
                 let verdict = usize::from(steps > 1);
                 assert_eq!(posts.len(), 2 + verdict);
-                assert_eq!(requests.len(), 6 + verdict);
+                if steps > 1 {
+                    let check = &posts[2]["body"];
+                    let input: usize = check["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|message| {
+                            rook_core::context::estimate_tokens(message["content"].as_str().unwrap()) + 4
+                        })
+                        .sum();
+                    assert_eq!(input + check["max_tokens"].as_u64().unwrap() as usize, 2048);
+                    assert!(
+                        check["messages"].to_string().contains("Read fixture.txt and report the contents.")
+                    );
+                }
+                assert_eq!(requests.len(), 6 + 3 * verdict);
                 assert_eq!(followup.get("tools").is_some(), steps > 1);
                 let messages = followup["messages"].to_string();
                 assert!(messages.contains("Read fixture.txt and report the contents."));
