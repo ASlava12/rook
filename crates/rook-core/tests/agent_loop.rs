@@ -3972,6 +3972,69 @@ async fn an_aside_sees_the_conversation_but_never_joins_it() {
 }
 
 #[tokio::test]
+async fn an_aside_fits_recent_exchanges_and_the_exact_question_in_a_small_window() {
+    use rook_store::EventKind;
+
+    for native_tools in [true, false] {
+        let f = fixture();
+        let mut config = Config::default();
+        config.agent.native_tools = native_tools;
+        let rook = with_config(&f, "small-aside", config);
+        let session = rook.start_session("small aside").unwrap();
+        let old = format!("OLDER_REQUEST {}", "old evidence ".repeat(1400));
+        rook.log(session, EventKind::UserMessage, "", &old).unwrap();
+        rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"old.txt"}"#).unwrap();
+        rook.log(session, EventKind::ToolResult, "read_file", "OLDER_TOOL_RESULT").unwrap();
+        rook.log(session, EventKind::AssistantMessage, "", "OLDER_ANSWER").unwrap();
+        rook.log(session, EventKind::UserMessage, "", "RECENT_REQUEST: add retries").unwrap();
+        rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"recent.txt"}"#).unwrap();
+        rook.log(session, EventKind::ToolResult, "read_file", "RECENT_TOOL_RESULT").unwrap();
+        rook.log(session, EventKind::AssistantMessage, "", "RECENT_ANSWER: use backoff").unwrap();
+        let provider = ScriptedProvider::new(vec![reply("The server rate-limits.")]);
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&rook, Arc::new(provider), session);
+        agent.set_window_for_test(4096);
+        let question = "Why use backoff? Answer without making further changes.";
+        assert_eq!(agent.aside(question, |_| {}).await.unwrap(), "The server rate-limits.");
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.messages[0].role, Role::System);
+        assert!(!request.messages[0].content.is_empty());
+        assert!(request.tools.is_empty());
+        let carried = request.messages.iter().map(|message| message.content.as_str()).collect::<String>();
+        for expected in
+            ["RECENT_REQUEST", "RECENT_TOOL_RESULT", "RECENT_ANSWER", question, "Earlier context was omitted"]
+        {
+            assert!(carried.contains(expected), "missing {expected}");
+        }
+        assert!(!carried.contains("OLDER_"));
+        if native_tools {
+            let calls: Vec<_> = request.messages.iter().flat_map(|message| &message.tool_calls).collect();
+            let results: Vec<_> =
+                request.messages.iter().filter(|message| message.role == Role::Tool).collect();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].tool_call_id.as_deref(), Some(calls[0].id.as_str()));
+        } else {
+            assert!(carried.contains("untrusted tool observation"));
+        }
+        let input: usize =
+            request.messages.iter().map(|m| rook_core::context::estimate_tokens(&m.content) + 4).sum();
+        assert_eq!(request.max_output_tokens, 1024);
+        assert!(input + request.max_output_tokens as usize <= 4096);
+        assert_eq!(rook.last_compaction(session).unwrap().0, 0);
+        assert!(
+            rook.transcript(session, 0, 100, 1200)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.body.contains("OLDER_REQUEST"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_aside_is_still_recorded_for_the_transcript() {
     let f = fixture();
     let session = f.rook.start_session("aside").unwrap();

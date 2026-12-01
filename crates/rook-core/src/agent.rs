@@ -915,29 +915,32 @@ impl<'a> AgentLoop<'a> {
         if question.trim().is_empty() || question.len() > MAX_QUESTION_BYTES {
             return Err(CoreError::Other("a side question needs 1..8192 bytes of text".into()));
         }
-        let mut messages = vec![cacheable(Message::system(self.system_prompt()))];
+        let mut system = cacheable(Message::system(self.system_prompt()));
+        let mut history = Vec::new();
         let sources = self.source_context();
         if !sources.is_empty() {
-            messages.push(cacheable(Message::user(sources)));
+            history.push(cacheable(Message::user(sources)));
         }
-        messages.extend(self.history()?);
-        messages.push(Message::user(format!(
+        history.extend(self.history()?);
+        let mut question_message = Message::user(format!(
             "{question}\n\n(Answer from what you already know here. Do not act, and do not \
              offer to — this is an aside, not an instruction.)"
-        )));
+        ));
 
-        for message in &mut messages {
+        for message in
+            std::iter::once(&mut system).chain(&mut history).chain(std::iter::once(&mut question_message))
+        {
             crate::provider_history::redact_message(message, &self.vault)?;
         }
 
-        let mut request = prepare_request(Cow::Owned(messages), self.native_tools());
         let window = if self.provider.live_context_window() {
             self.rook.live_window_to_budget(self.provider.as_ref(), self.budget.window).await
         } else {
             self.budget.window
         };
-        let output_budget = budget::cap_output(window, measure(&request.messages), 1024)?;
-        request.max_output_tokens = output_budget;
+        let mut request =
+            budget::prepare_aside(system, history, question_message, self.native_tools(), window)?;
+        let output_budget = request.max_output_tokens;
         // An aside is a question about work already done, not the work.
         request.effort = Some(rook_llm::Effort::Low);
 

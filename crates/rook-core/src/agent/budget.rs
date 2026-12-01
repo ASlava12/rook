@@ -18,6 +18,41 @@ pub(super) fn prepare_request(messages: Cow<'_, [Message]>, native_tools: bool) 
     Request::new(if native_tools { messages.into_owned() } else { rook_llm::prompted::history(&messages) })
 }
 
+pub(super) fn prepare_aside(
+    system: Message,
+    history: Vec<Message>,
+    mut question: Message,
+    native_tools: bool,
+    window: usize,
+) -> crate::Result<Request> {
+    const OUTPUT_LIMIT: u32 = 1024;
+    let build = |history: &[Message], question: &Message| {
+        let messages = std::iter::once(&system).chain(history).chain(std::iter::once(question));
+        prepare_request(Cow::Owned(messages.cloned().collect()), native_tools)
+    };
+    let mut request = build(&history, &question);
+    if measure(&request.messages) >= window && !history.is_empty() {
+        question.content.push_str(
+            "\n\n[Earlier context was omitted to fit the model. Say if the remaining context cannot answer the question.]",
+        );
+        // Cut at an original user boundary. A rendered prompted tool result
+        // may also have the user role, but cannot start a retained exchange.
+        let boundaries: Vec<_> = history
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(index, message)| (message.role == rook_llm::Role::User).then_some(index))
+            .collect();
+        let input_limit = window - (window / 4).min(OUTPUT_LIMIT as usize);
+        let first = boundaries
+            .partition_point(|&start| measure(&build(&history[start..], &question).messages) > input_limit);
+        let start = boundaries.get(first).copied().unwrap_or(history.len());
+        request = build(&history[start..], &question);
+    }
+    request.max_output_tokens = cap_output(window, measure(&request.messages), OUTPUT_LIMIT)?;
+    Ok(request)
+}
+
 /// Cache reads and writes occupy context even when the API reports them
 /// separately from the fresh input. Preserve the raw counters for billing.
 pub(super) fn reported_input(usage: &Usage, dispatch: Option<&Dispatch>) -> usize {
