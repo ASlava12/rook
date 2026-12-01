@@ -8978,6 +8978,39 @@ async fn local_doc_version_omitted_still_allows_a_truthfully_named_cached_neighb
     );
 }
 
+#[tokio::test]
+async fn the_goal_checker_gets_the_exact_answer_to_compare_with_the_file() {
+    let f = fixture();
+    let session = f.rook.start_session("port check").unwrap();
+    std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("read_file", serde_json::json!({"path":"config.rs"})),
+        reply("1443"),
+        call("read_file", serde_json::json!({"path":"config.rs"})),
+        reply("config.rs says 8443 and the proposed reply says 1443.\nVERDICT: fails"),
+        reply("8443"),
+    ]));
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    let outcome = agent.run("What port does config.rs use? Answer with the number.").await.unwrap();
+    assert_eq!(outcome.reply, "8443");
+
+    let requests = seen.lock().unwrap();
+    let instruction = &requests[2].messages.last().unwrap().content;
+    let candidate = instruction
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["rook_source"]["kind"] == "proposed_reply")
+        .unwrap_or_else(|| {
+            panic!("checker request did not quote the proposed reply separately: {instruction}")
+        });
+    assert_eq!(candidate["rook_source"]["content"], "1443");
+    assert_eq!(candidate["rook_source"]["authority"], "data");
+    assert!(instruction.contains("Compare the proposed reply directly with the evidence"));
+    assert!(requests[4].messages.last().unwrap().content.contains("the proposed reply says 1443"));
+}
+
 /// The goal check is shown what the turn did, not only what it left behind.
 ///
 /// It had the workspace as it stands and a list of files, which cannot tell

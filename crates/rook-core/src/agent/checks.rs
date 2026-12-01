@@ -116,7 +116,7 @@ impl<'a> AgentLoop<'a> {
         if self.overspent(outcome) || self.out_of_time() {
             return ("verification deferred: bounded turn exhausted its allowance".into(), None);
         }
-        let (report, verdict) = self.goal_check(goal, outcome, progress).await;
+        let (report, verdict) = self.goal_check(goal, None, outcome, progress).await;
         (report, verdict.map(str::to_owned))
     }
 
@@ -429,6 +429,7 @@ impl<'a> AgentLoop<'a> {
     pub(super) async fn goal_check(
         &self,
         goal: &str,
+        proposed_reply: Option<&str>,
         outcome: &mut TurnOutcome,
         on_progress: &mut impl FnMut(Progress<'_>),
     ) -> (String, Option<&'static str>) {
@@ -471,22 +472,24 @@ impl<'a> AgentLoop<'a> {
             ));
         }
         let written = crate::sources::data("workspace_changes", "recorded paths and memory", &written);
+        let answer = self.vault.redact(proposed_reply.unwrap_or(&outcome.reply));
+        let (excerpt, _) = crate::context::window_bytes(answer.as_bytes(), 1024);
+        let proposed = crate::sources::data(
+            "proposed_reply",
+            "assistant reply under review",
+            &String::from_utf8_lossy(&excerpt),
+        );
+        let history = self.what_happened(crate::context::estimate_tokens(&proposed));
         let claim = format!(
             "The person set this goal for the session, and the agent has just finished a turn \
-             towards it:\n\n{goal}\n\nYou are looking at the workspace as it stands after that \
-             turn, so what it put right is already in place. {written}\n\nTwo questions, both \
-             answered from what is on disk and what runs rather than from the agent's own account: \
-             is the goal met now, and was anything the person asked not to do done anyway? \
-             `holds` means both are as they should be. `fails` means the goal is not met, or \
-             something the person forbade was done — say which, and what would put it right. \
-             Whether the task was worth doing is not one of the questions.\n\nSome tasks are \
-             answered rather than built. Where the person asked a question, for a check, for a \
-             review, the goal is that they were answered truthfully — not that the answer came \
-             out one way. A claim the agent was asked to check and found false is the work done, \
-             and the claim still being false is not the goal unmet: judge the answering, and \
-             treat any change to the thing under question as the thing that would have been \
-             forbidden.{}",
-            self.what_happened()
+             towards it.\n\n{goal}\n\nHere is the proposed reply you are judging.\n{proposed}\n\n\
+             Compare the proposed reply directly with the evidence you check. Some tasks are \
+             answered rather than built. A wrong or missing answer fails even if you can work \
+             out the right answer yourself. Correctly finding that a claim is false can satisfy \
+             a request to check it. Changing the subject of that check is a failure.\n\n\
+             For work in the workspace, inspect the current state and the recorded changes. \
+             Use `holds` only when the goal is met and the turn respected the user's constraints. \
+             For `fails`, identify the discrepancy and the evidence that shows it.\n{written}{history}"
         );
         self.check(&claim, "", outcome, on_progress).await
     }
@@ -513,7 +516,7 @@ impl<'a> AgentLoop<'a> {
     /// Bounded, and by the same function compaction uses to fit a span into a
     /// request: newest first, and what will not fit is said to have been
     /// elided rather than dropped silently.
-    fn what_happened(&self) -> String {
+    fn what_happened(&self, reply_tokens: usize) -> String {
         /// Enough for the shape of a turn — the calls, their arguments, what
         /// came back — and not so much that the check costs more than the turn.
         /// A step is a few hundred tokens, so this is tens of steps.
@@ -522,7 +525,7 @@ impl<'a> AgentLoop<'a> {
         // not just the final rendering. Report missing history explicitly.
         let excerpt = super::checker_history::read(self.rook, self.session, self.began_at_seq);
         let entries = &excerpt.entries;
-        let span = render_span(entries, BUDGET_TOKENS);
+        let span = render_span(entries, BUDGET_TOKENS.saturating_sub(reply_tokens));
         let coverage = excerpt.notice(self.session, self.began_at_seq);
         let browser_evidence = entries
             .iter()

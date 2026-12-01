@@ -2010,7 +2010,14 @@ impl<'a> AgentLoop<'a> {
                         // nothing, which is the stance with nobody else to.
                         let goal =
                             self.rook.goal(self.session).ok().flatten().unwrap_or_else(|| prompt.to_string());
-                        let (report, verdict) = self.goal_check(&goal, &mut outcome, &mut on_progress).await;
+                        let (report, verdict) = self
+                            .goal_check(
+                                &goal,
+                                Some(&response.message.content),
+                                &mut outcome,
+                                &mut on_progress,
+                            )
+                            .await;
                         self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
                         match verdict {
                             Some("fails") => {
