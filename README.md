@@ -1103,8 +1103,10 @@ thinking budgets fit the final output limit and reserve room for visible output
 when the model's minimum allows it.
 
 Routes in a fallback chain report context windows independently within one
-shared discovery deadline. Rook uses the smallest effective window, with each
-unresolved route contributing its configured or assumed limit. When the
+shared discovery deadline. Fresh, matching catalog windows apply from the
+first request, and the budget respects any smaller window already learned in
+the session. Rook uses the smallest effective window, with each unresolved
+route contributing its configured or assumed limit. When the
 deadline interrupts discovery, any confirmed smaller window can still reduce
 the turn's budget. Increasing the chain's budget requires the scan to finish
 before the deadline.
@@ -1146,9 +1148,12 @@ JSON `context_window` is the active or configured context, while
 unloaded model's maximum does not become the agent's operating budget. For an
 LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
-Rook reads the loaded window at the start of each LM Studio turn. A configured
-window can lower that limit. For every provider, the input estimate includes
-the advertised tool schemas from the first request. The generation cap fits
+Rook reads the loaded window at the start of each LM Studio turn and caches
+successful observations. If that check cannot confirm the allocation, Rook
+uses the latest confirmed loaded window it has for the route. A configured
+window can lower that limit. For
+every provider, the input estimate includes the advertised tool schemas from
+the first request. The generation cap fits
 the remaining room. With `max_output_tokens = 0`, generation is capped at
 16,384 tokens or the remaining room, whichever is smaller. Automatic
 compaction also accounts for native schemas when choosing how much recent

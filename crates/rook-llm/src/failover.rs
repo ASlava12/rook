@@ -314,6 +314,10 @@ impl Provider for Failover {
         self.candidates.iter().map(|p| p.context_window()).min().unwrap_or(32_768)
     }
 
+    fn known_context_window(&self) -> Option<usize> {
+        self.candidates.iter().filter_map(|p| p.known_context_window()).min()
+    }
+
     fn context_key(&self) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();

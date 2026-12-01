@@ -5,6 +5,7 @@
 //! provider construction, without adding network probes to ordinary turns.
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use rook_llm::{
@@ -72,6 +73,7 @@ impl Snapshot {
         Box::new(Observed {
             inner,
             observed,
+            live_window: AtomicUsize::new(0),
             settings: self.settings,
             directory: self.directory.clone(),
             scope,
@@ -86,6 +88,7 @@ impl Snapshot {
 struct Observed {
     inner: Box<dyn Provider>,
     observed: Option<ModelInfo>,
+    live_window: AtomicUsize,
     settings: Settings,
     directory: PathBuf,
     scope: String,
@@ -96,6 +99,15 @@ struct Observed {
 }
 
 impl Observed {
+    fn cache_models(&self, models: &[ModelInfo]) {
+        if self.settings.cache_enabled
+            && let Err(error) =
+                remember(&self.directory, self.settings, &self.scope, &self.credential, now(), models)
+        {
+            tracing::debug!(kind=?error.kind(),"model observations could not be cached");
+        }
+    }
+
     fn capabilities(&self) -> ModelCapabilities {
         let mut facts = self.observed.as_ref().map(|model| model.capabilities.clone()).unwrap_or_default();
         if let Some(overrides) = &self.reasoning_override {
@@ -194,7 +206,26 @@ impl Provider for Observed {
         self.inner.dispatch_identity()
     }
     fn context_window(&self) -> usize {
-        self.inner.context_window()
+        self.known_context_window().unwrap_or_else(|| self.inner.context_window())
+    }
+    fn known_context_window(&self) -> Option<usize> {
+        let configured = self.inner.known_context_window();
+        let live = self.live_context_window();
+        let cached = self.observed.as_ref().and_then(|model| {
+            // Older compatible LM Studio listings could contain a window
+            // without any evidence about the loaded instance.
+            if live && model.loaded != Some(true) {
+                return None;
+            }
+            model.context_window.filter(|window| *window > 0)
+        });
+        if live {
+            let latest = self.live_window.load(Ordering::Relaxed);
+            let observed = (latest > 0).then_some(latest).or(cached);
+            configured.into_iter().chain(observed).min()
+        } else {
+            configured.or(cached)
+        }
     }
     fn model_output_limit(&self) -> Option<u32> {
         [self.inner.model_output_limit(), self.observed.as_ref().and_then(|model| model.max_output_tokens)]
@@ -290,36 +321,31 @@ impl Provider for Observed {
     }
     async fn models_with(&self, limits: CatalogLimits) -> rook_llm::Result<Vec<ModelInfo>> {
         let models = self.inner.models_with(limits).await?;
-        if self.settings.cache_enabled {
-            // This route alone produced the list: a fallback's catalog never
-            // receives the preferred route's cache identity or credentials.
-            if let Err(error) =
-                remember(&self.directory, self.settings, &self.scope, &self.credential, now(), &models)
-            {
-                tracing::debug!(kind=?error.kind(),"model observations could not be cached");
-            }
-        }
+        self.cache_models(&models);
         Ok(models)
     }
     async fn discover_context_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
-        if self.live_context_window() {
-            return self.inner.discover_context_window(limits).await;
-        }
-        if self.context_is_explicit() {
-            return Ok(Some(self.context_window()));
-        }
-        if let Some(window) =
-            self.observed.as_ref().and_then(|model| model.context_window).filter(|window| *window > 0)
-        {
+        let live = self.live_context_window();
+        if !live && let Some(window) = self.known_context_window() {
             return Ok(Some(window));
         }
-        Ok(self
-            .models_with(limits)
-            .await?
-            .into_iter()
+        let models = self.inner.models_with(limits).await?;
+        let observed = models
+            .iter()
             .find(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model))
+            .filter(|model| !live || model.loaded == Some(true))
             .and_then(|model| model.context_window)
-            .filter(|window| *window > 0))
+            .filter(|window| *window > 0);
+        if !live || observed.is_some() {
+            // A live listing without the selected allocation leaves the last
+            // confirmed allocation available to the next provider instance.
+            self.cache_models(&models);
+        }
+        if live && let Some(window) = observed {
+            self.live_window.store(window, Ordering::Relaxed);
+            return Ok(Some(self.inner.known_context_window().map_or(window, |limit| limit.min(window))));
+        }
+        Ok(observed)
     }
     async fn reachable(&self) -> rook_llm::Result<()> {
         self.inner.reachable().await

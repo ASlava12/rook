@@ -124,6 +124,10 @@ impl Provider for Limited {
         self.inner.context_window()
     }
 
+    fn known_context_window(&self) -> Option<usize> {
+        self.inner.known_context_window()
+    }
+
     fn model_output_limit(&self) -> Option<u32> {
         self.inner.model_output_limit()
     }

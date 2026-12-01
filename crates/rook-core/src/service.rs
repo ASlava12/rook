@@ -176,8 +176,8 @@ impl Rook {
     ) -> Result<crate::model_calls::Artifact> {
         crate::model_calls::read(self, session, request)
     }
-    /// An explicit provider limit, else its own learned window, else its
-    /// assumption. The display name is deliberately not a connection identity.
+    /// Combine the route's known limits with its learned window before using
+    /// an assumption. Learning is scoped to the connection identity.
     pub fn window_to_budget(&self, provider: &dyn rook_llm::Provider) -> usize {
         self.learned_window(provider).unwrap_or_else(|| provider.context_window())
     }
@@ -187,15 +187,17 @@ impl Rook {
             return None;
         }
         let key = provider.context_key()?;
+        let known = provider.known_context_window();
         let mut windows = self.window_learned.lock().unwrap_or_else(|e| e.into_inner());
         let limit = self.config.model_catalog.learned_window_entries.clamp(1, 128);
         while windows.len() > limit {
             windows.pop_front();
         }
         let position = windows.iter().position(|(held, _)| *held == key)?;
-        let observation = windows.remove(position)?;
-        windows.push_back(observation);
-        Some(observation.1)
+        let (_, learned) = windows.remove(position)?;
+        let effective = known.map_or(learned, |window| window.min(learned));
+        windows.push_back((key, effective));
+        Some(effective)
     }
 
     /// Retain the smaller observation when a catalog response races a refusal

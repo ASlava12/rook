@@ -96,11 +96,26 @@ async fn lm_studio_keeps_actual_instance_windows_separate_from_architectural_max
 }
 
 #[tokio::test]
+async fn lm_studio_legacy_loaded_window_is_observed_without_a_state_field() {
+    let (url, task) = server(vec![
+        (200, list(&["one"])),
+        (404, json!({"error":"legacy server"})),
+        (200, json!({"data":[{"id":"one","loaded_context_length":8192,"max_context_length":131072}]})),
+    ])
+    .await;
+    let models = provider(&url, MetadataApi::LmStudio, "one").models().await.unwrap();
+    assert_eq!(models[0].context_window, Some(8192));
+    assert_eq!(models[0].loaded, Some(true));
+    assert!(task.await.unwrap()[2].starts_with("GET /gateway/api/v0/models "));
+}
+
+#[tokio::test]
 async fn authorization_and_malformed_native_responses_do_not_trigger_a_legacy_probe() {
     for (status, body) in
         [(401, json!({"error":"unauthorized"})), (200, json!({"data":[]})), (200, json!({}))]
     {
-        let (url, task) = server(vec![(200, list(&["one"])), (status, body)]).await;
+        let compatible = json!({"data":[{"id":"one","max_model_len":131072,"context_length":65536}]});
+        let (url, task) = server(vec![(200, compatible), (status, body)]).await;
         let models = provider(&url, MetadataApi::LmStudio, "one").models().await.unwrap();
         assert_eq!(models[0].context_window, None);
         assert_eq!(models[0].loaded, None);

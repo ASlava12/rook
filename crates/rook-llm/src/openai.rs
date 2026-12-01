@@ -262,11 +262,17 @@ impl Provider for OpenAiCompatible {
             .map(|e| crate::ModelInfo {
                 id: e.id,
                 owned_by: e.owned_by,
-                context_window: [e.context_window, e.context_length, e.max_model_len]
-                    .into_iter()
-                    .flatten()
-                    .filter(|window| *window > 0)
-                    .min(),
+                // For LM Studio the compatibility fields cannot identify the
+                // active allocation. Only the native enrichment sets it.
+                context_window: if self.live_context_window() {
+                    None
+                } else {
+                    [e.context_window, e.context_length, e.max_model_len]
+                        .into_iter()
+                        .flatten()
+                        .filter(|window| *window > 0)
+                        .min()
+                },
                 // The compatible listing says neither; LM Studio's own does,
                 // and is asked below.
                 max_context_window: None,

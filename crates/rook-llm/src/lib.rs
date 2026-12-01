@@ -744,6 +744,12 @@ pub trait Provider: Send + Sync {
     /// sent, rather than discovering the limit by being rejected.
     fn context_window(&self) -> usize;
 
+    /// A configured or observed input-plus-output limit, excluding a guess.
+    /// Live discovery can replace a cached observation for a reloaded model.
+    fn known_context_window(&self) -> Option<usize> {
+        self.context_is_explicit().then(|| self.context_window())
+    }
+
     /// Known generation ceiling of a single route, independent of input size.
     /// Multi-route providers apply the answering route's ceiling at dispatch.
     fn model_output_limit(&self) -> Option<u32> {

@@ -186,7 +186,7 @@ async fn lm_studio_v0(
             model.loaded = match entry.state.as_deref() {
                 Some("loaded") => Some(true),
                 Some("not-loaded") => Some(false),
-                _ => None,
+                _ => model.context_window.map(|_| true),
             };
             model.quantization = entry.quantization;
         }

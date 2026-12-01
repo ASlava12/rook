@@ -837,6 +837,162 @@ async fn a_context_output_refusal_retries_without_compacting_and_reports_the_sen
     assert_eq!(preview.calls[1].wire_request.unwrap().shape.unwrap().max_output_tokens, Some(292));
 }
 
+async fn cached_context_sizes_the_first_fallback_request(cache: &std::path::Path, vault: &Vault) {
+    let (primary_url, primary_seen, primary) = server(vec![
+        reply(json!({"data":[{"id":"one","context_length":65536}]})),
+        Reply {
+            status: 400,
+            body: json!({"error":{"message":"model failed to load"}}).to_string(),
+            stream: false,
+        },
+    ])
+    .await;
+    let (backup_url, backup_seen, backup) = server(vec![
+        reply(json!({"data":[{"id":"one","context_length":8192}]})),
+        chat_stream("CACHED_WINDOW_ANSWER"),
+        reply(chat(r#"{"action":"finish"}"#)),
+    ])
+    .await;
+    let mut config = configuration(&primary_url, "openai", "one");
+    let mut source = config.models.remove("desk").unwrap();
+    source.proxy = "direct".into();
+    config.models.insert("cached-window-primary".into(), source.clone());
+    source.url = backup_url;
+    config.models.insert("cached-window-backup".into(), source);
+    let main = "cached-window-primary";
+    config.agent.model = main.into();
+    config.agent.fallbacks.main = Some(vec!["cached-window-backup".into()]);
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.max_output_tokens = 60_000;
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(workspace.path().join("store")).unwrap(),
+        config,
+        rook_skills::Environment::bare("windows", "x86_64", "test"),
+        Default::default(),
+        workspace.path().to_owned(),
+    );
+    let cold = rook_core::models::provider_for(&rook.config, vault, main).unwrap();
+    assert_eq!(cold.context_window(), 32_768);
+    rook.learn_window(cold.as_ref(), 48_000);
+    discover(&rook.config, vault, main, Mode::Refresh, cache).await.unwrap();
+    discover(&rook.config, vault, "cached-window-backup", Mode::Refresh, cache).await.unwrap();
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, vault, main).unwrap().into();
+    let session = rook.start_session("cached context on the first wire request").unwrap();
+    let mut budget = None;
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        rook_core::agent::AgentLoop::new(&rook, provider.clone(), session).run_with(
+            "Keep this task",
+            |event| {
+                if let rook_core::agent::Progress::Context { used, size } = event {
+                    budget.get_or_insert((used, size));
+                }
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(answer.reply, "CACHED_WINDOW_ANSWER");
+    let (used, size) = budget.unwrap();
+    {
+        let primary_requests = primary_seen.lock().unwrap();
+        let backup_requests = backup_seen.lock().unwrap();
+        assert!(primary_requests[1]["head"].as_str().unwrap().starts_with("POST "));
+        assert_eq!(primary_requests[1]["body"], backup_requests[1]["body"]);
+        assert_eq!(used + backup_requests[1]["body"]["max_tokens"].as_u64().unwrap() as usize, 8192);
+    }
+    assert_eq!(size, 8192);
+    assert_eq!(provider.context_window(), 8192);
+    assert_eq!(cold.context_window(), 32_768);
+    assert_eq!(rook.learn_window(provider.as_ref(), 4096), 4096);
+    assert_eq!(rook.window_to_budget(provider.as_ref()), 4096);
+    primary.await.unwrap();
+    backup.await.unwrap();
+}
+
+async fn cached_loaded_window_survives_an_incomplete_lm_studio_refresh(
+    cache: &std::path::Path,
+    vault: &Vault,
+) {
+    let compatible = || reply(json!({"data":[{"id":"one","context_length":65536}]}));
+    let loaded = |window| {
+        reply(json!({"models":[{"key":"one","max_context_length":65536,
+        "loaded_instances":[{"id":"one","config":{"context_length":window}}]}]}))
+    };
+    let unavailable = || Reply { status: 401, stream: false, body: "native catalog unavailable".into() };
+    let verdict = || reply(chat(r#"{"action":"finish"}"#));
+    let (url, seen, server) = server(vec![
+        compatible(),
+        loaded(12_288),
+        compatible(),
+        unavailable(),
+        chat_stream("CACHED_LOADED_ANSWER"),
+        verdict(),
+        compatible(),
+        loaded(8192),
+        chat_stream("RELOADED_ANSWER"),
+        verdict(),
+        compatible(),
+        unavailable(),
+        chat_stream("LATEST_LOADED_ANSWER"),
+        verdict(),
+    ])
+    .await;
+    let mut config = configuration(&url, "openai", "one");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.max_output_tokens = 60_000;
+    let source = config.models.get_mut("desk").unwrap();
+    source.metadata_api = rook_llm::MetadataApi::LmStudio;
+    source.context_window = Some(65_536);
+    discover(&config, vault, "desk", Mode::Refresh, cache).await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(workspace.path().join("store")).unwrap(),
+        config,
+        rook_skills::Environment::bare("windows", "x86_64", "test"),
+        Default::default(),
+        workspace.path().to_owned(),
+    );
+    let provider: Arc<dyn rook_llm::Provider> =
+        rook_core::models::provider_for(&rook.config, vault, "desk").unwrap().into();
+    let session = rook.start_session("restore the loaded window").unwrap();
+    for (wire_index, window, text, expected) in [
+        (4, 12_288, "Try with the cached window", "CACHED_LOADED_ANSWER"),
+        (8, 8192, "Try after the reload", "RELOADED_ANSWER"),
+        (12, 8192, "Use the most recently confirmed window", "LATEST_LOADED_ANSWER"),
+    ] {
+        let provider = if wire_index == 12 {
+            rook.provider_for_turn(session, None).unwrap().into()
+        } else {
+            provider.clone()
+        };
+        let mut budget = None;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            rook_core::agent::AgentLoop::new(&rook, provider, session).run_with(text, |event| {
+                if let rook_core::agent::Progress::Context { used, size } = event {
+                    budget.get_or_insert((used, size));
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.reply, expected);
+        let (used, size) = budget.unwrap();
+        let requests = seen.lock().unwrap();
+        assert_eq!(size, window);
+        assert_eq!(used + requests[wire_index]["body"]["max_tokens"].as_u64().unwrap() as usize, window);
+        assert!(requests[wire_index]["body"]["messages"].to_string().contains(text));
+    }
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes_control() {
     // One test owns these process-wide paths and proxy variables.
@@ -846,6 +1002,8 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     }
     let cache = home.path().join("cache");
     let vault = Vault::empty();
+    cached_context_sizes_the_first_fallback_request(&cache, &vault).await;
+    cached_loaded_window_survives_an_incomplete_lm_studio_refresh(&cache, &vault).await;
     let catalog = json!({"data":[
         {"id":"another","supported_parameters":["tools"],"architecture":{"input_modalities":["image"]}},
         {"id":"one","context_length":131072,"max_output_tokens":768,"supported_parameters":[],"architecture":{"input_modalities":["text"]}}
@@ -854,6 +1012,7 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     let config = configuration(&url, "openai", "one");
     let cold = rook_core::models::provider_for(&config, &vault, "desk").unwrap();
     assert!(cold.supports_tools());
+    assert_eq!(cold.context_window(), 32_768);
     assert_eq!(cold.model_output_limit(), None);
     assert!(seen.lock().unwrap().is_empty(), "construction must not probe the endpoint");
     discover(&config, &vault, "desk", Mode::Refresh, &cache).await.unwrap();
@@ -862,6 +1021,8 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     assert!(cold.supports_tools(), "facts stay stable for an existing provider/turn");
     assert_eq!(provider.model_output_limit(), Some(768));
     assert_eq!(cold.model_output_limit(), None);
+    assert_eq!(provider.context_window(), 131_072);
+    assert_eq!(cold.context_window(), 32_768);
     assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(131072));
     assert_eq!(seen.lock().unwrap().len(), 1, "cached window needs no new request");
     let mut request = Request::new(vec![Message::user("use a tool")]);
@@ -927,6 +1088,7 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
         }
         let provider = rook_core::models::provider_for(&changed, &vault, "desk").unwrap();
         assert!(provider.supports_tools(), "{mode} cannot apply the previous negative observation");
+        assert_eq!(provider.context_window(), 32_768, "{mode} cannot reuse the previous context window");
         assert_eq!(provider.model_output_limit(), None, "{mode} cannot reuse the previous output bound");
     }
     let before = std::fs::read(cache.join("models-v1.json")).unwrap();
@@ -937,6 +1099,7 @@ async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes
     std::fs::write(cache.join("models-v1.json"), future.to_string()).unwrap();
     let provider = rook_core::models::provider_for(&config, &vault, "desk").unwrap();
     assert!(provider.supports_tools());
+    assert_eq!(provider.context_window(), 32_768);
     assert_eq!(provider.model_output_limit(), None);
     std::fs::write(cache.join("models-v1.json"), before).unwrap();
 
