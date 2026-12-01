@@ -29,8 +29,25 @@ pub(super) async fn enrich(
     match provider.config.metadata_api {
         MetadataApi::LmStudio => lm_studio(provider, models, limits, budget).await,
         MetadataApi::Ollama => ollama(provider, models, limits, budget).await,
-        MetadataApi::Auto | MetadataApi::None => {}
+        MetadataApi::Auto | MetadataApi::None | MetadataApi::LlamaCpp => {}
     }
+}
+
+pub(super) fn llama_cpp_context(
+    meta: &serde_json::Value,
+    status: &serde_json::Value,
+    context_length: Option<usize>,
+) -> (Option<usize>, Option<usize>, Option<bool>) {
+    let tokens = |field| usize::try_from(meta.get(field)?.as_u64()?).ok().filter(|tokens| *tokens > 0);
+    let slot = tokens("n_ctx");
+    let trained = tokens("n_ctx_train").or(context_length.filter(|tokens| *tokens > 0));
+    let loaded = match status.get("value").and_then(serde_json::Value::as_str) {
+        Some("loaded" | "sleeping") => Some(true),
+        Some("unloaded" | "loading" | "measuring" | "downloading" | "incomplete") => Some(false),
+        None => slot.map(|_| true),
+        _ => None,
+    };
+    (slot.filter(|_| loaded == Some(true)), trained, loaded)
 }
 
 // Google's protobuf envelope permits omitted empty models; native servers

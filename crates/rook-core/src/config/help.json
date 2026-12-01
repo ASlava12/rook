@@ -567,7 +567,7 @@
     "kind": "string",
     "help": "Downloading a language server."
   },
-  "endpoints.*.metadata_api": {"kind":"string", "choices":["auto","none","ollama","lmstudio"], "help":"Native model metadata beside api=openai or api=responses. Set ollama or lmstudio for a named connection. auto recognizes provider/model shorthand; none disables native requests. Uses the same address and authorization, under model_catalog limits."},
+  "endpoints.*.metadata_api": {"kind":"string", "choices":["auto","none","ollama","lmstudio","llamacpp"], "help":"Local model metadata for api=openai or api=responses. Set ollama, lmstudio, or llamacpp for a named connection. auto recognizes Ollama and LM Studio shorthand. none disables native requests. Uses the same address and authorization, under model_catalog limits."},
   "endpoints.*.api": {
     "kind": "string",
     "help": "Which api it speaks: openai (Chat Completions), responses, anthropic or google. Not the vendor — see [ModelSource::api], which means the same thing."
@@ -608,7 +608,7 @@
     "kind": "string",
     "help": "A name from [endpoints] to ask, where the address is written down once and several models share it."
   },
-  "models.*.metadata_api": {"kind":"string", "choices":["auto","none","ollama","lmstudio"], "help":"Native model metadata beside api=openai or api=responses. Set ollama or lmstudio for a named connection. auto recognizes provider/model shorthand; none disables native requests. Uses the same address and authorization, under model_catalog limits."},
+  "models.*.metadata_api": {"kind":"string", "choices":["auto","none","ollama","lmstudio","llamacpp"], "help":"Local model metadata for api=openai or api=responses. Set ollama, lmstudio, or llamacpp for a named connection. auto recognizes Ollama and LM Studio shorthand. none disables native requests. Uses the same address and authorization, under model_catalog limits."},
   "models.*.api": {
     "kind": "string",
     "help": "Which api it speaks: openai (Chat Completions), responses, anthropic or google."

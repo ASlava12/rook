@@ -1135,11 +1135,11 @@ cache_max_bytes = 4194304  # 4 KiB–16 MiB for the complete cache
 ```
 
 Local model metadata can use the server's native API beside its compatible
-chat API. For a named connection, set `metadata_api = "ollama"` or
-`metadata_api = "lmstudio"` under its `[endpoints.<name>]` table, or directly
+chat API. For a named connection, set `metadata_api` to `"ollama"`, `"lmstudio"`,
+or `"llamacpp"` under its `[endpoints.<name>]` table, or directly
 under `[models.<name>]` when it carries its own address. Use `api = "openai"`,
 or `api = "responses"` if the server supports that transport.
-`auto` (the default) recognizes `ollama/model` and `lmstudio/model` shorthand;
+`auto` (the default) recognizes `ollama/model` and `lmstudio/model` shorthand.
 `none` disables native requests. The interactive config editor lists these
 choices. Native requests use the same address prefix, authorization and shared
 metadata budgets. LM Studio tries `/api/v1/models`, then v0 only for 404/405.
@@ -1150,15 +1150,17 @@ Missing or unavailable native facts remain unknown; they do not invalidate a
 successful compatible model listing.
 
 JSON `context_window` is the active or configured context, while
-`max_context_window` is the separately reported architectural maximum. An
-unloaded model's maximum does not become the agent's operating budget. For an
-LM Studio model key with several loaded instances, all must report a context
-before their minimum is used; an instance alias uses its own context.
-Rook reads the loaded window at the start of each LM Studio or Ollama turn and
-before the next model request after tool execution, including the final response
-at the step limit. Later checks can tighten the current turn's budget. A fresh
+`max_context_window` is the separately reported architectural maximum.
+For an LM Studio model key with several loaded instances, Rook uses their
+minimum once all report a context. An instance alias uses its own context.
+Rook reads the loaded window at the start of each LM Studio, Ollama or
+configured llama.cpp turn and before the next model request after tool execution,
+including the final response at the step limit. Later checks can tighten the
+current turn's budget. A fresh
 allocation still respects a context limit learned from an earlier refusal on
-the same route or fallback group. For Ollama,
+the same route or fallback group. For llama.cpp, Rook uses the reported slot
+window in `meta.n_ctx` from `/v1/models`. While the model is unloaded, its
+reported trained context can lower the initial assumption. For Ollama,
 the budget check reads `/api/ps` directly. If the selected model is absent or
 the running list is unavailable, the selected model's Modelfile `num_ctx` from
 `/api/show` supplies the default when available. Rook caches the last confirmed

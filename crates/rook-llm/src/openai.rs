@@ -109,7 +109,10 @@ impl Provider for OpenAiCompatible {
     }
 
     fn live_context_window(&self) -> bool {
-        matches!(self.config.metadata_api, crate::MetadataApi::LmStudio | crate::MetadataApi::Ollama)
+        matches!(
+            self.config.metadata_api,
+            crate::MetadataApi::LmStudio | crate::MetadataApi::Ollama | crate::MetadataApi::LlamaCpp
+        )
     }
 
     async fn discover_context_window(&self, limits: crate::CatalogLimits) -> Result<Option<usize>> {
@@ -129,7 +132,16 @@ impl Provider for OpenAiCompatible {
             .await?
             .into_iter()
             .find(|entry| native::matches(self.config.metadata_api, &entry.id, &self.model))
-            .and_then(|entry| entry.context_window)
+            .and_then(|entry| {
+                entry.context_window.or_else(|| {
+                    if !self.live_context_window() || self.config.metadata_api == crate::MetadataApi::LlamaCpp
+                    {
+                        entry.llama_cpp_initial_ceiling(self.context_window())
+                    } else {
+                        None
+                    }
+                })
+            })
             .filter(|window| *window > 0)
             .map(
                 |window| if self.context_is_explicit() { window.min(self.context_window()) } else { window },
@@ -254,51 +266,67 @@ impl Provider for OpenAiCompatible {
             supported_parameters: Option<Vec<String>>,
             #[serde(default)]
             architecture: serde_json::Value,
+            #[serde(default)]
+            meta: serde_json::Value,
+            #[serde(default)]
+            status: serde_json::Value,
         }
 
         let mut budget = crate::catalog::Budget::new(limits);
         let entries = self.compatible_model_index(&mut budget, |entry: &Entry| &entry.id).await?;
         let mut models: Vec<crate::ModelInfo> = entries
             .into_iter()
-            .map(|e| crate::ModelInfo {
-                id: e.id,
-                owned_by: e.owned_by,
-                // Native local servers can advertise the architectural context
-                // in the compatible listing. Native enrichment sets the window.
-                context_window: if self.live_context_window() {
-                    None
+            .map(|e| {
+                let (context_window, max_context_window, loaded) = if e.owned_by.as_deref()
+                    == Some("llamacpp")
+                    && !matches!(
+                        self.config.metadata_api,
+                        crate::MetadataApi::Ollama | crate::MetadataApi::LmStudio
+                    ) {
+                    native::llama_cpp_context(&e.meta, &e.status, e.context_length)
                 } else {
-                    [e.context_window, e.context_length, e.max_model_len]
-                        .into_iter()
-                        .flatten()
-                        .filter(|window| *window > 0)
-                        .min()
-                },
-                // The compatible listing says neither; LM Studio's own does,
-                // and is asked below.
-                max_context_window: None,
-                max_output_tokens: [
-                    e.max_output_tokens,
-                    e.max_completion_tokens,
-                    e.top_provider.get("max_completion_tokens").and_then(crate::catalog::output_token_limit),
-                ]
-                .into_iter()
-                .flatten()
-                .min(),
-                loaded: None,
-                quantization: None,
-                capabilities: crate::ModelCapabilities {
-                    tools: e.supported_parameters.as_ref().map(|p| p.iter().any(|v| v == "tools")),
-                    image_input: e
-                        .architecture
-                        .get("input_modalities")
-                        .and_then(|m| m.as_array())
-                        .map(|modalities| modalities.iter().any(|m| m.as_str() == Some("image"))),
-                    reasoning: e.supported_parameters.as_ref().and_then(|p| {
-                        p.iter().any(|v| v == "reasoning" || v == "reasoning_effort").then_some(true)
-                    }),
-                    ..Default::default()
-                },
+                    // Native enrichment sets the window for LM Studio and Ollama.
+                    let window = if self.live_context_window() {
+                        None
+                    } else {
+                        [e.context_window, e.context_length, e.max_model_len]
+                            .into_iter()
+                            .flatten()
+                            .filter(|window| *window > 0)
+                            .min()
+                    };
+                    (window, None, None)
+                };
+                crate::ModelInfo {
+                    id: e.id,
+                    owned_by: e.owned_by,
+                    context_window,
+                    max_context_window,
+                    max_output_tokens: [
+                        e.max_output_tokens,
+                        e.max_completion_tokens,
+                        e.top_provider
+                            .get("max_completion_tokens")
+                            .and_then(crate::catalog::output_token_limit),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min(),
+                    loaded,
+                    quantization: None,
+                    capabilities: crate::ModelCapabilities {
+                        tools: e.supported_parameters.as_ref().map(|p| p.iter().any(|v| v == "tools")),
+                        image_input: e
+                            .architecture
+                            .get("input_modalities")
+                            .and_then(|m| m.as_array())
+                            .map(|modalities| modalities.iter().any(|m| m.as_str() == Some("image"))),
+                        reasoning: e.supported_parameters.as_ref().and_then(|p| {
+                            p.iter().any(|v| v == "reasoning" || v == "reasoning_effort").then_some(true)
+                        }),
+                        ..Default::default()
+                    },
+                }
             })
             .collect();
         native::enrich(self, &mut models, limits, &mut budget).await;

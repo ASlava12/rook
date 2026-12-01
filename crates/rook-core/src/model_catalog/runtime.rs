@@ -435,14 +435,20 @@ impl Provider for Observed {
             if self.retain_loaded_window(self.cached_loaded_window()) {
                 return Ok(self.known_context_window());
             }
-            return reply.map(|_| None);
+            if self.metadata_api != MetadataApi::LlamaCpp {
+                return reply.map(|_| None);
+            }
         }
         let models = reply?;
-        self.record_models(&models, None, observed_at);
+        if probe.is_none() {
+            self.record_models(&models, None, observed_at);
+        }
         Ok(models
             .iter()
             .find(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model))
-            .and_then(|model| model.context_window)
+            .and_then(|model| {
+                model.context_window.or_else(|| model.llama_cpp_initial_ceiling(self.context_window()))
+            })
             .filter(|window| *window > 0))
     }
     async fn reachable(&self) -> rook_llm::Result<()> {

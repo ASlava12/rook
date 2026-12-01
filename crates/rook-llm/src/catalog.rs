@@ -24,6 +24,7 @@ pub enum MetadataApi {
     None,
     Ollama,
     LmStudio,
+    LlamaCpp,
 }
 impl MetadataApi {
     pub fn as_str(self) -> &'static str {
@@ -32,6 +33,7 @@ impl MetadataApi {
             Self::None => "none",
             Self::Ollama => "ollama",
             Self::LmStudio => "lmstudio",
+            Self::LlamaCpp => "llamacpp",
         }
     }
     /// Selected-model matching shared by live metadata and runtime cache lookup.

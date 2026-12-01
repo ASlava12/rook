@@ -189,6 +189,39 @@ async fn context_metadata_fields_can_coexist_and_the_smallest_positive_limit_win
 }
 
 #[tokio::test]
+async fn llama_cpp_distinguishes_the_slot_window_from_the_trained_context() {
+    let url = serve(
+        "200 OK",
+        r#"{"data":[
+        {"id":"loaded","owned_by":"llamacpp","status":{"value":"loaded"},"context_length":131072,
+         "meta":{"n_ctx":8192,"n_ctx_train":131072}},
+        {"id":"unloaded","owned_by":"llamacpp","status":{"value":"unloaded"},"context_length":16384},
+        {"id":"direct","owned_by":"llamacpp","meta":{"n_ctx":4096,"n_ctx_train":32768}},
+        {"id":"sleeping","owned_by":"llamacpp","status":{"value":"sleeping"},
+         "meta":{"n_ctx":2048,"n_ctx_train":null},"context_length":65536},
+        {"id":"hosted","owned_by":"host","context_length":32768,"meta":{"n_ctx":8192}},
+        {"id":"loading","owned_by":"llamacpp","status":{"value":"loading"},
+         "meta":{"n_ctx":4096,"n_ctx_train":"bad"},"context_length":32768}
+        ]}"#,
+    )
+    .await;
+    let models = provider(url).models().await.unwrap();
+    let windows: Vec<_> =
+        models.iter().map(|model| (model.context_window, model.max_context_window, model.loaded)).collect();
+    assert_eq!(
+        windows,
+        [
+            (Some(8192), Some(131072), Some(true)),
+            (None, Some(16384), Some(false)),
+            (Some(4096), Some(32768), Some(true)),
+            (Some(2048), Some(65536), Some(true)),
+            (Some(32768), None, None),
+            (None, Some(32768), Some(false)),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn an_endpoint_that_lists_nothing_is_not_an_error() {
     let url = serve("200 OK", r#"{"object":"list"}"#).await;
     assert!(provider(url).models().await.unwrap().is_empty());

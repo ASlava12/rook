@@ -499,6 +499,15 @@ pub struct ModelInfo {
     pub quantization: Option<String>,
 }
 
+impl ModelInfo {
+    /// A ceiling on the initial assumption while llama.cpp has no slot to report.
+    pub fn llama_cpp_initial_ceiling(&self, assumed: usize) -> Option<usize> {
+        self.max_context_window
+            .filter(|window| *window > 0 && self.owned_by.as_deref() == Some("llamacpp"))
+            .map(|window| window.min(assumed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
