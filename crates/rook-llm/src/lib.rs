@@ -393,6 +393,8 @@ pub enum LlmError {
     /// Reported counters still belong to the failed physical attempt.
     #[error("{provider} returned an incomplete response: {reason}")]
     IncompleteResponse { provider: &'static str, reason: &'static str, retryable: bool, usage: Option<Usage> },
+    #[error("{provider} blocked the prompt: {reason}")]
+    PromptBlocked { provider: &'static str, reason: String, usage: Option<Usage> },
     #[error(
         "this turn needs about {used} tokens and the model's window holds {window}.\n\
          Compacting cannot help when a single message is the problem — put the text in a file \

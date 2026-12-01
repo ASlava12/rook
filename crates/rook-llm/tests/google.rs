@@ -42,6 +42,7 @@ fn sent(raw: &str) -> serde_json::Value {
 
 const ANSWERED: &str = r#"{
   "candidates": [{"content": {"role":"model","parts": [{"text": "the sky is blue"}]}, "finishReason": "STOP"}],
+  "promptFeedback": {"blockReason": "BLOCK_REASON_UNSPECIFIED"},
   "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 4, "cachedContentTokenCount": 7},
   "modelVersion": "gemini-2.5-pro-002"
 }"#;
@@ -285,6 +286,10 @@ async fn serve_sse(frames: &[&str]) -> String {
 }
 
 async fn serve_sse_body(body: String) -> String {
+    serve_sse_body_with_missing_bytes(body, 0).await
+}
+
+async fn serve_sse_body_with_missing_bytes(body: String, missing_bytes: usize) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -293,7 +298,7 @@ async fn serve_sse_body(body: String) -> String {
         let _ = socket.read(&mut scratch).await;
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
-            body.len()
+            body.len() + missing_bytes
         );
         let _ = socket.write_all(head.as_bytes()).await;
         let _ = socket.write_all(body.as_bytes()).await;
@@ -521,6 +526,29 @@ async fn gemini_releases_tools_only_after_an_explicit_stop() {
             assert_eq!(response.stop_reason, if allowed { StopReason::ToolUse } else { StopReason::Other });
         }
     }
+}
+
+#[tokio::test]
+async fn gemini_surfaces_a_blocked_prompt_in_buffered_and_streamed_responses() {
+    use futures_util::StreamExt;
+
+    const BLOCKED: &str = r#"{"promptFeedback":{"blockReason":"BLOCKLIST","blockReasonMessage":"This prompt matched a provider blocklist."},"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":0}}"#;
+    let request = Request::new(vec![Message::user("go")]);
+    let (url, _) = serve(BLOCKED).await;
+    let buffered = provider(url).complete(request.clone()).await.unwrap_err();
+    for (ending, missing_bytes) in [("\n\n", 0), ("", 0), ("", 2)] {
+        let url = serve_sse_body_with_missing_bytes(format!("data: {BLOCKED}{ending}"), missing_bytes).await;
+        let mut stream = provider(url).stream(request.clone()).await.unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(error, rook_llm::LlmError::PromptBlocked { usage: Some(ref usage), .. }
+            if (usage.input_tokens, usage.output_tokens) == (12, 0)));
+        let detail = error.to_string();
+        assert!(detail.contains("blocked the prompt") && detail.contains("BLOCKLIST"), "{detail}");
+        assert!(detail.contains("This prompt matched a provider blocklist."), "{detail}");
+        assert!(stream.next().await.is_none());
+    }
+    let error = buffered.to_string();
+    assert!(error.contains("blocked the prompt") && error.contains("BLOCKLIST"), "{error}");
 }
 
 #[tokio::test]

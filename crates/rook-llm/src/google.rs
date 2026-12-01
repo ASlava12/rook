@@ -261,6 +261,10 @@ impl Provider for Google {
             return Err(crate::provider_error_payload(&text));
         }
         let usage = wire.usage.unwrap_or_default();
+        if let Some(error) = wire.prompt_block(usage) {
+            request.trace.observe_usage(usage.observed());
+            return Err(error);
+        }
         let usage_reported = usage.reported();
         let candidate = wire.candidates.into_iter().next();
         let finish = candidate.as_ref().and_then(|c| terminal_reason(c.finish_reason.as_deref()));
@@ -352,7 +356,8 @@ impl Provider for Google {
 
             loop {
                 let Some(chunk) = patience.next_chunk(&mut bytes, &endpoint).await
-                    .map_err(|error| frames.structured_trailing_error().unwrap_or(error))?
+                    .map_err(|error| frames.structured_trailing_error()
+                        .or_else(|| trailing_prompt_block(&frames, usage, &trace)).unwrap_or(error))?
                 else { break };
                 received = received.saturating_add(chunk.len());
                 if received > crate::MOST_REPLY_BYTES { Err(LlmError::Decode("stream exceeded the response byte budget".into()))?; }
@@ -368,12 +373,13 @@ impl Provider for Google {
                     if wire.error.is_some() {
                         Err(crate::provider_error_payload(&data))?;
                     }
-                    if let Some(m) = wire.model_version {
-                        model = m;
-                    }
                     if let Some(reported) = wire.usage {
                         usage.update(reported);
                         trace.observe_usage(usage.observed());
+                    }
+                    if let Some(error) = wire.prompt_block(usage) { Err(error)?; }
+                    if let Some(m) = wire.model_version {
+                        model = m;
                     }
                     for candidate in wire.candidates {
                         let called = call_count > 0 || candidate.content.parts.iter().any(has_call);
@@ -421,7 +427,9 @@ impl Provider for Google {
                 }
             }
 
-            if let Some(error) = frames.trailing_error() { Err(error)?; }
+            if let Some(error) = frames.trailing_error().or_else(|| trailing_prompt_block(&frames, usage, &trace)) {
+                Err(error)?;
+            }
             let finish = finish.as_deref();
             let stop_reason = stop_reason(finish, call_count > 0);
             if finish == Some(STOP) {
@@ -716,12 +724,51 @@ fn thinking_budget(model: &str, effort: crate::Effort) -> u32 {
 #[derive(Deserialize)]
 struct WireResponse {
     error: Option<Value>,
+    #[serde(default, rename = "promptFeedback")]
+    prompt_feedback: Option<Value>,
     #[serde(default)]
     candidates: Vec<Candidate>,
     #[serde(default, rename = "usageMetadata")]
     usage: Option<UsageMetadata>,
     #[serde(default, rename = "modelVersion")]
     model_version: Option<String>,
+}
+
+impl WireResponse {
+    fn prompt_block(&self, usage: UsageMetadata) -> Option<LlmError> {
+        let feedback = self.prompt_feedback.as_ref()?;
+        let reason = feedback.get("blockReason")?.as_str()?.trim();
+        if matches!(reason, "" | "BLOCK_REASON_UNSPECIFIED") {
+            return None;
+        }
+        let mut reason = truncate(reason, 128);
+        if let Some(detail) = feedback.get("blockReasonMessage").and_then(Value::as_str).map(str::trim)
+            && !detail.is_empty()
+        {
+            reason.push_str(": ");
+            reason.push_str(&truncate(detail, 1024));
+        }
+        Some(LlmError::PromptBlocked {
+            provider: "google",
+            reason,
+            usage: usage.reported().then(|| usage.into()),
+        })
+    }
+}
+
+fn trailing_prompt_block(
+    frames: &crate::Frames,
+    mut usage: UsageMetadata,
+    trace: &crate::RequestTrace,
+) -> Option<LlmError> {
+    let (_, payload) = crate::sse_event(frames.trailing_frame()?);
+    let wire: WireResponse = serde_json::from_str(&payload).ok()?;
+    if let Some(reported) = wire.usage {
+        usage.update(reported);
+    }
+    let error = wire.prompt_block(usage)?;
+    trace.observe_usage(usage.observed());
+    Some(error)
 }
 
 #[derive(Deserialize)]

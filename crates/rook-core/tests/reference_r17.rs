@@ -642,6 +642,7 @@ async fn configured_google_budget_status_matches_the_actual_request_after_runtim
 #[tokio::test]
 async fn malformed_google_frames_never_reach_engine_tool_dispatch_and_failed_usage_stays_saved() {
     for (finish, recover, earlier_call) in [
+        ("PROMPT_BLOCK", false, false),
         ("MALFORMED_RESPONSE", true, false),
         ("SAFETY", false, false),
         ("SAFETY", false, true),
@@ -684,7 +685,9 @@ async fn check_google_fault(finish: &'static str, recover: bool, earlier_call: b
                 );
                 break;
             }
-            let response = if attempt == 0 {
+            let response = if attempt == 0 && finish == "PROMPT_BLOCK" {
+                serde_json::json!({"promptFeedback":{"blockReason":"BLOCKLIST"},"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":0}})
+            } else if attempt == 0 {
                 serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"must-not-exist.txt","content":"failed frame"}}}]},"finishReason":finish}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":3,"thoughtsTokenCount":7}})
             } else if attempt == 1 {
                 serde_json::json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":18,"candidatesTokenCount":4}})
@@ -720,6 +723,9 @@ async fn check_google_fault(finish: &'static str, recover: bool, earlier_call: b
     .unwrap();
     if recover {
         assert_eq!(result.unwrap().reply, "ok");
+    } else if finish == "PROMPT_BLOCK" {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("blocked the prompt") && error.contains("BLOCKLIST"), "{error}");
     } else {
         assert!(result.is_err(), "{finish} cannot complete an executable generation");
     }
@@ -742,7 +748,7 @@ async fn check_google_fault(finish: &'static str, recover: bool, earlier_call: b
     let failed: Vec<_> = attempts.iter().filter(|attempt| attempt["state"] == "failed").collect();
     assert_eq!(failed.len(), 1, "attempt records: {attempts:#?}");
     assert_eq!(failed[0]["usage"]["input_tokens"], 17);
-    assert_eq!(failed[0]["usage"]["output_tokens"], 10);
+    assert_eq!(failed[0]["usage"]["output_tokens"], if finish == "PROMPT_BLOCK" { 0 } else { 10 });
     assert_eq!(failed[0]["usage_reported"], true);
     assert_eq!(failed[0]["completion_confirmed"], false);
     assert_eq!(

@@ -124,7 +124,9 @@ impl Guard {
     }
 
     fn error(&mut self, error: &crate::LlmError) {
-        if let crate::LlmError::IncompleteResponse { usage: Some(usage), .. } = error {
+        if let crate::LlmError::IncompleteResponse { usage: Some(usage), .. }
+        | crate::LlmError::PromptBlocked { usage: Some(usage), .. } = error
+        {
             self.facts.usage = Some(usage.clone());
             self.facts.usage_reported = true;
             self.facts.completion_confirmed = false;
