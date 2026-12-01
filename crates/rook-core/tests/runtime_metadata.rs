@@ -1518,12 +1518,18 @@ proxy = "direct"
             assert!(error.contains("configured output reserve") && error.contains("4096"), "{error}");
             assert_eq!(seen.lock().unwrap().len(), 1);
         } else {
-            assert_eq!(result.unwrap().reply, "Fits in the window.");
+            let outcome = result.unwrap();
+            assert_eq!(outcome.reply, "Fits in the window.");
+            assert_eq!(outcome.compactions, 0, "an untouched prompt has no history to compact");
             let requests = seen.lock().unwrap();
             let wire = &requests[1]["body"];
             assert_eq!(used + wire["max_tokens"].as_u64().unwrap() as usize, WINDOW);
             assert!(wire["messages"].to_string().contains(task.as_str()));
         }
+        assert!(
+            !rook.transcript(session, 0, 100, 1200).unwrap().iter().any(|entry| entry.label == "compaction"),
+            "having no eligible history is expected on the first request"
+        );
         tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
     }
 }

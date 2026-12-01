@@ -274,7 +274,7 @@ async fn mcp_images_survive_a_batch_store_reopen_fork_and_explicit_retrieval() {
     agent.tools.register_mcp_catalog([(server.clone(), descriptors.clone())], Default::default());
     agent.set_window_for_test(12000);
     let outcome = agent.run("take five screenshots").await.unwrap();
-    assert!(outcome.compactions > 0, "the fixture must hit compaction before the screenshots are seen");
+    assert_eq!(outcome.compactions, 0, "unseen screenshots have no eligible history to summarize");
     {
         let requests = model.seen.lock().unwrap();
         let results: Vec<_> =

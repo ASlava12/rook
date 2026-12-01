@@ -1462,11 +1462,11 @@ impl<'a> AgentLoop<'a> {
                 // answer, which is how the cost became visible.
                 self.ask_the_window().await;
             }
-            let compacted =
-                worth_compacting && (self.budget.needs_compaction(used_before_compaction) || too_many_images);
+            let compacted = worth_compacting
+                && (self.budget.needs_compaction(used_before_compaction) || too_many_images)
+                && self.compact(Some(self.began_at_seq), tool_tokens).await;
             if compacted {
                 outcome.compactions += 1;
-                self.compact(Some(self.began_at_seq), tool_tokens).await;
                 // Rebuilt the same way it was built, not a shorter way: this
                 // used to assemble the prefix and the history and stop there,
                 // so what sits beside the prompt — the date, and whatever was
@@ -1695,7 +1695,7 @@ impl<'a> AgentLoop<'a> {
                         smaller,
                     );
                     let said = format!(
-                        "{reason} Budgeting {smaller} tokens for this turn and summarising the history to fit. \
+                        "{reason} Budgeting {smaller} tokens for this turn and retrying against the smaller window. \
                          `[agent] context_window` can set the initial budget."
                     );
                     let refusal = rook_llm::truncate(&self.vault.redact(&e.to_string()), 8192);
@@ -1703,9 +1703,10 @@ impl<'a> AgentLoop<'a> {
                         .log(self.session, EventKind::Note, "window", &format!("{said}\n{refusal}"))
                         .ok();
                     self.report(Reported::Open(said));
-                    outcome.compactions += 1;
-                    self.compact(Some(self.began_at_seq), tool_tokens).await;
-                    (messages, source_manifest) = self.request_messages(prompt)?;
+                    if self.compact(Some(self.began_at_seq), tool_tokens).await {
+                        outcome.compactions += 1;
+                        (messages, source_manifest) = self.request_messages(prompt)?;
+                    }
                     input_overhead = 0;
                     continue;
                 }

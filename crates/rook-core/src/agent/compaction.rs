@@ -1,6 +1,6 @@
 //! Bounded history summaries and context-window recovery.
 
-use super::AgentLoop;
+use super::{AgentLoop, observe::Compaction};
 use crate::context::estimate_tokens;
 use crate::error::{CoreError, Result};
 use futures_util::StreamExt;
@@ -161,26 +161,34 @@ impl<'a> AgentLoop<'a> {
     /// window to make it happen, which measures the budget rather than this.
     #[doc(hidden)]
     pub async fn compact_now(&self) {
-        self.compact(None, 0).await
+        self.compact(None, 0).await;
     }
 
-    pub(super) async fn compact(&self, current_turn: Option<u64>, tool_tokens: usize) {
-        let mut observed = super::observe::Compaction::start(self.observer.clone(), self.session);
-        match self.summarise_span(observed.id, current_turn, tool_tokens).await {
+    pub(super) async fn compact(&self, current_turn: Option<u64>, tool_tokens: usize) -> bool {
+        let mut observed = None;
+        let planned = self.summarise_span(&mut observed, current_turn, tool_tokens).await;
+        if matches!(&planned, Ok(None)) && current_turn.is_some() {
+            return false;
+        }
+        let observed = observed.get_or_insert_with(|| Compaction::start(self.observer.clone(), self.session));
+        let planned = planned.and_then(|candidate| {
+            candidate.ok_or_else(|| CoreError::Other("not enough history to compact".into()))
+        });
+        match planned {
             Ok(note) => {
                 let saved = serde_json::to_string(&note)
                     .map_err(CoreError::from)
                     .and_then(|record| self.rook.log(self.session, EventKind::Compaction, "auto", &record));
                 observed.finish(saved.as_ref().map(|seq| (*seq, note.summary.as_str())));
-                if let Ok(seq) = saved
-                    && !self.rook.config.sandbox.network_policy.enabled
+                let Ok(seq) = saved else { return false };
+                if !self.rook.config.sandbox.network_policy.enabled
                     && self.hooks.listens(crate::hooks::Event::PostCompaction)
                 {
                     if let Err(why) = self.rook.store.flush() {
                         tracing::warn!(
                             "compaction observer skipped because durability could not be confirmed: {why}"
                         );
-                        return;
+                        return true;
                     }
                     // The durable record is the commit seam shared by manual,
                     // threshold and provider-overflow compactions. A failed or
@@ -199,24 +207,22 @@ impl<'a> AgentLoop<'a> {
                         )
                         .await;
                 }
+                true
             }
-            // Not recorded as a compaction: one with no position in it frees no
-            // context, so the next turn compacts again, and the one after that,
-            // while the log grows an event each time and the recorded position
-            // points at something nothing can read.
             Err(e) => {
                 self.rook.log(self.session, EventKind::Error, "compaction", &e.to_string()).ok();
                 observed.finish(Err(&e));
+                false
             }
         }
     }
 
     async fn summarise_span(
         &self,
-        id: u128,
+        observed: &mut Option<Compaction>,
         current_turn: Option<u64>,
         tool_tokens: usize,
-    ) -> Result<Compacted> {
+    ) -> Result<Option<Compacted>> {
         let (from_seq, previous_record) = self.rook.last_compaction_record(self.session)?;
         let prior_prose = previous_record
             .as_ref()
@@ -380,8 +386,9 @@ impl<'a> AgentLoop<'a> {
                 && previous.is_none()
                 && !entries[..split].iter().any(|e| e.label == crate::attachments::LABEL))
         {
-            return Err(CoreError::Other("not enough history to compact".into()));
+            return Ok(None);
         }
+        let id = observed.get_or_insert_with(|| Compaction::start(self.observer.clone(), self.session)).id;
 
         // Legacy/user records can predate registration of a secret. Scrub the
         // admitted bodies before excerpting them, so shortening cannot split a
@@ -474,14 +481,14 @@ impl<'a> AgentLoop<'a> {
             }
         }
 
-        Ok(Compacted {
+        Ok(Some(Compacted {
             through_seq,
             dropped_events: span.len(),
             compaction_id: rook_store::format_session_id(id),
             summarized,
             file_activity,
             summary,
-        })
+        }))
     }
 
     /// The model to condense a span with.

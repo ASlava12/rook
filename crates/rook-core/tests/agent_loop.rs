@@ -2874,11 +2874,11 @@ async fn compaction_keeps_a_long_fresh_instruction_in_the_first_work_request() {
 #[tokio::test]
 async fn context_progress_falls_after_compaction_while_spend_keeps_growing() {
     use rook_core::agent::Progress;
-    const WINDOW: usize = 5_000;
+    const WINDOW: usize = 6_000;
     let f = fixture();
-    let session = f.rook.start_session("context progress").unwrap();
+    let session = long_session(&f, 4);
     let mut first = call("list_dir", serde_json::json!({"path":"."}));
-    first.usage.input_tokens = 3500;
+    first.usage.input_tokens = 4300;
     let provider = ScriptedProvider::new(vec![
         first,
         reply("## Goal\nlist the workspace\n## Done\nlisted the files"),
@@ -2899,7 +2899,9 @@ async fn context_progress_falls_after_compaction_while_spend_keeps_growing() {
     assert_eq!(outcome.compactions, 1, "the fixture must actually reach compaction");
     assert_eq!(contexts.len(), 4, "before/after each main request: {contexts:?}");
     assert!(contexts.iter().all(|(_, size)| *size == WINDOW));
-    assert!(contexts[1].0 >= 3500, "trust the provider when it reports a larger context");
+    let threshold = rook_core::context::ContextBudget::new(WINDOW, 0.75).threshold();
+    assert!(contexts[0].0 < threshold, "the first request runs before compaction: {contexts:?}");
+    assert!(contexts[1].0 >= 4300, "trust the provider when it reports a larger context");
     assert!(contexts[2].0 < contexts[1].0, "compaction must lower usage: {contexts:?}");
     assert!(spend.windows(2).all(|pair| pair[1] >= pair[0]), "{spend:?}");
     assert!(spend.last().copied().unwrap() as usize > contexts.last().unwrap().0);
@@ -6636,11 +6638,9 @@ async fn recent_is_still_the_word_for_the_conversation_so_far() {
     );
 }
 
-/// A span too small to summarise leaves the context exactly as full as it was,
-/// so the check at the top of the next step is true again — and the step after
-/// that. Each one spends a summarisation call to stand still.
+/// A span too small to summarise stays in context even under lasting pressure.
 #[tokio::test]
-async fn a_turn_stops_compacting_once_it_stops_helping() {
+async fn lasting_context_pressure_does_not_count_an_empty_compaction() {
     let mut config = Config::default();
     config.agent.compact_at = 0.5;
     let f = fixture_with(config);
@@ -6680,11 +6680,9 @@ async fn a_turn_stops_compacting_once_it_stops_helping() {
         "the context must stay above compaction pressure and below overflow: {costs:?}; budget {budget:?}"
     );
 
-    assert_eq!(
-        outcome.compactions, 1,
-        "one attempt, and one is needed — a turn that never compacted would pass a `<= 1` \
-         assertion without exercising anything"
-    );
+    assert_eq!(outcome.compactions, 0);
+    let transcript = f.rook.transcript(session, 0, usize::MAX, 1200).unwrap();
+    assert!(!transcript.iter().any(|entry| entry.label == "compaction"));
 }
 
 /// `max_steps` is a ceiling the configuration sets, and the child's value for it
@@ -7109,29 +7107,35 @@ async fn the_shell_is_in_the_prompt_and_the_date_is_beside_it() {
 #[tokio::test]
 async fn the_context_size_follows_what_the_provider_reported() {
     let f = fixture();
-    let session = f.rook.start_session("anchored").unwrap();
+    let session = long_session(&f, 4);
+    const WINDOW: usize = 6_000;
 
     // Above the compaction threshold, with room for a small tool exchange.
     let heavy = |content: &str| Response {
         message: Message::assistant(content),
         stop_reason: StopReason::ToolUse,
-        usage: Usage { input_tokens: 3_400, output_tokens: 10, ..Default::default() },
+        usage: Usage { input_tokens: 4_300, output_tokens: 10, ..Default::default() },
         model: "scripted".into(),
     };
     let mut first = heavy("");
     first.message.tool_calls =
         vec![ToolCall { id: "call_1".into(), name: "list_dir".into(), arguments: serde_json::json!({}) }];
 
-    let mut agent =
-        AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(vec![first, reply("done")])), session);
-    agent.allow_everything_not_denied();
-    agent.set_window_for_test(5_000);
+    let provider = ScriptedProvider::new(vec![first, reply("Earlier work was reviewed."), reply("done")]);
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.set_window_for_test(WINDOW);
     let outcome = agent.run("go").await.unwrap();
 
     assert_eq!(
         outcome.compactions, 1,
         "the reported input crosses the threshold while the local estimate fits"
     );
+    assert_eq!(outcome.reply, "done");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[0].tools.is_empty());
+    assert!(requests[1].messages[0].content.starts_with("You are compacting"));
 }
 
 /// End to end, through the loop that has to notice: a read makes this turn the
@@ -7974,12 +7978,9 @@ impl Provider for RefusesOnce {
     }
 }
 
-/// The window is a guess for anything self-hosted, and a wrong one used to end
-/// the turn: the endpoint refuses, the loop reports a provider error, and an
-/// hour of conversation is gone. The refusal is a fact — believed, budgeted
-/// against, and summarised to fit.
+/// A reported window can make a first request fit by reducing generation.
 #[tokio::test]
-async fn a_window_the_endpoint_refuses_is_summarised_to_fit_rather_than_fatal() {
+async fn a_reported_smaller_window_retries_a_fresh_turn_without_compaction() {
     let f = fixture();
     let session = f.rook.start_session("window").unwrap();
     let provider = Arc::new(RefusesOnce { refused: Mutex::new(false), seen: Default::default() });
@@ -7988,8 +7989,17 @@ async fn a_window_the_endpoint_refuses_is_summarised_to_fit_rather_than_fatal() 
     let outcome = AgentLoop::new(&f.rook, provider, session).run("do the thing").await.unwrap();
 
     assert_eq!(outcome.reply, "done", "the turn survives the refusal");
-    assert_eq!(seen.lock().unwrap().len(), 2, "refused once, asked again");
-    assert!(outcome.compactions >= 1, "and summarised to fit rather than sending the same thing");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2, "refused once, asked again");
+    assert!(requests[1].max_output_tokens < requests[0].max_output_tokens);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .map(|message| (&message.role, message.content.as_str()))
+            .eq(requests[0].messages.iter().map(|message| (&message.role, message.content.as_str())))
+    );
+    assert_eq!(outcome.compactions, 0);
     let said = outcome.open_questions.join("\n");
     assert!(said.contains("context_window"), "it says what to set: {said}");
     let transcript = f.rook.transcript(session, 0, 100, 8_192).unwrap();
