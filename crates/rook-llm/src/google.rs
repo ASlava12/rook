@@ -258,6 +258,8 @@ impl Provider for Google {
         if wire.error.is_some() {
             return Err(crate::provider_error_payload(&text));
         }
+        let usage = wire.usage.unwrap_or_default();
+        let usage_reported = usage.reported();
         let candidate = wire.candidates.into_iter().next();
         let finish = candidate.as_ref().and_then(|c| c.finish_reason.clone());
         let called = candidate.as_ref().is_some_and(|candidate| candidate.content.parts.iter().any(has_call));
@@ -266,9 +268,7 @@ impl Provider for Google {
                 provider: "google",
                 reason,
                 retryable,
-                usage: (wire.usage.prompt_token_count.is_some()
-                    && wire.usage.candidates_token_count.is_some())
-                .then(|| wire.usage.into()),
+                usage: usage_reported.then(|| usage.into()),
             });
         }
 
@@ -295,8 +295,6 @@ impl Provider for Google {
             }
         }
 
-        let usage_reported =
-            wire.usage.prompt_token_count.is_some() && wire.usage.candidates_token_count.is_some();
         Ok(crate::Completion {
             dispatch: self.dispatch_identity(),
             usage_reported,
@@ -316,7 +314,7 @@ impl Provider for Google {
                         Vec::new()
                     },
                 },
-                usage: wire.usage.into(),
+                usage: usage.into(),
                 model: wire.model_version.unwrap_or_else(|| self.model.clone()),
             },
         })
@@ -346,9 +344,7 @@ impl Provider for Google {
             let mut received = 0usize;
             let mut patience = StreamPatience::new(idle, prompt_bytes);
             let mut model = fallback_model;
-            let mut usage = Usage::default();
-            let mut input_reported = false;
-            let mut output_reported = false;
+            let mut usage = UsageMetadata::default();
             let mut finish = None;
             let mut call_count = 0;
             let mut parts = Vec::new();
@@ -374,22 +370,9 @@ impl Provider for Google {
                     if let Some(m) = wire.model_version {
                         model = m;
                     }
-                    trace.observe_usage(crate::ObservedUsage {
-                        input_tokens: wire.usage.prompt_token_count,
-                        output_tokens: wire.usage.candidates_token_count,
-                        cache_read_tokens: wire.usage.cached_content_token_count,
-                        ..Default::default()
-                    });
-                    if let Some(input) = wire.usage.prompt_token_count {
-                        input_reported = true;
-                        usage.input_tokens = input;
-                    }
-                    if let Some(output) = wire.usage.candidates_token_count {
-                        output_reported = true;
-                        usage.output_tokens = output;
-                    }
-                    if let Some(cached) = wire.usage.cached_content_token_count {
-                        usage.cache_read_tokens = cached;
+                    if let Some(reported) = wire.usage {
+                        usage.update(reported);
+                        trace.observe_usage(usage.observed());
                     }
                     for candidate in wire.candidates {
                         let called = call_count > 0 || candidate.content.parts.iter().any(has_call);
@@ -399,7 +382,7 @@ impl Provider for Google {
                                 reason,
                                 // A call in an earlier frame still prevents automatic replay.
                                 retryable: retryable && call_count == 0,
-                                usage: (input_reported && output_reported).then(|| usage.clone()),
+                                usage: usage.reported().then(|| usage.into()),
                             })?;
                         }
                         if let Some(reason) = candidate.finish_reason {
@@ -454,10 +437,10 @@ impl Provider for Google {
                     }
                 }
             }
-            yield Delta::ResponseMetadata { usage_reported: input_reported && output_reported, completion_confirmed: finish.is_some() };
+            yield Delta::ResponseMetadata { usage_reported: usage.reported(), completion_confirmed: finish.is_some() };
             yield Delta::Done {
                 stop_reason,
-                usage,
+                usage: usage.into(),
                 model,
             };
         }))
@@ -726,7 +709,7 @@ struct WireResponse {
     #[serde(default)]
     candidates: Vec<Candidate>,
     #[serde(default, rename = "usageMetadata")]
-    usage: UsageMetadata,
+    usage: Option<UsageMetadata>,
     #[serde(default, rename = "modelVersion")]
     model_version: Option<String>,
 }
@@ -874,21 +857,54 @@ fn replay_parts<'a>(message: &'a Message, scope: &[u8; 32]) -> Option<&'a Vec<Va
     (content.is_empty() && index == message.tool_calls.len()).then_some(parts)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize)]
 struct UsageMetadata {
     #[serde(default, rename = "promptTokenCount")]
     prompt_token_count: Option<u32>,
     #[serde(default, rename = "candidatesTokenCount")]
     candidates_token_count: Option<u32>,
+    #[serde(default, rename = "thoughtsTokenCount")]
+    thoughts_token_count: Option<u32>,
     #[serde(default, rename = "cachedContentTokenCount")]
     cached_content_token_count: Option<u32>,
+}
+
+impl UsageMetadata {
+    fn update(&mut self, reported: Self) {
+        // Streaming counters are cumulative and may arrive on separate frames.
+        self.prompt_token_count = reported.prompt_token_count.or(self.prompt_token_count);
+        self.candidates_token_count = reported.candidates_token_count.or(self.candidates_token_count);
+        self.thoughts_token_count = reported.thoughts_token_count.or(self.thoughts_token_count);
+        self.cached_content_token_count =
+            reported.cached_content_token_count.or(self.cached_content_token_count);
+    }
+
+    fn output_tokens(&self) -> Option<u32> {
+        match (self.candidates_token_count, self.thoughts_token_count) {
+            (Some(candidate), Some(thought)) => Some(candidate.saturating_add(thought)),
+            (candidate, thought) => candidate.or(thought),
+        }
+    }
+
+    fn reported(&self) -> bool {
+        self.prompt_token_count.is_some() && self.output_tokens().is_some()
+    }
+
+    fn observed(&self) -> crate::ObservedUsage {
+        crate::ObservedUsage {
+            input_tokens: self.prompt_token_count,
+            output_tokens: self.output_tokens(),
+            cache_read_tokens: self.cached_content_token_count,
+            ..Default::default()
+        }
+    }
 }
 
 impl From<UsageMetadata> for Usage {
     fn from(m: UsageMetadata) -> Self {
         Usage {
             input_tokens: m.prompt_token_count.unwrap_or(0),
-            output_tokens: m.candidates_token_count.unwrap_or(0),
+            output_tokens: m.output_tokens().unwrap_or(0),
             cache_read_tokens: m.cached_content_token_count.unwrap_or(0),
             cache_write_tokens: 0,
         }

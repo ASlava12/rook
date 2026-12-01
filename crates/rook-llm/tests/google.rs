@@ -438,6 +438,44 @@ async fn gemini_rejects_a_malformed_tool_in_a_confirmed_batch_before_releasing_a
 }
 
 #[tokio::test]
+async fn gemini_accounts_for_thinking_in_buffered_and_streamed_usage() {
+    use futures_util::StreamExt;
+
+    let request = Request::new(vec![Message::user("go")]);
+    for (wire, expected) in [
+        (
+            r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"cachedContentTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":23}}"#,
+            27,
+        ),
+        (
+            r#"{"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":11,"cachedContentTokenCount":3,"thoughtsTokenCount":23}}"#,
+            23,
+        ),
+    ] {
+        let (url, _) = serve(wire).await;
+        let completed = provider(url).complete_with_metadata(request.clone()).await.unwrap();
+        assert!(completed.usage_reported);
+        let usage = completed.response.usage;
+        assert_eq!((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (11, 3, expected));
+    }
+
+    let url = serve_sse(&[
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]}}],"usageMetadata":{"promptTokenCount":11,"cachedContentTokenCount":3,"candidatesTokenCount":1,"thoughtsTokenCount":20}}"#,
+        r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":4}}"#,
+        r#"{"usageMetadata":{"thoughtsTokenCount":23}}"#,
+    ])
+    .await;
+    let mut stream = provider(url).stream(request).await.unwrap();
+    let mut assembler = rook_llm::Assembler::default();
+    while let Some(delta) = stream.next().await {
+        assembler.push(delta.unwrap()).unwrap();
+    }
+    assert!(assembler.completion_confirmed() && assembler.usage_reported());
+    let usage = assembler.finish().usage;
+    assert_eq!((usage.input_tokens, usage.cache_read_tokens, usage.output_tokens), (11, 3, 27));
+}
+
+#[tokio::test]
 async fn inline_images_use_gemini_inline_data_beside_text() {
     let (url, seen) = serve(ANSWERED).await;
     let mut message = Message::user("inspect");

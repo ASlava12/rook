@@ -685,7 +685,7 @@ async fn check_google_fault(finish: &'static str, recover: bool, earlier_call: b
                 break;
             }
             let response = if attempt == 0 {
-                serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"must-not-exist.txt","content":"failed frame"}}}]},"finishReason":finish}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":3}})
+                serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"must-not-exist.txt","content":"failed frame"}}}]},"finishReason":finish}],"usageMetadata":{"promptTokenCount":17,"candidatesTokenCount":3,"thoughtsTokenCount":7}})
             } else if attempt == 1 {
                 serde_json::json!({"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":18,"candidatesTokenCount":4}})
             } else {
@@ -742,7 +742,7 @@ async fn check_google_fault(finish: &'static str, recover: bool, earlier_call: b
     let failed: Vec<_> = attempts.iter().filter(|attempt| attempt["state"] == "failed").collect();
     assert_eq!(failed.len(), 1, "attempt records: {attempts:#?}");
     assert_eq!(failed[0]["usage"]["input_tokens"], 17);
-    assert_eq!(failed[0]["usage"]["output_tokens"], 3);
+    assert_eq!(failed[0]["usage"]["output_tokens"], 10);
     assert_eq!(failed[0]["usage_reported"], true);
     assert_eq!(failed[0]["completion_confirmed"], false);
     assert_eq!(
