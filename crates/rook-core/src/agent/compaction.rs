@@ -162,12 +162,12 @@ impl<'a> AgentLoop<'a> {
     /// window to make it happen, which measures the budget rather than this.
     #[doc(hidden)]
     pub async fn compact_now(&self) {
-        self.compact(None).await
+        self.compact(None, 0).await
     }
 
-    pub(super) async fn compact(&self, current_turn: Option<u64>) {
+    pub(super) async fn compact(&self, current_turn: Option<u64>, tool_tokens: usize) {
         let mut observed = super::observe::Compaction::start(self.observer.clone(), self.session);
-        match self.summarise_span(observed.id, current_turn).await {
+        match self.summarise_span(observed.id, current_turn, tool_tokens).await {
             Ok(note) => {
                 let saved = serde_json::to_string(&note)
                     .map_err(CoreError::from)
@@ -212,7 +212,12 @@ impl<'a> AgentLoop<'a> {
         }
     }
 
-    async fn summarise_span(&self, id: u128, current_turn: Option<u64>) -> Result<Compacted> {
+    async fn summarise_span(
+        &self,
+        id: u128,
+        current_turn: Option<u64>,
+        tool_tokens: usize,
+    ) -> Result<Compacted> {
         let (from_seq, previous_record) = self.rook.last_compaction_record(self.session)?;
         let prior_prose = previous_record
             .as_ref()
@@ -293,8 +298,12 @@ impl<'a> AgentLoop<'a> {
             }
         }
 
-        // Keep the recent tail live; only what falls before it is summarised.
-        let keep = self.budget.keep_recent_tokens.unwrap_or_else(|| self.budget.threshold() / 3);
+        // The default recent tail shares its budget with the tool schemas that
+        // will still be present after automatic compaction.
+        let keep = self
+            .budget
+            .keep_recent_tokens
+            .unwrap_or_else(|| self.budget.threshold().saturating_sub(tool_tokens) / 3);
         let mut kept = 0;
         let mut split = entries.len();
         for entry in entries.iter().rev() {

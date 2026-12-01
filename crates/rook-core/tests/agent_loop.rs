@@ -2844,6 +2844,7 @@ async fn compaction_keeps_a_long_fresh_instruction_in_the_first_work_request() {
 #[tokio::test]
 async fn context_progress_falls_after_compaction_while_spend_keeps_growing() {
     use rook_core::agent::Progress;
+    const WINDOW: usize = 5_000;
     let f = fixture();
     let session = f.rook.start_session("context progress").unwrap();
     let mut first = call("list_dir", serde_json::json!({"path":"."}));
@@ -2854,7 +2855,7 @@ async fn context_progress_falls_after_compaction_while_spend_keeps_growing() {
         reply("The workspace is listed."),
     ]);
     let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
-    agent.set_window_for_test(4000);
+    agent.set_window_for_test(WINDOW);
     let mut contexts = Vec::new();
     let mut spend = Vec::new();
     let outcome = agent
@@ -2867,7 +2868,7 @@ async fn context_progress_falls_after_compaction_while_spend_keeps_growing() {
         .unwrap();
     assert_eq!(outcome.compactions, 1, "the fixture must actually reach compaction");
     assert_eq!(contexts.len(), 4, "before/after each main request: {contexts:?}");
-    assert!(contexts.iter().all(|(_, size)| *size == 4000));
+    assert!(contexts.iter().all(|(_, size)| *size == WINDOW));
     assert!(contexts[1].0 >= 3500, "trust the provider when it reports a larger context");
     assert!(contexts[2].0 < contexts[1].0, "compaction must lower usage: {contexts:?}");
     assert!(spend.windows(2).all(|pair| pair[1] >= pair[0]), "{spend:?}");
@@ -6398,7 +6399,7 @@ async fn a_turn_stops_compacting_once_it_stops_helping() {
         .collect();
     let mut agent = AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(script)), session);
     agent.allow_everything_not_denied();
-    let budget = rook_core::context::ContextBudget::new(5_000, 0.5);
+    let budget = rook_core::context::ContextBudget::new(6_500, 0.5);
     agent.set_window_for_test(budget.window);
     let mut costs = Vec::new();
     let outcome = agent
@@ -6841,22 +6842,18 @@ async fn the_shell_is_in_the_prompt_and_the_date_is_beside_it() {
     assert!(beside.content.contains(&rook_store::today()), "{}", beside.content);
 }
 
-/// The estimate counts message text and not the tool schemas, which are the
-/// larger part of a small request. The provider counted what it actually
-/// received, so anchoring on that shrinks the error to one turn's worth — and
-/// the error is in the direction that ends a turn with a limit nobody saw
-/// coming.
+/// A provider can report more than the local estimate of messages and schemas.
+/// Its count must still inform the next request's compaction decision.
 #[tokio::test]
 async fn the_context_size_follows_what_the_provider_reported() {
     let f = fixture();
     let session = f.rook.start_session("anchored").unwrap();
 
-    // Far more than the messages weigh, which is what a real provider reports:
-    // it counted the schemas too.
+    // Above the compaction threshold, with room for a small tool exchange.
     let heavy = |content: &str| Response {
         message: Message::assistant(content),
         stop_reason: StopReason::ToolUse,
-        usage: Usage { input_tokens: 3_000, output_tokens: 10, ..Default::default() },
+        usage: Usage { input_tokens: 3_400, output_tokens: 10, ..Default::default() },
         model: "scripted".into(),
     };
     let mut first = heavy("");
@@ -6866,14 +6863,12 @@ async fn the_context_size_follows_what_the_provider_reported() {
     let mut agent =
         AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(vec![first, reply("done")])), session);
     agent.allow_everything_not_denied();
-    agent.set_window_for_test(4_000);
+    agent.set_window_for_test(5_000);
     let outcome = agent.run("go").await.unwrap();
 
     assert_eq!(
         outcome.compactions, 1,
-        "3,000 reported against a 4,000 window is over the threshold, and the estimate of these \
-         few short messages is not — so a turn that never compacted would mean the report was \
-         ignored"
+        "the reported input crosses the threshold while the local estimate fits"
     );
 }
 
@@ -7857,7 +7852,11 @@ async fn a_tool_that_declares_its_paths_is_diffed_rather_than_only_named() {
 /// act on. Said once, when it stops being incidental.
 #[tokio::test]
 async fn a_turn_that_keeps_compacting_says_the_window_is_the_reason() {
-    let f = fixture();
+    let mut config = Config::default();
+    // Let each read trigger compaction while leaving room for the fresh result
+    // and the tool schemas to reach the next request together.
+    config.agent.compact_at = 0.55;
+    let f = fixture_with(config);
     let session = long_session(&f, 60);
     for n in 0..20 {
         std::fs::write(f.workspace.path().join(format!("a{n}.txt")), "x".repeat(6_000)).unwrap();
@@ -7891,7 +7890,7 @@ async fn a_turn_that_keeps_compacting_says_the_window_is_the_reason() {
     }
     let provider = Arc::new(Reading(std::sync::Mutex::new(0)));
     let mut agent = AgentLoop::new(&f.rook, provider, session);
-    agent.set_window_for_test(4_000);
+    agent.set_window_for_test(6_000);
     agent.max_steps = 14;
     let outcome = agent.run("read the file a few times").await.unwrap();
 
@@ -9476,7 +9475,6 @@ async fn a_model_can_page_the_middle_of_captured_command_output() {
 #[tokio::test]
 async fn the_loop_prunes_before_requesting_and_can_recover_an_omitted_result() {
     let mut config = Config::default();
-    config.agent.context_window = Some(100_000);
     config.agent.prune_tool_results_keep_tokens = 2_000;
     config.agent.prune_tool_results_min_tokens = 4_000;
     let f = fixture_with(config);
@@ -9501,8 +9499,10 @@ async fn the_loop_prunes_before_requesting_and_can_recover_an_omitted_result() {
         reply("recovered the saved middle"),
     ]));
     let seen = provider.share();
-    let outcome =
-        AgentLoop::new(&f.rook, provider, session).run("recover the first result's middle").await.unwrap();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    // Unpruned results fill the window. The pruned history and tool schemas fit.
+    agent.set_window_for_test(20_000);
+    let outcome = agent.run("recover the first result's middle").await.unwrap();
     assert_eq!(outcome.compactions, 0);
     let requests = seen.lock().unwrap();
     let first_result = requests[0].messages.iter().find(|m| m.role == Role::Tool).unwrap();

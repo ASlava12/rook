@@ -296,6 +296,70 @@ async fn automatic_mid_turn_compaction_keeps_the_exact_task_in_the_next_wire_req
 }
 
 #[tokio::test]
+async fn first_request_budgets_the_tool_catalog_in_either_tool_mode() {
+    const WINDOW: usize = 16_384;
+    let task_text = "Answer this task with the configured tools available.";
+    for native_tools in [true, false] {
+        let (url, seen, task) =
+            server(vec![chat_stream("TOOL_BUDGET_ANSWER"), reply(chat(r#"{"action":"finish"}"#))]).await;
+        let mut config = configuration(&url, "openai", "one");
+        config.agent.install_servers = false;
+        config.agent.plan_first = false;
+        config.agent.native_tools = native_tools;
+        config.agent.max_output_tokens = 0;
+        config.model_catalog.cache_enabled = false;
+        config.models.get_mut("desk").unwrap().context_window = Some(WINDOW);
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let rook = rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path()).unwrap(),
+            config,
+            rook_skills::Environment::bare("windows", "x86_64", "test"),
+            Default::default(),
+            workspace.path().to_owned(),
+        );
+        let session = rook.start_session("tool catalog budget").unwrap();
+        let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            rook_core::agent::AgentLoop::new(&rook, provider.into(), session).run(task_text),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.reply, "TOOL_BUDGET_ANSWER");
+        task.await.unwrap();
+        let requests = seen.lock().unwrap();
+        let wire = &requests[0]["body"];
+        assert_eq!(wire["messages"][0]["role"], "system");
+        assert!(wire["messages"].to_string().contains(task_text));
+        let messages = wire["messages"].as_array().unwrap();
+        let message_tokens: usize = messages
+            .iter()
+            .map(|message| rook_core::context::estimate_tokens(message["content"].as_str().unwrap()) + 4)
+            .sum();
+        let schema_tokens = if native_tools {
+            let schemas: Vec<_> =
+                wire["tools"].as_array().unwrap().iter().map(|tool| &tool["function"]).collect();
+            assert!(!schemas.is_empty());
+            serde_json::to_vec(&schemas).unwrap().len().div_ceil(4)
+        } else {
+            assert!(wire.get("tools").is_none());
+            assert!(wire["messages"].to_string().contains("available tool schemas"));
+            0
+        };
+        let total = wire["max_tokens"].as_u64().unwrap() as usize + message_tokens + schema_tokens;
+        // Allow one message's framing overhead per wire message when comparing
+        // the request estimate with the adapter's serialized representation.
+        let framing = messages.len() * 4;
+        assert!(
+            (WINDOW - framing..=WINDOW).contains(&total),
+            "schemas must be charged once in either mode, got {total} with native_tools={native_tools}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn agent_refreshes_loaded_lm_studio_context_and_caps_the_actual_wire_request() {
     let compatible = || reply(json!({"data":[{"id":"one","max_model_len":131072,"context_length":65536}]}));
     let loaded = |window| {

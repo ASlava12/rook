@@ -1426,7 +1426,8 @@ impl<'a> AgentLoop<'a> {
             let native_tools = self.native_tools();
             let mut advertised = self.tool_specs();
             let live_window = self.provider.live_context_window();
-            let tool_tokens = if live_window && native_tools && !advertised.is_empty() {
+            // Prompt-encoded schemas are already part of the messages above.
+            let tool_tokens = if native_tools && !advertised.is_empty() {
                 crate::context::json_bytes(&advertised).div_ceil(4)
             } else {
                 0
@@ -1459,7 +1460,7 @@ impl<'a> AgentLoop<'a> {
             {
                 let before = input_tokens(&messages, anchor, tool_tokens);
                 outcome.compactions += 1;
-                self.compact(Some(self.began_at_seq)).await;
+                self.compact(Some(self.began_at_seq), tool_tokens).await;
                 // Rebuilt the same way it was built, not a shorter way: this
                 // used to assemble the prefix and the history and stop there,
                 // so what sits beside the prompt — the date, and whatever was
@@ -1661,7 +1662,7 @@ impl<'a> AgentLoop<'a> {
                     self.rook.log(self.session, EventKind::Note, "window", &said).ok();
                     self.report(Reported::Open(said));
                     outcome.compactions += 1;
-                    self.compact(Some(self.began_at_seq)).await;
+                    self.compact(Some(self.began_at_seq), tool_tokens).await;
                     (messages, source_manifest) = self.request_messages(prompt)?;
                     anchor = None;
                     continue;

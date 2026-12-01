@@ -219,7 +219,8 @@ pub struct ContextBudget {
     pub compact_at: f32,
     /// Held back so there is always room for the reply.
     pub reserve_output: usize,
-    /// Optional retained tail; omission keeps the historic threshold / 3.
+    /// Optional retained tail. Automatic compaction defaults to a third of
+    /// the threshold left after reserving room for native tool schemas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_recent_tokens: Option<usize>,
 }

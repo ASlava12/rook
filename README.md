@@ -1144,10 +1144,12 @@ unloaded model's maximum does not become the agent's operating budget. For an
 LM Studio model key with several loaded instances, all must report a context
 before their minimum is used; an instance alias uses its own context.
 Rook reads the loaded window at the start of each LM Studio turn. A configured
-window can lower that limit. The input estimate includes native tool schemas,
-and the generation cap fits the remaining room. `max_output_tokens = 0`
-automatically caps generation at 16,384 tokens or the remaining room, whichever
-is smaller.
+window can lower that limit. For every provider, the input estimate includes
+the advertised tool schemas from the first request. The generation cap fits
+the remaining room. With `max_output_tokens = 0`, generation is capped at
+16,384 tokens or the remaining room, whichever is smaller. Automatic
+compaction also accounts for native schemas when choosing how much recent
+history to retain by default.
 
 An explicit output-limit stop or refusal discards tool calls from that
 generation. The terminal and daemon announce tool calls after the model
