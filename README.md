@@ -1161,7 +1161,9 @@ the next model request after tool execution, including the final response at
 the step limit. Later checks can tighten the current turn's budget. The cache
 keeps the last confirmed window until its original expiry, even if a newer
 catalog lists the model as unloaded. The catalog still shows the latest
-reported load state. A configured window can lower the budget. For
+reported load state. When probes overlap, Rook uses their start order so a
+delayed reply cannot replace a newer confirmed window. A configured window can
+lower the budget. For
 every provider, the input estimate includes the advertised tool schemas from
 the first request. The generation cap fits
 the remaining room. With `max_output_tokens = 0`, generation is capped at

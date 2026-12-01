@@ -2,6 +2,7 @@
 //! provider. Cached facts are observations with an age, never live reachability.
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rook_llm::{CatalogLimits, LlmError, ModelInfo};
@@ -99,16 +100,61 @@ struct Entry {
     #[serde(default)]
     complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_started_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     loaded_window: Option<LoadedWindow>,
     /// JSON held as text so the outer record count and the chosen model count
     /// can both be enforced during decoding, without materializing other lists.
     models: String,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct LoadedWindow {
     tokens: usize,
     observed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_started_at: Option<u64>,
+}
+
+impl LoadedWindow {
+    fn latest(previous: Option<Self>, incoming: Option<Self>) -> Option<Self> {
+        match (previous, incoming) {
+            (Some(previous), Some(incoming)) => {
+                let keep_previous = match (previous.probe_started_at, incoming.probe_started_at) {
+                    (Some(previous), Some(incoming)) if previous != incoming => previous > incoming,
+                    _ => previous.observed_at > incoming.observed_at,
+                };
+                Some(if keep_previous { previous } else { incoming })
+            }
+            _ => incoming.or(previous),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LiveProbe<'a> {
+    model: &'a str,
+    started_at: u64,
+}
+
+impl<'a> LiveProbe<'a> {
+    fn start(model: &'a str) -> Self {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let wall = u64::try_from(wall).unwrap_or(u64::MAX);
+        // Wall time orders observations across providers and processes. Give
+        // successive probes distinct stamps even on a coarse local clock.
+        let next = |last: u64| wall.max(last.saturating_add(1));
+        let previous = LAST
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(next(last)))
+            .unwrap_or_else(|last| last);
+        Self { model, started_at: next(previous) }
+    }
+
+    fn window(self, models: &[ModelInfo], observed_at: u64) -> Option<LoadedWindow> {
+        let tokens = confirmed_window(models.iter().find(|model| model.id == self.model)?)?;
+        Some(LoadedWindow { tokens, observed_at, probe_started_at: Some(self.started_at) })
+    }
 }
 
 impl Entry {
@@ -121,7 +167,11 @@ impl Entry {
         // Older files stored the allocation only in the model's catalog row.
         self.loaded_window
             .or_else(|| {
-                Some(LoadedWindow { tokens: confirmed_window(model?)?, observed_at: self.observed_at })
+                Some(LoadedWindow {
+                    tokens: confirmed_window(model?)?,
+                    observed_at: self.observed_at,
+                    probe_started_at: self.probe_started_at,
+                })
             })
             .filter(|window| {
                 window.tokens > 0
@@ -224,7 +274,6 @@ async fn discover_observed(
         config.agent.stream_idle(),
         rook_llm::Prefer::AsConfigured,
     )?;
-    let lm_studio_model = provider.live_context_window().then_some(model.as_str());
     cached = cached.filter(|entry| entry.credential == credential);
     if mode == Mode::PreferCache
         && cached
@@ -235,13 +284,14 @@ async fn discover_observed(
     {
         return Ok(listing);
     }
+    let live_probe = provider.live_context_window().then(|| LiveProbe::start(&model));
     match provider.models_with(settings.limits).await {
         Ok(models) => {
             let observed_at = now();
             let mut notices = Vec::new();
             if settings.cache_enabled
                 && let Err(error) =
-                    remember(directory, settings, &scope, &credential, observed_at, &models, lm_studio_model)
+                    remember(directory, settings, &scope, &credential, observed_at, &models, live_probe)
             {
                 notices.push(format!("metadata was fetched but could not be cached ({})", error.kind()));
             }
@@ -358,15 +408,12 @@ fn remember(
     credential: &str,
     observed_at: u64,
     models: &[ModelInfo],
-    lm_studio_model: Option<&str>,
-) -> io::Result<()> {
+    live_probe: Option<LiveProbe<'_>>,
+) -> io::Result<Option<LoadedWindow>> {
     if models.len() > settings.limits.max_models {
         return Err(io::Error::other("model cache exceeds model limit"));
     }
-    let confirmed = lm_studio_model
-        .and_then(|id| models.iter().find(|model| model.id == id))
-        .and_then(confirmed_window)
-        .map(|tokens| LoadedWindow { tokens, observed_at });
+    let confirmed = live_probe.and_then(|probe| probe.window(models, observed_at));
     #[derive(Serialize)]
     struct Models<'a> {
         data: &'a [ModelInfo],
@@ -380,14 +427,15 @@ fn remember(
     // No networking under the lock. Atomic replacement allows readers to keep
     // using the previous complete file, and a killed writer leaves it intact.
     let mut entries = read(directory, settings).unwrap_or_default();
-    let loaded_window = confirmed.or_else(|| {
-        let id = lm_studio_model?;
-        let previous = entries.iter().find(|entry| {
-            entry.scope == scope
-                && entry.credential == credential
-                && entry.complete
-                && entry.observed_at <= observed_at
-        })?;
+    let previous = entries
+        .iter()
+        .position(|entry| entry.scope == scope && entry.complete && entry.observed_at <= observed_at);
+    let previous_window = previous.and_then(|index| {
+        let id = live_probe?.model;
+        let previous = &entries[index];
+        if previous.credential != credential {
+            return None;
+        }
         let legacy_model = if previous.loaded_window.is_none() {
             decode_cache(previous, observed_at, settings, true)
                 .ok()?
@@ -399,26 +447,45 @@ fn remember(
         };
         previous.fresh_loaded_window(legacy_model.as_ref(), observed_at, settings)
     });
-    entries.retain(|entry| entry.scope != scope && entry.observed_at <= observed_at);
-    entries.sort_by_key(|entry| entry.observed_at);
-    while entries.len() >= settings.cache_max_entries {
-        entries.remove(0);
+    let loaded_window = LoadedWindow::latest(previous_window, confirmed);
+    let probe_started_at = live_probe.map(|probe| probe.started_at);
+    if let Some(index) = previous
+        && let Some((saved, incoming)) = entries[index].probe_started_at.zip(probe_started_at)
+        && saved > incoming
+    {
+        let entry = &mut entries[index];
+        if entry.credential != credential || entry.loaded_window == loaded_window {
+            return Ok(loaded_window);
+        }
+        // An older successful probe can still fill in a window if the newer
+        // catalog had none. Keep the newer listing and its observation time.
+        entry.loaded_window = loaded_window;
+    } else {
+        entries.retain(|entry| entry.scope != scope && entry.observed_at <= observed_at);
+        entries.sort_by_key(|entry| entry.observed_at);
+        while entries.len() >= settings.cache_max_entries {
+            entries.remove(0);
+        }
+        entries.push(Entry {
+            scope: scope.into(),
+            credential: credential.into(),
+            observed_at,
+            complete: true,
+            probe_started_at,
+            loaded_window,
+            models,
+        });
     }
-    entries.push(Entry {
-        scope: scope.into(),
-        credential: credential.into(),
-        observed_at,
-        complete: true,
-        loaded_window,
-        models,
-    });
     #[derive(Serialize)]
     struct Entries<'a> {
         entries: &'a [Entry],
     }
     loop {
         match encode(&Entries { entries: &entries }, settings.cache_max_bytes) {
-            Ok(bytes) => return rook_contain::files::write_private(directory, Path::new(FILE), &bytes),
+            Ok(bytes) => {
+                rook_contain::files::write_private(directory, Path::new(FILE), &bytes)?;
+                return Ok(loaded_window);
+            }
             Err(error) if entries.len() <= 1 => return Err(error),
             Err(_) => {
                 entries.remove(0);
@@ -448,7 +515,7 @@ mod tests {
         let settings = Settings { cache_ttl_secs: 10, ..Default::default() };
         let loaded = ModelInfo { loaded: Some(true), context_window: Some(8192), ..model("one") };
         let unloaded = ModelInfo { loaded: Some(false), max_context_window: Some(65536), ..model("one") };
-        let lm_studio = Some("one");
+        let lm_studio = Some(LiveProbe { model: "one", started_at: 1 });
         // Simulate the old file format without the independent observation.
         remember(dir.path(), settings, "route", "account", 10, std::slice::from_ref(&loaded), None).unwrap();
         remember(dir.path(), settings, "route", "account", 12, std::slice::from_ref(&unloaded), lm_studio)
@@ -468,6 +535,25 @@ mod tests {
         remember(dir.path(), settings, "route", "account", 21, &[loaded], lm_studio).unwrap();
         remember(dir.path(), settings, "route", "new-account", 22, &[unloaded], lm_studio).unwrap();
         assert!(read(dir.path(), settings).unwrap()[0].loaded_window.is_none());
+    }
+
+    #[test]
+    fn a_delayed_confirmation_can_fill_a_missing_window_without_replacing_the_newer_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::default();
+        let loaded = ModelInfo { loaded: Some(true), context_window: Some(8192), ..model("one") };
+        let unloaded = ModelInfo { loaded: Some(false), max_context_window: Some(65536), ..model("one") };
+        let probe = |started_at| Some(LiveProbe { model: "one", started_at });
+        remember(dir.path(), settings, "route", "account", 10, &[unloaded], probe(2)).unwrap();
+        let window =
+            remember(dir.path(), settings, "route", "account", 11, &[loaded], probe(1)).unwrap().unwrap();
+        assert_eq!(window.tokens, 8192);
+        let entries = read(dir.path(), settings).unwrap();
+        assert_eq!(entries[0].observed_at, 10);
+        assert_eq!(entries[0].loaded_window, Some(window));
+        let listing = decode_cache(&entries[0], 11, settings, true).unwrap();
+        assert_eq!(listing.models[0].loaded, Some(false));
+        assert_eq!(listing.models[0].context_window, None);
     }
 
     #[test]

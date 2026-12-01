@@ -4,8 +4,7 @@
 //! invalidate the prompt/schema prefix. A catalog refresh affects the next
 //! provider construction, without adding network probes to ordinary turns.
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rook_llm::{
@@ -13,7 +12,7 @@ use rook_llm::{
     Response, ResponseStream,
 };
 
-use super::{Entry, Settings, confirmed_window, credential, decode_cache, now, read, remember};
+use super::{Entry, LiveProbe, LoadedWindow, Settings, credential, decode_cache, now, read, remember};
 use crate::{Config, Vault};
 
 pub(crate) struct Snapshot {
@@ -53,13 +52,15 @@ impl Snapshot {
                         && entry.credential == credential
                         && entry.complete
                         && entry.observed_at <= self.current
-                        && self.current - entry.observed_at < self.settings.cache_ttl_secs
                 })
                 .and_then(|entry| {
-                    let observed =
+                    let observed = if self.current - entry.observed_at < self.settings.cache_ttl_secs {
                         decode_cache(entry, self.current, self.settings, true).ok()?.models.into_iter().find(
                             |model| metadata_api.matches_model(&endpoint.name, &model.id, &endpoint.model),
-                        );
+                        )
+                    } else {
+                        None
+                    };
                     let cached_window = if inner.live_context_window() {
                         entry.fresh_loaded_window(observed.as_ref(), self.current, self.settings)
                     } else {
@@ -75,7 +76,7 @@ impl Snapshot {
         Box::new(Observed {
             inner,
             observed,
-            live_window: AtomicUsize::new(cached_window.map_or(0, |window| window.tokens)),
+            live_window: Mutex::new(cached_window),
             settings: self.settings,
             directory: self.directory.clone(),
             scope,
@@ -90,7 +91,7 @@ impl Snapshot {
 struct Observed {
     inner: Box<dyn Provider>,
     observed: Option<ModelInfo>,
-    live_window: AtomicUsize,
+    live_window: Mutex<Option<LoadedWindow>>,
     settings: Settings,
     directory: PathBuf,
     scope: String,
@@ -101,20 +102,26 @@ struct Observed {
 }
 
 impl Observed {
-    fn cache_models(&self, models: &[ModelInfo]) {
-        let lm_studio_model = self.live_context_window().then_some(self.model.as_str());
-        if self.settings.cache_enabled
-            && let Err(error) = remember(
+    fn record_models(&self, models: &[ModelInfo], live_probe: Option<LiveProbe<'_>>, observed_at: u64) {
+        let received = live_probe.and_then(|probe| probe.window(models, observed_at));
+        let mut candidate = received;
+        if self.settings.cache_enabled {
+            match remember(
                 &self.directory,
                 self.settings,
                 &self.scope,
                 &self.credential,
-                now(),
+                observed_at,
                 models,
-                lm_studio_model,
-            )
-        {
-            tracing::debug!(kind=?error.kind(),"model observations could not be cached");
+                live_probe,
+            ) {
+                Ok(retained) => candidate = LoadedWindow::latest(received, retained),
+                Err(error) => tracing::debug!(kind=?error.kind(),"model observations could not be cached"),
+            }
+        }
+        if candidate.is_some() {
+            let mut live = self.live_window.lock().unwrap_or_else(|error| error.into_inner());
+            *live = LoadedWindow::latest(*live, candidate);
         }
     }
 
@@ -221,8 +228,8 @@ impl Provider for Observed {
     fn known_context_window(&self) -> Option<usize> {
         let configured = self.inner.known_context_window();
         if self.live_context_window() {
-            let latest = self.live_window.load(Ordering::Relaxed);
-            configured.into_iter().chain((latest > 0).then_some(latest)).min()
+            let window = self.live_window.lock().unwrap_or_else(|error| error.into_inner());
+            configured.into_iter().chain(window.map(|window| window.tokens)).min()
         } else {
             configured.or_else(|| self.observed.as_ref()?.context_window.filter(|window| *window > 0))
         }
@@ -320,35 +327,137 @@ impl Provider for Observed {
         self.models_with(self.settings.limits).await
     }
     async fn models_with(&self, limits: CatalogLimits) -> rook_llm::Result<Vec<ModelInfo>> {
+        let live_probe = self.live_context_window().then(|| LiveProbe::start(&self.model));
         let models = self.inner.models_with(limits).await?;
-        self.cache_models(&models);
+        self.record_models(&models, live_probe, now());
         Ok(models)
     }
     async fn discover_context_window(&self, limits: CatalogLimits) -> rook_llm::Result<Option<usize>> {
-        let live = self.live_context_window();
-        if !live && let Some(window) = self.known_context_window() {
+        let probe = self.live_context_window().then(|| LiveProbe::start(&self.model));
+        if probe.is_none()
+            && let Some(window) = self.known_context_window()
+        {
             return Ok(Some(window));
         }
         let models = self.inner.models_with(limits).await?;
-        let model =
-            models.iter().find(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model));
-        let observed = if live {
-            model.and_then(confirmed_window)
-        } else {
-            model.and_then(|model| model.context_window).filter(|window| *window > 0)
-        };
-        if !live || observed.is_some() {
+        let observed_at = now();
+        if let Some(probe) = probe {
             // A live listing without the selected allocation leaves the last
             // confirmed allocation available to the next provider instance.
-            self.cache_models(&models);
+            if probe.window(&models, observed_at).is_none() {
+                return Ok(None);
+            }
+            self.record_models(&models, Some(probe), observed_at);
+            return Ok(self.known_context_window());
         }
-        if live && let Some(window) = observed {
-            self.live_window.store(window, Ordering::Relaxed);
-            return Ok(Some(self.inner.known_context_window().map_or(window, |limit| limit.min(window))));
-        }
-        Ok(observed)
+        self.record_models(&models, None, observed_at);
+        Ok(models
+            .iter()
+            .find(|model| self.metadata_api.matches_model(self.id(), &model.id, &self.model))
+            .and_then(|model| model.context_window)
+            .filter(|window| *window > 0))
     }
     async fn reachable(&self) -> rook_llm::Result<()> {
         self.inner.reachable().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Probes {
+        calls: AtomicUsize,
+        first_started: tokio::sync::Notify,
+        release_first: tokio::sync::Notify,
+    }
+
+    struct Local(Arc<Probes>);
+
+    #[async_trait]
+    impl Provider for Local {
+        fn id(&self) -> &str {
+            "desk"
+        }
+        fn context_window(&self) -> usize {
+            32768
+        }
+        fn live_context_window(&self) -> bool {
+            true
+        }
+        async fn complete(&self, _: Request) -> rook_llm::Result<Response> {
+            panic!("this fixture only lists models")
+        }
+        async fn models_with(&self, _: CatalogLimits) -> rook_llm::Result<Vec<ModelInfo>> {
+            let window = if self.0.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.0.first_started.notify_one();
+                self.0.release_first.notified().await;
+                32768
+            } else {
+                8192
+            };
+            Ok(vec![ModelInfo {
+                id: "one".into(),
+                owned_by: None,
+                loaded: Some(true),
+                context_window: Some(window),
+                max_context_window: None,
+                max_output_tokens: None,
+                quantization: None,
+                capabilities: Default::default(),
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delayed_live_probe_cannot_replace_the_newer_window() {
+        for cache_enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let probes = Arc::new(Probes::default());
+            let provider = || {
+                Arc::new(Observed {
+                    inner: Box::new(Local(probes.clone())),
+                    observed: None,
+                    live_window: Mutex::new(None),
+                    settings: Settings { cache_enabled, ..Settings::default() },
+                    directory: dir.path().into(),
+                    scope: "same-route".into(),
+                    credential: "same-credential".into(),
+                    model: "one".into(),
+                    metadata_api: rook_llm::MetadataApi::LmStudio,
+                    reasoning_override: None,
+                })
+            };
+            let first = provider();
+            let second = if cache_enabled { provider() } else { first.clone() };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let waiting = first.clone();
+                let earlier = tokio::spawn(async move {
+                    waiting.discover_context_window(CatalogLimits::default()).await.unwrap()
+                });
+                probes.first_started.notified().await;
+                assert_eq!(
+                    second.discover_context_window(CatalogLimits::default()).await.unwrap(),
+                    Some(8192)
+                );
+                probes.release_first.notify_one();
+                assert_eq!(
+                    earlier.await.unwrap(),
+                    Some(8192),
+                    "stale probe; cache enabled = {cache_enabled}"
+                );
+                assert_eq!(first.known_context_window(), Some(8192));
+                if cache_enabled {
+                    let entries = read(dir.path(), first.settings).unwrap();
+                    assert_eq!(entries[0].loaded_window.unwrap().tokens, 8192);
+                    let listing = decode_cache(&entries[0], now(), first.settings, true).unwrap();
+                    assert_eq!(listing.models[0].context_window, Some(8192));
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 }
