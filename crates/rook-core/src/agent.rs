@@ -1546,8 +1546,21 @@ impl<'a> AgentLoop<'a> {
                 worth_compacting = used < used_before_compaction;
             }
             on_progress(Progress::Context { used, size: self.budget.window });
-            if used > usable {
-                return Err(CoreError::Llm(rook_llm::LlmError::ContextOverflow { used, window: usable }));
+            // The default reserve guides compaction. If the remaining prompt fits,
+            // spend only the actual space left for output.
+            let output_budget = self.room_for_output(self.budget.window, used)?;
+            if used > usable
+                && self
+                    .provider
+                    .configured_source()
+                    .and_then(|name| self.rook.config.models.get(name))
+                    .is_some_and(|model| model.compaction.reserve_output.is_some())
+            {
+                return Err(CoreError::Other(format!(
+                    "this turn needs about {used} input tokens. The model's {}-token context window leaves \
+                     {usable} tokens for input with the configured output reserve of {} tokens.",
+                    self.budget.window, self.budget.reserve_output
+                )));
             }
 
             if images_in(&messages) > crate::attachments::MAX_ATTACHMENTS {
@@ -1568,7 +1581,6 @@ impl<'a> AgentLoop<'a> {
                 request.tools = std::mem::take(&mut advertised);
             }
             request.effort = Some(self.effort);
-            let output_budget = self.room_for_output(self.budget.window, used)?;
             request.max_output_tokens = output_budget;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             // How long this endpoint may be silent before it is given up on —

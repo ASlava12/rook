@@ -353,8 +353,13 @@ async fn a_prompt_larger_than_the_window_is_refused_before_it_is_sent() {
     let said = err.to_string();
 
     assert_eq!(seen.lock().unwrap().len(), 0, "nothing should have been sent");
-    assert!(said.contains("140112") || said.contains("tokens"), "it must say how much: {said}");
-    assert!(said.contains("28672"), "and how much fits: {said}");
+    assert!(
+        matches!(err, rook_core::CoreError::Llm(rook_llm::LlmError::ContextOverflow {
+        used, window: 32768
+    }) if used > 32768),
+        "{said}"
+    );
+    assert!(said.contains("32768"), "it reports the full model window: {said}");
     assert!(said.contains("read"), "and what to do instead: {said}");
 }
 

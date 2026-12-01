@@ -1456,6 +1456,79 @@ proxy = "direct"
 }
 
 #[tokio::test]
+async fn default_output_reserve_yields_to_a_prompt_that_fits_the_live_window() {
+    use rook_core::agent::{AgentLoop, Progress};
+    use std::time::Duration;
+
+    const WINDOW: usize = 4096;
+    let task =
+        format!("Answer from this fixture. {} Preserve the last instruction.", "test evidence ".repeat(310));
+    for configured_reserve in [None, Some(1024)] {
+        let mut replies = vec![reply(json!({"models":[{"name":"one:latest","context_length":WINDOW}]}))];
+        if configured_reserve.is_none() {
+            replies.extend([chat_stream("Fits in the window."), reply(chat(r#"{"action":"finish"}"#))]);
+        }
+        let (url, seen, served) = server(replies).await;
+        let mut config: Config = toml::from_str(&format!(
+            r#"
+[agent]
+model = "desk"
+install_servers = false
+plan_first = false
+one_script = false
+[model_catalog]
+cache_enabled = false
+[models.desk]
+api = "openai"
+model = "one"
+url = "{url}"
+metadata_api = "ollama"
+proxy = "direct"
+"#
+        ))
+        .unwrap();
+        config.models.get_mut("desk").unwrap().compaction.reserve_output = configured_reserve;
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let rook = rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path()).unwrap(),
+            config,
+            rook_skills::Environment::bare("test", "test", "1"),
+            Default::default(),
+            workspace.path().into(),
+        );
+        let session = rook.start_session("small verified context").unwrap();
+        let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap();
+        let mut first_budget = None;
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            AgentLoop::new(&rook, provider.into(), session).run_with(&task, |event| {
+                if let Progress::Context { used, size } = event {
+                    first_budget.get_or_insert((used, size));
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let (used, size) = first_budget.unwrap();
+        assert_eq!(size, WINDOW);
+        assert!((3073..WINDOW).contains(&used), "fixture prompt occupies {used} tokens");
+        if configured_reserve.is_some() {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("configured output reserve") && error.contains("4096"), "{error}");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(result.unwrap().reply, "Fits in the window.");
+            let requests = seen.lock().unwrap();
+            let wire = &requests[1]["body"];
+            assert_eq!(used + wire["max_tokens"].as_u64().unwrap() as usize, WINDOW);
+            assert!(wire["messages"].to_string().contains(task.as_str()));
+        }
+        tokio::time::timeout(Duration::from_secs(3), served).await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn requests_after_tools_respect_a_reloaded_lm_studio_fallback() {
     use rook_core::agent::{AgentLoop, Progress};
     use std::time::Duration;
