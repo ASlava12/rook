@@ -5142,6 +5142,8 @@ async fn default_requests_keep_the_delegate_tasks_and_command_output_constraints
     let output = &command.parameters["properties"]["output"];
     assert_eq!(output["enum"], serde_json::json!(["auto", "raw"]));
     assert!(output.get("description").is_none());
+    assert!(command.description.contains("omit output"));
+    assert_eq!(command.parameters["required"], serde_json::json!(["command"]));
 }
 
 /// Every disclosure flag must change what goes on the wire. `lazy_tools` and

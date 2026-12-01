@@ -26,8 +26,8 @@ impl Tool for RunCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_command".into(),
-            description: "Run a workspace command. Output is captured up to a cap \
-                          and the command is killed at the timeout."
+            description: "Run a command (omit output by default). \
+                          The command runs in the workspace with time and output limits."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -37,7 +37,7 @@ impl Tool for RunCommand {
                     "timeout_secs": { "type": "integer" },
                     "output": {
                         "type": "string", "enum": ["auto", "raw"],
-                        "description": "auto: condense local Cargo progress; raw: retain it."
+                        "description": "Optional capture mode. Use raw to retain local Cargo progress."
                     },
                     "background": {
                         "type": "boolean",
@@ -57,13 +57,14 @@ impl Tool for RunCommand {
     async fn call(&self, ctx: &ToolContext, args: &serde_json::Value) -> Result<ToolOutcome> {
         let command = arg_str(args, self.name(), "command")?;
         let raw_output = match args.get("output") {
-            None => false,
+            None | Some(serde_json::Value::Null) => false,
             Some(serde_json::Value::String(mode)) if mode == "auto" => false,
             Some(serde_json::Value::String(mode)) if mode == "raw" => true,
             _ => {
                 return Err(ToolError::Invalid {
                     tool: self.name().into(),
-                    message: "output must be auto or raw".into(),
+                    message: "`output` must be \"auto\" or \"raw\". For normal capture, omit `output`."
+                        .into(),
                 });
             }
         };

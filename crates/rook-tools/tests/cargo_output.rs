@@ -137,12 +137,26 @@ async fn no_raw_capture_means_no_condensation() {
 }
 
 #[tokio::test]
+async fn null_output_uses_automatic_capture() {
+    let (_directory, context) = context();
+    let outcome = RunCommand
+        .call(&context, &serde_json::json!({"command":format!("\"{}\" check --small", compiler().display()),"output":null}))
+        .await
+        .unwrap();
+    assert_eq!(outcome.meta["cargo_output_condensed"], true);
+    assert!(outcome.content.contains("OWNED_MIDDLE_DIAGNOSTIC"));
+}
+
+#[tokio::test]
 async fn invalid_output_mode_is_refused_before_the_command_runs() {
     let (directory, context) = context();
-    let result = RunCommand
-        .call(&context, &serde_json::json!({"command":format!("\"{}\" check --small", compiler().display()),"output":"invalid"}))
-        .await;
-    assert!(result.is_err(), "invalid output mode must be refused");
+    for mode in [serde_json::json!("stdout"), serde_json::json!("port_number"), serde_json::json!(false)] {
+        let error = RunCommand
+            .call(&context, &serde_json::json!({"command":format!("\"{}\" check --small", compiler().display()),"output":mode}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("omit `output`"), "{error}");
+    }
     assert!(!directory.path().join("invoked.txt").exists());
 }
 
