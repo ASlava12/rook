@@ -326,7 +326,27 @@ impl<'a> AgentLoop<'a> {
                         // ran every sub-task twice.
                         "tasks": {
                             "type": "array",
-                            "items": { "oneOf": [{"type":"string"},{"type":"object","required":["task"],"properties":{"task":{"type":"string"},"output_schema":{"type":["object","boolean"]},"tools":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":256},"description":"Intersects inherited tool allowlist."}}}] },
+                            "minItems": 1,
+                            "items": {
+                                "type": ["string", "object"],
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "required": ["task"],
+                                        "properties": {
+                                            "task": {"type": "string"},
+                                            "output_schema": {"type": ["object", "boolean"]},
+                                            "tools": {
+                                                "type": "array",
+                                                "maxItems": 128,
+                                                "items": {"type": "string", "maxLength": 256},
+                                                "description": "Intersects inherited tool allowlist."
+                                            }
+                                        }
+                                    }
+                                ]
+                            },
                             "description": "Self-contained assignments."
                         },
                         "context": {
@@ -354,7 +374,8 @@ impl<'a> AgentLoop<'a> {
                             "default": true,
                             "description": "False starts children; subagents collects."
                         }
-                    }
+                    },
+                    "required": ["tasks"]
             });
             // Only offered where there is a choice to make. One endpoint, or
             // none named, and this field is a question with one answer that
@@ -390,7 +411,7 @@ impl<'a> AgentLoop<'a> {
             push(ToolSpec {
                 name: DELEGATE.into(),
                 description:
-                    "Delegate independent work. Use fresh child context for searches or verification.".into(),
+                    "Delegate independent work by listing one or more assignments in tasks. Use fresh child context for searches or verification.".into(),
                 parameters: delegate_args,
             });
             // Only where there is more to ask for.

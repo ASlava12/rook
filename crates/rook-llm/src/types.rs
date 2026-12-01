@@ -109,7 +109,7 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     /// The lean form used when tool schemas are loaded lazily: the first
-    /// sentence, and each argument's name and type without its prose.
+    /// sentence, and each argument's basic shape and short choices.
     ///
     /// Full schemas for a few dozen tools cost thousands of tokens on every
     /// single request, and on local models a tool-heavy prompt is an order of
@@ -130,7 +130,25 @@ impl ToolSpec {
                     .iter()
                     .map(|(name, schema)| {
                         let kind = schema.get("type").cloned().unwrap_or(serde_json::json!("string"));
-                        (name.clone(), serde_json::json!({ "type": kind }))
+                        let mut shape = serde_json::json!({ "type": kind });
+                        if let Some(choices) = schema.get("enum").and_then(serde_json::Value::as_array)
+                            && choices.len() <= 8
+                            && choices
+                                .iter()
+                                .all(|choice| choice.as_str().is_some_and(|label| label.len() <= 32))
+                        {
+                            shape["enum"] = serde_json::json!(choices);
+                        }
+                        if shape["type"] == "array" {
+                            if let Some(item_type) = schema.pointer("/items/type") {
+                                shape["items"] = serde_json::json!({ "type": item_type });
+                            }
+                            if let Some(minimum) = schema.get("minItems").and_then(serde_json::Value::as_u64)
+                            {
+                                shape["minItems"] = serde_json::json!(minimum);
+                            }
+                        }
+                        (name.clone(), shape)
                     })
                     .collect::<serde_json::Map<_, _>>()
             })
@@ -528,6 +546,21 @@ mod tests {
             "and nothing but the type survives: {:?}",
             properties["path"]
         );
+    }
+
+    #[test]
+    fn a_stub_keeps_short_choices_without_copying_large_enums() {
+        let mut tool = spec("Choose a mode.");
+        tool.parameters["properties"] = serde_json::json!({
+            "mode": {"type":"string", "enum":["auto", "raw"]},
+            "long": {"type":"string", "enum":["x".repeat(33)]},
+            "many": {"type":"string", "enum":["a", "b", "c", "d", "e", "f", "g", "h", "i"]}
+        });
+        let stub = tool.stub();
+        let properties = &stub.parameters["properties"];
+        assert_eq!(properties["mode"]["enum"], serde_json::json!(["auto", "raw"]));
+        assert!(properties["long"].get("enum").is_none());
+        assert!(properties["many"].get("enum").is_none());
     }
 
     #[test]

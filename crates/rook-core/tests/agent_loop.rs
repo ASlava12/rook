@@ -5054,6 +5054,33 @@ fn a_lazily_advertised_tool_can_still_be_called() {
     }
 }
 
+#[tokio::test]
+async fn default_requests_keep_the_delegate_tasks_and_command_output_constraints() {
+    let f = fixture();
+    let session = f.rook.start_session("tool constraints").unwrap();
+    let provider = ScriptedProvider::new(vec![reply("Done.")]);
+    let seen = provider.share();
+    AgentLoop::new(&f.rook, Arc::new(provider), session).run("Describe your work.").await.unwrap();
+
+    let requests = seen.lock().unwrap();
+    let tools = &requests[0].tools;
+    let delegate = tools.iter().find(|tool| tool.name == "delegate").unwrap();
+    assert_eq!(delegate.parameters["required"], serde_json::json!(["tasks"]));
+    assert_eq!(delegate.parameters["properties"]["tasks"]["minItems"], 1);
+    assert_eq!(
+        delegate.parameters["properties"]["tasks"]["items"]["type"],
+        serde_json::json!(["string", "object"])
+    );
+    assert_eq!(
+        delegate.parameters["properties"]["isolation"]["enum"],
+        serde_json::json!(["shared", "worktree"])
+    );
+    let command = tools.iter().find(|tool| tool.name == "run_command").unwrap();
+    let output = &command.parameters["properties"]["output"];
+    assert_eq!(output["enum"], serde_json::json!(["auto", "raw"]));
+    assert!(output.get("description").is_none());
+}
+
 /// Every disclosure flag must change what goes on the wire. `lazy_tools` and
 /// `lazy_skills` both shipped as fields nothing read — a config knob that does
 /// nothing is worse than one that is missing, because it is documented.
