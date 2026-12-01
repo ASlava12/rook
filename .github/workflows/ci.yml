@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      source_revision:
+        required: true
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +25,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -39,6 +46,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -252,6 +261,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
       - uses: vmactions/freebsd-vm@v1
         with:
           release: '14.2'
@@ -284,6 +295,8 @@ jobs:
         target: [aarch64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -327,6 +340,8 @@ jobs:
       ROOK_SMOKE_MODEL: ollama/qwen2.5-coder:3b
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: pull the model
@@ -341,6 +356,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_revision || github.sha }}
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace

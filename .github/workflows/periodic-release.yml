@@ -1,0 +1,156 @@
+name: periodic release
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check which version would be released without changing Git or GitHub
+        default: true
+        type: boolean
+
+concurrency:
+  group: periodic-release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      source: ${{ steps.prepare.outputs.source }}
+      has_draft: ${{ steps.prepare.outputs.has_draft }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ "$DRY_RUN" = true ]; then
+            python3 xtask/periodic-release/prepare.py --dry-run
+          else
+            python3 xtask/periodic-release/prepare.py
+          fi
+
+  ci:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_revision: ${{ needs.plan.outputs.source }}
+
+  tag:
+    needs: [plan, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      RELEASE_SOURCE: ${{ needs.plan.outputs.source }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          fetch-depth: 0
+      - run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            [ "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$RELEASE_SOURCE" ]
+            [ "$(git for-each-ref --format='%(contents:subject)' "refs/tags/$RELEASE_TAG")" = "Rook scheduled release $RELEASE_TAG" ]
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a "$RELEASE_TAG" -m "Rook scheduled release $RELEASE_TAG" "$RELEASE_SOURCE"
+            git push origin "refs/tags/$RELEASE_TAG"
+          fi
+
+  build:
+    needs: [plan, tag]
+    if: needs.plan.outputs.has_draft == 'false'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      source_tag: ${{ needs.plan.outputs.tag }}
+      publish_draft: true
+
+  verify:
+    needs: [plan, tag, build]
+    if: always() && needs.tag.result == 'success' && (needs.build.result == 'success' || needs.plan.outputs.has_draft == 'true')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python xtask/periodic-release/verify.py $env:RELEASE_TAG
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: periodic-release-evidence
+          path: periodic-evidence/
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, verify]
+    if: always() && needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: periodic-release-evidence
+          path: evidence
+      - run: |
+          set -euo pipefail
+          verify_assets() {
+            cmp "$1/SHA256SUMS" evidence/SHA256SUMS
+            diff <(find "$1" -maxdepth 1 -type f -printf '%f\n' | sort) \
+                 <({ awk '{print $2}' evidence/SHA256SUMS; echo SHA256SUMS; } | sort)
+            (cd "$1" && sha256sum --check ../evidence/SHA256SUMS)
+          }
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir draft
+          verify_assets draft
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$(printf '%s\n' "$RELEASE_TAG" "$latest" | sort -V | tail -n 1)" != "$RELEASE_TAG" ]; then
+            echo "$latest was published while this draft was being verified"
+            exit 0
+          fi
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          printf '\n\nVerification covers all five archives and Windows native runtime probes. [Verification run](%s/%s/actions/runs/%s).\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> notes.md
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --draft=false --latest
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir published
+          verify_assets published

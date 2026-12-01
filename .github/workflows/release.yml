@@ -15,6 +15,14 @@ on:
         required: false
         default: ''
         type: string
+  workflow_call:
+    inputs:
+      source_tag:
+        required: true
+        type: string
+      publish_draft:
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -201,9 +209,13 @@ jobs:
       contents: write
     # A dry run builds everything and publishes nothing: the point of it is to
     # find a packaging mistake before a tag exists that has to be deleted.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || inputs.publish_draft
+    env:
+      RELEASE_TAG: ${{ inputs.source_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.source_tag || github.ref_name }}
       - uses: actions/download-artifact@v4
         with:
           path: staged
@@ -227,21 +239,29 @@ jobs:
           if [ -f web/serve.mjs ]; then web_args=(--web web); fi
           python3 xtask/probes/release-packages/verify.py dist \
             "${web_args[@]}" \
-            --skills skills --version "${GITHUB_REF_NAME#v}" \
-            --source-commit "$GITHUB_SHA" --recipe-commit "$GITHUB_SHA" \
+            --skills skills --version "${RELEASE_TAG#v}" \
+            --source-commit "$(git rev-parse HEAD)" --recipe-commit "$GITHUB_SHA" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - name: draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          PERIODIC: ${{ inputs.publish_draft || false }}
         run: |
           set -euo pipefail
-          notes="docs/releases/${GITHUB_REF_NAME#v}.md"
+          notes="docs/releases/${RELEASE_TAG#v}.md"
           # Download and verify the GitHub-hosted assets before publishing.
           # Packaging success alone does not establish a runnable release.
-          if [ -f "$notes" ]; then
-            gh release create "$GITHUB_REF_NAME" dist/* \
-              --title "$GITHUB_REF_NAME" --notes-file "$notes" --verify-tag --draft
+          if [ "$PERIODIC" = true ]; then
+            prepared=$(mktemp)
+            cp "$notes" "$prepared"
+            printf '\n<!-- rook-periodic-build source=%s recipe=%s run=%s -->\n' \
+              "$(git rev-parse HEAD)" "$GITHUB_SHA" "$GITHUB_RUN_ID" >> "$prepared"
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "$RELEASE_TAG" --notes-file "$prepared" --verify-tag --draft
+          elif [ -f "$notes" ]; then
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "$RELEASE_TAG" --notes-file "$notes" --verify-tag --draft
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
-              --title "$GITHUB_REF_NAME" --generate-notes --verify-tag --draft
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "$RELEASE_TAG" --generate-notes --verify-tag --draft
           fi

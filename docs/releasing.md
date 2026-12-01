@@ -5,6 +5,17 @@ Rook releases GitHub binary archives, not crates.io packages. Follow
 update. Keep the English and Russian README introductions and versioned notes
 in `docs/releases/` consistent with the package version.
 
+The `periodic release` workflow checks `main` every three hours, at minute 17
+UTC. If `main` still points at the current published release, it skips the
+build. Otherwise it prepares the next patch version, or uses a newer version
+already prepared on `main`. It runs CI on the exact candidate before tagging,
+builds the draft through the same five-target release workflow, and downloads
+the draft for archive verification and Windows runtime probes. A failed gate
+leaves the release unpublished. A subsequent run can resume a draft created by
+this workflow. Existing manual tags stay with the manual release process.
+Run the workflow manually with `dry_run` to check the selected version without
+changing Git or GitHub.
+
 The source must pass formatting, workspace/all-target clippy and workspace
 tests. Inspect all ten required platform and standalone-web CI jobs on the release revision;
 the optional model smoke is separate evidence, including its failures.
