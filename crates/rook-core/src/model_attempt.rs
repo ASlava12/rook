@@ -1,5 +1,8 @@
 //! Physical generation attempts. Notes carry evidence, never a second token charge.
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Instant;
 
 use rook_llm::{AttemptFacts, AttemptStatus, Dispatch};
@@ -146,7 +149,7 @@ pub(crate) fn observer_with_capture(
     prices: Arc<crate::model_route::Prices>,
     budget: Option<Arc<crate::model_calls::Budget>>,
     enabled: Option<bool>,
-) -> Arc<dyn rook_llm::AttemptObserver> {
+) -> Arc<Observer> {
     let settings = rook.config.telemetry.model_calls;
     Arc::new(Observer {
         store: rook.store.clone(),
@@ -155,6 +158,7 @@ pub(crate) fn observer_with_capture(
         purpose,
         prices,
         propagate_trace: rook.config.telemetry.propagate_trace,
+        completed_output_limit: Arc::default(),
         capture: if enabled.unwrap_or(settings.enabled) {
             Some(budget.unwrap_or_else(|| crate::model_calls::Budget::new(settings)))
         } else {
@@ -163,7 +167,7 @@ pub(crate) fn observer_with_capture(
     })
 }
 
-struct Observer {
+pub(crate) struct Observer {
     store: Arc<Store>,
     session: u128,
     vault: Arc<Vault>,
@@ -171,6 +175,14 @@ struct Observer {
     prices: Arc<crate::model_route::Prices>,
     propagate_trace: bool,
     capture: Option<Arc<crate::model_calls::Budget>>,
+    completed_output_limit: Arc<AtomicU32>,
+}
+
+impl Observer {
+    pub(crate) fn completed_output_limit(&self) -> Option<u32> {
+        std::num::NonZeroU32::new(self.completed_output_limit.load(Ordering::Relaxed))
+            .map(std::num::NonZeroU32::get)
+    }
 }
 
 impl rook_llm::AttemptObserver for Observer {
@@ -210,6 +222,7 @@ impl rook_llm::AttemptObserver for Observer {
             prices: self.prices.clone(),
             propagate_trace: self.propagate_trace,
             capture: self.capture.as_ref().map(crate::model_calls::Capture::new),
+            completed_output_limit: self.completed_output_limit.clone(),
         }))
     }
 }
@@ -223,6 +236,7 @@ struct Active {
     prices: Arc<crate::model_route::Prices>,
     propagate_trace: bool,
     capture: Option<crate::model_calls::Capture>,
+    completed_output_limit: Arc<AtomicU32>,
 }
 
 impl rook_llm::Attempt for Active {
@@ -283,7 +297,15 @@ impl rook_llm::Attempt for Active {
         self.record.request_shape = facts.request_shape;
         self.record.wire_request = facts.wire_request;
         self.record.observed_usage = facts.observed_usage;
-        self.record.save(&self.store, self.session)
+        self.record.save(&self.store, self.session)?;
+        if status == AttemptStatus::Completed {
+            let limit = facts
+                .wire_request
+                .and_then(|wire| wire.shape?.max_output_tokens)
+                .or_else(|| facts.request_shape.and_then(|shape| shape.max_output_tokens));
+            self.completed_output_limit.store(limit.unwrap_or(0), Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -373,6 +395,7 @@ mod tests {
         let observer = Observer {
             capture: None,
             propagate_trace: false,
+            completed_output_limit: Arc::default(),
             store: rook.store.clone(),
             session,
             vault: vault.clone(),
@@ -436,6 +459,7 @@ mod tests {
         let recorder = Observer {
             capture: None,
             propagate_trace: false,
+            completed_output_limit: Arc::default(),
             store: rook.store.clone(),
             session,
             vault,

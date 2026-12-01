@@ -627,3 +627,43 @@ async fn reasoning_completion_limits_are_reduced_and_remembered_after_a_refusal(
         assert_eq!(body["reasoning_effort"], "high", "only the output limit was refused");
     }
 }
+
+#[tokio::test]
+async fn measured_remaining_context_lowers_only_the_request_that_was_refused() {
+    let refusal = serde_json::json!({"error":{"message":
+        "'max_tokens' or 'max_completion_tokens' is too large: 12000. This model's maximum context length is 8192 tokens and your request has 7900 input tokens (12000 > 8192 - 7900)."}});
+    let (url, sent) = recording(vec![("400 Bad Request", refusal.to_string())]).await;
+    let provider = reasoning_provider(url);
+    let mut request = thinking_hard();
+    request.max_output_tokens = 12000;
+    provider.complete(request.clone()).await.unwrap();
+    request.messages.push(rook_llm::Message::user("a different prompt"));
+    provider.complete(request).await.unwrap();
+    let sent = sent.lock().unwrap();
+    let bodies: Vec<serde_json::Value> = sent.iter().map(|raw| serde_json::from_str(raw).unwrap()).collect();
+    assert_eq!(bodies.len(), 3);
+    for (body, cap) in bodies.iter().zip([12000, 292, 12000]) {
+        assert_eq!(body["max_completion_tokens"], cap);
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+    assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
+}
+
+#[tokio::test]
+async fn an_explicit_model_output_ceiling_can_be_below_the_heuristic_floor() {
+    let (url, sent) = recording(vec![(
+        "400 Bad Request",
+        r#"{"error":{"message":"max_tokens: 20000 > 768, which is the maximum allowed number of output tokens"}}"#,
+    )]).await;
+    let provider = provider(url);
+    let mut request = Request::new(Vec::new());
+    request.max_output_tokens = 20000;
+    provider.complete(request.clone()).await.unwrap();
+    provider.complete(request).await.unwrap();
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    for (raw, expected) in sent.iter().zip([20000, 768, 768]) {
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["max_tokens"], expected);
+    }
+}

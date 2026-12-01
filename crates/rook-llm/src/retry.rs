@@ -173,9 +173,8 @@ pub fn names_the_context(error: &LlmError) -> bool {
                 })))
 }
 
-/// Never asked for less than this, whatever an endpoint says: a reply with no
-/// room to write a tool call is the failure this is here to avoid, and an
-/// endpoint refusing a thousand tokens is one nothing can be run against.
+/// Floor when reducing output by a heuristic or fitting an account balance.
+/// An exact server-reported limit can still allow a shorter reply.
 const LEAST_OUTPUT: u32 = 1024;
 
 /// A credit balance is temporary, unlike a model's output ceiling. Only lower
@@ -224,10 +223,8 @@ fn use_credit_limit(error: &LlmError, request: &mut Request, retried: &mut bool)
 
 /// Whether a refusal is about how much output was asked for.
 ///
-/// The ceiling on a reply is in no API: Anthropic refuses a `max_tokens` above
-/// the model's own limit with a 400 that names it, and the number differs by
-/// model and changes with each one. So it is learned from the refusal rather
-/// than guessed from a name, which is the same reason the effort is.
+/// A refusal can point to the output field without stating a usable numeric
+/// limit. This is the fallback when the precise formats are absent.
 fn names_the_output(error: &LlmError) -> bool {
     let LlmError::Status { status, body, .. } = error else { return false };
     let said = body.to_ascii_lowercase();
@@ -245,6 +242,60 @@ fn names_the_output(error: &LlmError) -> bool {
         .any(|w| said.contains(w))
 }
 
+#[derive(Clone, Copy)]
+enum OutputLimit {
+    ForRequest(u32),
+    ForModel(u32),
+}
+
+fn reported_output_limit(error: &LlmError, requested: u32) -> Option<OutputLimit> {
+    let LlmError::Status { status: 400 | 422, body, .. } = error else { return None };
+    if body.len() > 16 * 1024 {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let message = value.as_ref().and_then(|value| {
+        let error = value.get("error").unwrap_or(value);
+        error.as_str().or_else(|| error.get("message")?.as_str())
+    });
+    let message = message.unwrap_or(body).trim().to_ascii_lowercase();
+    if let Some((sent, tail)) = message.strip_prefix("max_tokens: ").and_then(|s| s.split_once(" > ")) {
+        let (limit, _) = tail.split_once(", which is the maximum allowed number of output tokens")?;
+        let limit = limit.parse::<u32>().ok()?;
+        return (sent.parse::<u32>().ok()? == requested && (1..requested).contains(&limit))
+            .then_some(OutputLimit::ForModel(limit));
+    }
+
+    // Both vLLM formats give the window and the prompt size for this request.
+    // Reject approximate counts (including "at least") and stale request sizes.
+    let (sent, message) =
+        if let Some(tail) = message.strip_prefix("'max_tokens' or 'max_completion_tokens' is too large: ") {
+            let (sent, message) = tail.split_once(". ")?;
+            (Some(sent), message)
+        } else {
+            (None, message.as_str())
+        };
+    let (window, tail) =
+        message.strip_prefix("this model's maximum context length is ")?.split_once(" tokens")?;
+    let (sent, input) = match sent {
+        Some(sent) => (sent, tail.strip_prefix(" and your request has ")?),
+        None => tail
+            .strip_prefix(". however, you requested ")?
+            .split_once(" output tokens and your prompt contains ")?,
+    };
+    let (input, _) = input.split_once(" input tokens")?;
+    let remaining = window.parse::<u32>().ok()?.checked_sub(input.parse().ok()?)?;
+    (sent.parse::<u32>().ok()? == requested && (1..requested).contains(&remaining))
+        .then_some(OutputLimit::ForRequest(remaining))
+}
+
+#[derive(Default)]
+struct RequestRecovery {
+    credit: bool,
+    output_for_request: bool,
+    output_for_model: bool,
+}
+
 #[derive(Clone)]
 pub struct Retrying {
     inner: std::sync::Arc<dyn Provider>,
@@ -256,10 +307,8 @@ pub struct Retrying {
     /// where that guess is wrong — so the endpoint's own answer overrides it,
     /// once per process rather than once per step.
     effort_refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The largest reply this endpoint has accepted, once one has been refused
-    /// for being too large. Zero until then, and once set it holds for the life
-    /// of the process — asking the same refusal every step is a step spent
-    /// finding out what was already found out.
+    /// The output ceiling learned from model-level refusals. Zero until then.
+    /// Keep the smallest observation for the lifetime of this provider.
     output_ceiling: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
@@ -294,14 +343,53 @@ impl Retrying {
             return false;
         }
         let smaller = (request.max_output_tokens / 2).max(LEAST_OUTPUT);
+        self.reduce_output(error, request, OutputLimit::ForModel(smaller));
+        true
+    }
+
+    fn reduce_output(&self, error: &LlmError, request: &mut Request, limit: OutputLimit) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let smaller = match limit {
+            OutputLimit::ForRequest(smaller) => smaller,
+            OutputLimit::ForModel(smaller) => {
+                let previous = self
+                    .output_ceiling
+                    .fetch_update(Relaxed, Relaxed, |known| {
+                        (known == 0 || smaller < known).then_some(smaller)
+                    })
+                    .unwrap_or_else(|known| known);
+                if previous == 0 { smaller } else { smaller.min(previous) }
+            }
+        };
         tracing::info!(
             provider = self.inner.id(),
             "the endpoint refused {} output tokens ({error}); asking for {smaller}",
             request.max_output_tokens
         );
-        self.output_ceiling.store(smaller, std::sync::atomic::Ordering::Relaxed);
         request.max_output_tokens = smaller;
-        true
+    }
+
+    fn adjust_request(
+        &self,
+        error: &LlmError,
+        request: &mut Request,
+        recovery: &mut RequestRecovery,
+    ) -> bool {
+        if let Some(limit) = reported_output_limit(error, request.max_output_tokens) {
+            let retried = match limit {
+                OutputLimit::ForRequest(_) => &mut recovery.output_for_request,
+                OutputLimit::ForModel(_) => &mut recovery.output_for_model,
+            };
+            if *retried {
+                return false;
+            }
+            *retried = true;
+            self.reduce_output(error, request, limit);
+            return true;
+        }
+        self.drop_the_effort(error, request)
+            || self.ask_for_less_output(error, request)
+            || use_credit_limit(error, request, &mut recovery.credit)
     }
 
     /// Whether this refusal is one to answer by dropping the effort and asking
@@ -481,7 +569,7 @@ impl Retrying {
     ) -> Result<crate::Completion> {
         let mut request = self.as_accepted(request);
         let mut attempt = 1;
-        let mut credit_retried = false;
+        let mut recovery = RequestRecovery::default();
         loop {
             let answer = match &observer {
                 Some(observer) => self.inner.complete_observed(request.clone(), observer.clone()).await,
@@ -493,9 +581,7 @@ impl Retrying {
                 {
                     attempt += 1
                 }
-                Err(e) if self.drop_the_effort(&e, &mut request) => continue,
-                Err(e) if self.ask_for_less_output(&e, &mut request) => continue,
-                Err(e) if use_credit_limit(&e, &mut request, &mut credit_retried) => continue,
+                Err(e) if self.adjust_request(&e, &mut request, &mut recovery) => continue,
                 answer => return answer,
             }
         }
@@ -510,9 +596,9 @@ impl Retrying {
         let requested = request.effort;
         let mut request = self.as_accepted(request);
         let mut attempt = 1;
-        let mut credit_retried = false;
+        let mut recovery = RequestRecovery::default();
         let mut stream =
-            self.open_stream(&mut request, requested, &observer, &mut attempt, &mut credit_retried).await?;
+            self.open_stream(&mut request, requested, &observer, &mut attempt, &mut recovery).await?;
         let owner = self.clone();
         Ok(Box::pin(async_stream::try_stream! {
             loop {
@@ -525,12 +611,7 @@ impl Retrying {
                             yield delta;
                         }
                         Err(error) => {
-                            if !delivered && (owner.drop_the_effort(&error, &mut request)
-                                || owner.ask_for_less_output(&error, &mut request)) {
-                                refused = Some((error, false));
-                                break;
-                            }
-                            if !delivered && use_credit_limit(&error, &mut request, &mut credit_retried) {
+                            if !delivered && owner.adjust_request(&error, &mut request, &mut recovery) {
                                 refused = Some((error, false));
                                 break;
                             }
@@ -552,7 +633,7 @@ impl Retrying {
                     }
                     attempt += 1;
                 }
-                stream = owner.open_stream(&mut request, requested, &observer, &mut attempt, &mut credit_retried).await?;
+                stream = owner.open_stream(&mut request, requested, &observer, &mut attempt, &mut recovery).await?;
             }
         }))
     }
@@ -563,7 +644,7 @@ impl Retrying {
         requested: Option<crate::Effort>,
         observer: &Option<std::sync::Arc<dyn crate::AttemptObserver>>,
         attempt: &mut u32,
-        credit_retried: &mut bool,
+        recovery: &mut RequestRecovery,
     ) -> Result<ResponseStream> {
         use futures_util::StreamExt;
         loop {
@@ -598,9 +679,7 @@ impl Retrying {
                 {
                     *attempt += 1
                 }
-                Err(e) if self.drop_the_effort(&e, request) => continue,
-                Err(e) if self.ask_for_less_output(&e, request) => continue,
-                Err(e) if use_credit_limit(&e, request, credit_retried) => continue,
+                Err(e) if self.adjust_request(&e, request, recovery) => continue,
                 answer => return answer,
             }
         }
@@ -613,6 +692,21 @@ mod tests {
     use futures_util::StreamExt;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    #[test]
+    fn a_context_refusal_needs_exact_counts_for_this_request_and_positive_output_room() {
+        for (requested, prompt) in [(16000, "8192"), (16000, "at least 7900"), (15000, "7900")] {
+            let error = LlmError::Status {
+                status: 400,
+                body: format!(
+                    "This model's maximum context length is 8192 tokens. However, you requested {requested} output tokens and your prompt contains {prompt} input tokens."
+                ),
+                retry_after: None,
+            };
+            assert!(names_the_context(&error));
+            assert!(reported_output_limit(&error, 16000).is_none());
+        }
+    }
 
     #[test]
     fn zai_balance_requires_a_documented_structured_refusal() {

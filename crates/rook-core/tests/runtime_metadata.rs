@@ -649,6 +649,60 @@ async fn failed_stream_reports_only_the_usage_that_arrived_before_the_error() {
 }
 
 #[tokio::test]
+async fn a_context_output_refusal_retries_without_compacting_and_reports_the_sent_limit() {
+    let refusal = json!({"error":{"type":"invalid_request_error","message":
+        "This model's maximum context length is 8192 tokens. However, you requested 16384 output tokens and your prompt contains 7900 input tokens, for a total of 24284 tokens."}});
+    let limited = json!({"choices":[{"delta":{"content":"partial answer"},"finish_reason":"length"}]});
+    let (url, seen, server) = server(vec![
+        Reply { status: 200, stream: true, body: format!("event: error\ndata: {refusal}\n\n") },
+        Reply { status: 200, stream: true, body: format!("data: {limited}\n\ndata: [DONE]\n\n") },
+    ])
+    .await;
+    let mut config = configuration(&url, "openai", "one");
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.max_steps = 1;
+    let model = config.models.get_mut("desk").unwrap();
+    model.proxy = "direct".into();
+    model.context_window = Some(32768);
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = rook_core::Rook::from_parts(
+        rook_store::Store::open(home.path()).unwrap(),
+        config,
+        rook_skills::Environment::bare("test", "test", "1"),
+        Default::default(),
+        workspace.path().into(),
+    );
+    let session = rook.start_session("remaining output room").unwrap();
+    let provider = rook_core::models::provider_for(&rook.config, &Vault::empty(), "desk").unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        rook_core::agent::AgentLoop::new(&rook, provider.into(), session)
+            .run("Keep the entire original task."),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(outcome.compactions, 0);
+    assert_eq!(outcome.stopped, "max_tokens");
+    assert!(
+        outcome.open_questions.iter().any(|note| note.contains("requested up to 292 output tokens")),
+        "{:?}",
+        outcome.open_questions
+    );
+    server.await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0]["body"]["max_tokens"], 16384);
+    assert_eq!(seen[1]["body"]["max_tokens"], 292);
+    assert_eq!(seen[0]["body"]["messages"], seen[1]["body"]["messages"]);
+    assert_eq!(seen[0]["body"]["tools"], seen[1]["body"]["tools"]);
+    let preview = rook.model_calls(session, &rook_core::model_calls::ReadRequest::default()).unwrap();
+    assert_eq!(preview.calls.len(), 2);
+    assert_eq!(preview.calls[1].wire_request.unwrap().shape.unwrap().max_output_tokens, Some(292));
+}
+
+#[tokio::test]
 async fn runtime_uses_only_fresh_matching_facts_and_reports_the_answering_routes_control() {
     // One test owns these process-wide paths and proxy variables.
     let home = tempfile::tempdir().unwrap();

@@ -82,6 +82,13 @@ for each counter. Omitted counters stay absent and an explicit zero is shown.
 These observations describe partial evidence. Completion, billing and dataset
 eligibility still depend on the attempt's existing terminal evidence.
 
+When a provider gives exact input and window counts and the input fits, Rook
+can retry an early output refusal with the remaining tokens. This limit applies
+to that request. An explicit model output ceiling applies to later requests
+while the same provider instance is active. A limit reported to the user after
+generation comes from the completed attempt's request, including any reduction
+during a retry.
+
 `dataset` emits **one physical call per example** in
 `rook-canonical-visible-pair-v1` format. Each example retains the exact captured
 system/messages/tool schemas, request settings, physical dispatch, event/object

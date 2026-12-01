@@ -507,7 +507,7 @@ impl Capture {
 mod tests {
     use super::*;
     use crate::model_attempt;
-    use rook_llm::{AttemptFacts, AttemptStatus, Dispatch, Usage as Tokens};
+    use rook_llm::{AttemptFacts, AttemptObserver, AttemptStatus, Dispatch, Usage as Tokens};
 
     fn engine(path: &std::path::Path) -> crate::Rook {
         crate::Rook::from_parts(

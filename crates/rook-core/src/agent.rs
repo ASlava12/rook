@@ -717,20 +717,25 @@ impl<'a> AgentLoop<'a> {
         &self,
         purpose: crate::model_route::Purpose,
     ) -> std::sync::Arc<dyn rook_llm::AttemptObserver> {
-        observe::model(
-            crate::model_attempt::observer_with_capture(
-                self.rook,
-                self.session,
-                self.vault.clone(),
-                purpose,
-                std::sync::Arc::new(crate::model_route::Prices::new(&self.rook.config)),
-                Some(self.model_call_budget.clone()),
-                self.turn_options().record_model_calls,
-            ),
-            self.observer.clone(),
+        self.observed_attempt(purpose).0
+    }
+
+    fn observed_attempt(
+        &self,
+        purpose: crate::model_route::Purpose,
+    ) -> (std::sync::Arc<dyn rook_llm::AttemptObserver>, std::sync::Arc<crate::model_attempt::Observer>) {
+        let receipt = crate::model_attempt::observer_with_capture(
+            self.rook,
             self.session,
-            self.retry_status.clone(),
-        )
+            self.vault.clone(),
+            purpose,
+            std::sync::Arc::new(crate::model_route::Prices::new(&self.rook.config)),
+            Some(self.model_call_budget.clone()),
+            self.turn_options().record_model_calls,
+        );
+        let observer =
+            observe::model(receipt.clone(), self.observer.clone(), self.session, self.retry_status.clone());
+        (observer, receipt)
     }
 
     pub fn new(rook: &'a Rook, provider: std::sync::Arc<dyn Provider>, session: u128) -> Self {
@@ -941,9 +946,10 @@ impl<'a> AgentLoop<'a> {
         request.effort = Some(rook_llm::Effort::Low);
 
         let started = std::time::Instant::now();
+        let (observer, receipt) = self.observed_attempt(crate::model_route::Purpose::Aside);
         let mut stream = self
             .provider
-            .stream_observed(request, self.attempt_observer(crate::model_route::Purpose::Aside))
+            .stream_observed(request, observer)
             .await
             .map_err(|e| CoreError::Other(self.vault.redact(&e.to_string())))?;
         let mut assembler = Assembler::default();
@@ -1006,6 +1012,7 @@ impl<'a> AgentLoop<'a> {
             && completed.completion_confirmed
             && response.stop_reason == rook_llm::StopReason::MaxTokens;
         if hit_output_limit {
+            let output_budget = receipt.completed_output_limit().unwrap_or(output_budget);
             failure = Some(format!("side question reached its {output_budget}-token output budget"));
         }
         completed.completion_confirmed &= failure.is_none();
@@ -1590,8 +1597,9 @@ impl<'a> AgentLoop<'a> {
             } else {
                 crate::model_route::Purpose::Main
             };
+            let (observer, receipt) = self.observed_attempt(purpose);
             let answering = saying_it_waits(
-                self.provider.stream_observed(request.clone(), self.attempt_observer(purpose)),
+                self.provider.stream_observed(request.clone(), observer),
                 patience,
                 &mut on_progress,
             );
@@ -2057,6 +2065,7 @@ impl<'a> AgentLoop<'a> {
                     // Three hours of reading and no edit was this, and nothing
                     // said which number to change.
                     if outcome.stopped == "max_tokens" {
+                        let output_budget = receipt.completed_output_limit().unwrap_or(output_budget);
                         let detail = if !response.message.content.trim().is_empty() {
                             "The model's answer ended at the output limit."
                         } else if !thinking.trim().is_empty() {

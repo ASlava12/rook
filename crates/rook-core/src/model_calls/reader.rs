@@ -589,7 +589,9 @@ pub fn read(rook: &Rook, session: u128, request: &ReadRequest) -> Result<Artifac
 mod tests {
     use super::*;
     use crate::{Config, Vault};
-    use rook_llm::{Attempt, AttemptFacts, AttemptStatus, Message, Request, Response, StopReason};
+    use rook_llm::{
+        Attempt, AttemptFacts, AttemptObserver, AttemptStatus, Message, Request, Response, StopReason,
+    };
     use rook_skills::{Environment, SkillIndex};
     use rook_store::{Kind, NewEvent, Store};
     use serde_json::json;
