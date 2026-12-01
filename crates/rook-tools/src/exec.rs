@@ -26,8 +26,8 @@ impl Tool for RunCommand {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "run_command".into(),
-            description: "Run a shell command, returning exit status and output in the foreground (omit output option for normal capture). \
-                          The command runs in the workspace with time and output limits."
+            description: "Run a command and return output. Foreground results include exit status. \
+                          Runs in the workspace with time and output limits."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -37,7 +37,7 @@ impl Tool for RunCommand {
                     "timeout_secs": { "type": "integer" },
                     "output": {
                         "type": "string", "enum": ["auto", "raw"],
-                        "description": "Optional capture mode. Use raw to retain local Cargo progress."
+                        "description": "Omit for normal capture. Use raw to retain local Cargo progress."
                     },
                     "background": {
                         "type": "boolean",

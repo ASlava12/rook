@@ -5140,8 +5140,7 @@ async fn default_requests_keep_the_delegate_command_and_edit_requirements() {
     let output = &command.parameters["properties"]["output"];
     assert_eq!(output["enum"], serde_json::json!(["auto", "raw"]));
     assert!(output.get("description").is_none());
-    assert!(command.description.contains("omit output"));
-    assert!(command.description.contains("exit status and output"));
+    assert!(command.description.contains("return output"));
     assert_eq!(command.parameters["required"], serde_json::json!(["command"]));
     assert!(requests[0].messages.iter().any(|message| message.role == Role::System
         && message.content.contains("Follow the method the user explicitly requests")));
