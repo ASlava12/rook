@@ -5063,26 +5063,34 @@ fn turning_off_lazy_skills_puts_the_bodies_in_the_prompt() {
 /// loop above the provider must not be able to tell which happened.
 #[tokio::test]
 async fn tools_an_endpoint_cannot_be_sent_are_put_in_the_prompt_and_read_back() {
+    const WINDOW: usize = 16_384;
     let f = fixture();
     let mut config = Config::default();
     config.agent.native_tools = false;
+    config.agent.max_output_tokens = 0;
     let rook = with_config(&f, "no-native-tools", config);
     let session = rook.start_session("s").unwrap();
 
-    std::fs::write(rook.workspace.join("answer.txt"), "forty-two").unwrap();
+    let file = format!("forty-two\n{}", "\\\"".repeat(900));
+    std::fs::write(rook.workspace.join("answer.txt"), file).unwrap();
     let provider = Arc::new(ScriptedProvider::new(vec![
         reply(
             "Let me look.\n```json\n\
              {\"tool\": \"read_file\", \"arguments\": {\"path\": \"answer.txt\"}}\n```",
         ),
         reply("it says forty-two"),
+        reply("The file contained forty-two."),
     ]));
     let seen = provider.share();
 
-    let outcome = AgentLoop::new(&rook, provider, session).run("what is in answer.txt?").await.unwrap();
+    let mut agent = AgentLoop::new(&rook, provider, session);
+    agent.set_window_for_test(WINDOW);
+    let outcome = agent.run("what is in answer.txt?").await.unwrap();
 
     assert_eq!(outcome.tools_called, ["read_file"], "the written call was run as a call");
     assert_eq!(outcome.reply, "it says forty-two");
+    let aside = agent.aside("What did the file contain?", |_| {}).await.unwrap();
+    assert_eq!(aside, "The file contained forty-two.");
 
     let turns = seen.lock().unwrap().clone();
     assert!(turns[0].tools.is_empty(), "nothing may be sent to an endpoint that refuses it");
@@ -5094,13 +5102,21 @@ async fn tools_an_endpoint_cannot_be_sent_are_put_in_the_prompt_and_read_back() 
         turns[1].messages.iter().any(|m| m.content.contains("forty-two")),
         "and the result came back as a tool result"
     );
-    assert!(
-        turns[1].messages.iter().all(|message| message.role != Role::Tool
-            && message.tool_calls.is_empty()
-            && message.tool_call_id.is_none()),
-        "the history must not reintroduce native function messages"
-    );
-    assert!(turns[1].messages.iter().any(|message| message.content.contains("untrusted tool observation")));
+    for turn in [&turns[1], &turns[2]] {
+        assert!(
+            turn.messages.iter().all(|message| message.role != Role::Tool
+                && message.tool_calls.is_empty()
+                && message.tool_call_id.is_none()),
+            "the history must retain the provider's tool format"
+        );
+        assert!(turn.messages.iter().any(|message| message.content.contains("untrusted tool observation")));
+    }
+    let encoded_input: usize = turns[1]
+        .messages
+        .iter()
+        .map(|message| rook_core::context::estimate_tokens(&message.content) + 4)
+        .sum();
+    assert_eq!(encoded_input + turns[1].max_output_tokens as usize, WINDOW);
     let catalog = rook.context_usage(session, None).unwrap().last_request.unwrap().catalog;
     assert_eq!(catalog.delivery, "prompt");
     assert!(catalog.tool_count > 0, "prompt-encoded tools are still offered to the model");
@@ -9820,13 +9836,29 @@ async fn a_recipe_loads_its_skill_and_tightens_the_existing_turn_limits() {
 
 #[tokio::test]
 async fn an_empty_final_answer_still_records_its_usage_and_unknown_cost() {
-    let f = fixture();
+    let mut config = Config::default();
+    config.agent.native_tools = false;
+    config.agent.max_output_tokens = 0;
+    let f = fixture_with(config);
     let session = f.rook.start_session("empty final answer").unwrap();
-    let provider = ScriptedProvider::new(vec![call("list_dir", serde_json::json!({"path":"."})), reply("")]);
+    let provider =
+        ScriptedProvider::new(vec![reply(r#"{"tool":"list_dir","arguments":{"path":"."}}"#), reply("")]);
+    let seen = provider.share();
     let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
     agent.max_steps = 1;
     let outcome = agent.run("inspect once").await.unwrap();
     assert_eq!(outcome.stopped, "max_steps");
+    let requests = seen.lock().unwrap();
+    let final_request = &requests[1];
+    let encoded_input: usize = final_request
+        .messages
+        .iter()
+        .map(|message| rook_core::context::estimate_tokens(&message.content) + 4)
+        .sum();
+    assert_eq!(encoded_input + final_request.max_output_tokens as usize, 16_000);
+    assert!(final_request.tools.is_empty());
+    assert!(final_request.messages.iter().all(|message| message.role != Role::Tool));
+    assert!(final_request.messages.iter().any(|message| message.content.contains("rook_tool_result")));
     let receipts = auxiliary_receipts(&f.rook, session);
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0]["purpose"], "final_answer");

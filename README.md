@@ -1149,7 +1149,8 @@ the advertised tool schemas from the first request. The generation cap fits
 the remaining room. With `max_output_tokens = 0`, generation is capped at
 16,384 tokens or the remaining room, whichever is smaller. Automatic
 compaction also accounts for native schemas when choosing how much recent
-history to retain by default.
+history to retain by default. In prompted tool mode the estimate uses the
+formatted tool calls and observations that the provider receives.
 
 An explicit output-limit stop or refusal discards tool calls from that
 generation. The terminal and daemon announce tool calls after the model

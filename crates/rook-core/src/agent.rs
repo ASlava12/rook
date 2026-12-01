@@ -56,7 +56,7 @@ mod tool_catalog;
 mod tool_cycles;
 mod tools;
 
-use budget::{cacheable, images_in, input_tokens, measure};
+use budget::{cacheable, images_in, measure, prepare_request};
 use compaction::TOO_MUCH_COMPACTION;
 use delegation::{Nursery, drain_uncollected};
 use effects::CHANGES_FILES;
@@ -64,11 +64,12 @@ use history::with_thinking;
 use setup::Fetching;
 
 use futures_util::StreamExt;
-use rook_llm::{Assembler, Delta, Message, Provider, Request, Role};
+use rook_llm::{Assembler, Delta, Message, Provider, Role};
 use rook_store::EventKind;
 use rook_tools::policy::{Approver, Policy, Stance, Unattended};
 use rook_tools::{ToolBox, ToolContext};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use std::path::Path;
 
@@ -929,7 +930,7 @@ impl<'a> AgentLoop<'a> {
             crate::provider_history::redact_message(message, &self.vault)?;
         }
 
-        let mut request = Request::new(messages);
+        let mut request = prepare_request(Cow::Owned(messages), self.native_tools());
         let window = if self.provider.live_context_window() {
             self.provider
                 .discover_context_window(self.rook.config.model_catalog.limits)
@@ -1338,9 +1339,9 @@ impl<'a> AgentLoop<'a> {
         // meet the same wall.
         let mut shrunk = false;
         let mut checked_live_window = false;
-        // What the provider last said the request cost, and how many messages
-        // that covered. See `measured`.
-        let mut anchor: Option<(usize, usize)> = None;
+        // How much the last trustworthy provider count exceeded our estimate
+        // of the same request. Calibrate until the request prefix changes.
+        let mut input_overhead = 0;
         'turn: while outcome.steps < self.max_steps {
             if self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire) {
                 let reason = "A delegated executor returned without a complete cost report; no further model allowance can be proven. Inspect its original child session before a new request.";
@@ -1404,18 +1405,18 @@ impl<'a> AgentLoop<'a> {
                 }
                 if changed {
                     (messages, source_manifest) = self.request_messages(prompt)?;
-                    anchor = None;
+                    input_overhead = 0;
                     worth_compacting = true;
                 }
             }
 
             if crate::results::prune(self.rook, self.session, &mut messages)? > 0 {
-                anchor = None;
+                input_overhead = 0;
                 worth_compacting = true;
             }
 
             if self.apply_phase_route(&messages, &mut on_progress)? {
-                anchor = None;
+                input_overhead = 0;
                 worth_compacting = true;
                 checked_live_window = false;
                 // Tool mode, context sources and cache marks belong to the
@@ -1436,6 +1437,13 @@ impl<'a> AgentLoop<'a> {
                 self.ask_the_window().await;
                 checked_live_window = true;
             }
+            // Prompted tools wrap calls and observations as JSON. Measure the
+            // finished messages and reuse them unless the history changes.
+            let request = prepare_request(Cow::Borrowed(&messages), native_tools);
+            let estimated = measure(&request.messages).saturating_add(tool_tokens);
+            let mut prepared = Some(request);
+            let used_before_compaction = estimated.saturating_add(input_overhead);
+            let too_many_images = images_in(&messages) > crate::attachments::MAX_ATTACHMENTS;
 
             // Once per turn that it achieves something. A span too small to
             // summarise leaves the context where it was, so the next step would
@@ -1443,8 +1451,7 @@ impl<'a> AgentLoop<'a> {
             // call each time to stay exactly as full as it already is.
             if worth_compacting
                 && !checked_live_window
-                && (self.budget.needs_compaction(input_tokens(&messages, anchor, tool_tokens))
-                    || images_in(&messages) > crate::attachments::MAX_ATTACHMENTS)
+                && (self.budget.needs_compaction(used_before_compaction) || too_many_images)
             {
                 // Before summarising anything: the window is a guess for
                 // anything self-hosted, and this is the first moment it
@@ -1454,11 +1461,9 @@ impl<'a> AgentLoop<'a> {
                 // answer, which is how the cost became visible.
                 self.ask_the_window().await;
             }
-            if worth_compacting
-                && (self.budget.needs_compaction(input_tokens(&messages, anchor, tool_tokens))
-                    || images_in(&messages) > crate::attachments::MAX_ATTACHMENTS)
-            {
-                let before = input_tokens(&messages, anchor, tool_tokens);
+            let compacted =
+                worth_compacting && (self.budget.needs_compaction(used_before_compaction) || too_many_images);
+            if compacted {
                 outcome.compactions += 1;
                 self.compact(Some(self.began_at_seq), tool_tokens).await;
                 // Rebuilt the same way it was built, not a shorter way: this
@@ -1467,9 +1472,8 @@ impl<'a> AgentLoop<'a> {
                 // recalled — vanished at the first compaction. It also made the
                 // guard below believe the summary had shrunk something.
                 (messages, source_manifest) = self.request_messages(prompt)?;
-                // The anchor counted messages that are no longer there.
-                anchor = None;
-                worth_compacting = input_tokens(&messages, anchor, tool_tokens) < before;
+                input_overhead = 0;
+                prepared = None;
                 // Said once, when it stops being incidental. Each compaction is
                 // a summarisation call, so a turn compacting every few steps is
                 // spending most of itself on bookkeeping — which is visible as
@@ -1496,17 +1500,30 @@ impl<'a> AgentLoop<'a> {
                 && messages.iter().any(|message| message.role == Role::Tool && !message.images.is_empty())
                 && crate::tool_images::bound(&mut messages) > 0
             {
-                anchor = None;
+                input_overhead = 0;
+                prepared = None;
             }
             // Context sources and newly resolved credentials can change during
             // a turn. Mask the live model copy as well as the saved journal,
             // before budgeting or sending it. Execution arguments stay separate.
             for message in &mut messages {
                 if crate::provider_history::redact_message(message, &self.vault)? {
-                    anchor = None;
+                    input_overhead = 0;
+                    prepared = None;
                 }
             }
-            let used = input_tokens(&messages, anchor, tool_tokens);
+            let (mut request, estimated) = match prepared {
+                Some(request) => (request, estimated),
+                None => {
+                    let request = prepare_request(Cow::Borrowed(&messages), native_tools);
+                    let estimated = measure(&request.messages).saturating_add(tool_tokens);
+                    (request, estimated)
+                }
+            };
+            let used = estimated.saturating_add(input_overhead);
+            if compacted {
+                worth_compacting = used < used_before_compaction;
+            }
             on_progress(Progress::Context { used, size: self.budget.window });
             if used > self.budget.usable() {
                 return Err(CoreError::Llm(rook_llm::LlmError::ContextOverflow {
@@ -1518,12 +1535,6 @@ impl<'a> AgentLoop<'a> {
             if images_in(&messages) > crate::attachments::MAX_ATTACHMENTS {
                 return Err(CoreError::Other("too many images remain in context after compaction; start a new session or compact older turns".into()));
             }
-            let sent = messages.len();
-            let mut request = Request::new(if native_tools {
-                messages.clone()
-            } else {
-                rook_llm::prompted::history(&messages)
-            });
             let message_counts = crate::context::RequestMessages::count(&request.messages);
             if message_counts.user == 0
                 || !request
@@ -1599,11 +1610,8 @@ impl<'a> AgentLoop<'a> {
                 crate::model_route::Purpose::Main
             };
             let (observer, receipt) = self.observed_attempt(purpose);
-            let answering = saying_it_waits(
-                self.provider.stream_observed(request.clone(), observer),
-                patience,
-                &mut on_progress,
-            );
+            let answering =
+                saying_it_waits(self.provider.stream_observed(request, observer), patience, &mut on_progress);
             // A child can own the endpoint's next request slot. Keep driving
             // it while opening the parent's stream, rather than waiting for
             // receive() to poll it after the parent has acquired that slot.
@@ -1664,7 +1672,7 @@ impl<'a> AgentLoop<'a> {
                     outcome.compactions += 1;
                     self.compact(Some(self.began_at_seq), tool_tokens).await;
                     (messages, source_manifest) = self.request_messages(prompt)?;
-                    anchor = None;
+                    input_overhead = 0;
                     continue;
                 }
                 Err(CoreError::Llm(e @ rook_llm::LlmError::Status { status: 400 | 422, .. }))
@@ -1723,13 +1731,15 @@ impl<'a> AgentLoop<'a> {
                 &response.usage,
                 dispatch.as_ref().or(self.provider.dispatch_identity().as_ref()),
             );
-            if reported >= measure(&messages[..sent.min(messages.len())]).saturating_add(tool_tokens) {
-                anchor = Some((sent, reported));
+            if let Some(overhead) = reported.checked_sub(estimated) {
+                input_overhead = overhead;
             }
 
+            let reply = std::slice::from_ref(&response.message);
+            let reply_tokens =
+                if native_tools { measure(reply) } else { measure(&rook_llm::prompted::history(reply)) };
             on_progress(Progress::Context {
-                used: input_tokens(&messages, anchor, tool_tokens)
-                    .saturating_add(measure(std::slice::from_ref(&response.message))),
+                used: estimated.saturating_add(input_overhead).saturating_add(reply_tokens),
                 size: self.budget.window,
             });
 
@@ -2205,7 +2215,7 @@ impl<'a> AgentLoop<'a> {
                 let has_images = !message.images.is_empty();
                 messages.push(message);
                 if has_images && crate::tool_images::bound(&mut messages) > 0 {
-                    anchor = None;
+                    input_overhead = 0;
                     worth_compacting = true;
                 }
                 // The journal supplies the exact result sequence even when a
@@ -2301,8 +2311,8 @@ impl<'a> AgentLoop<'a> {
             messages.push(Message::user(told));
             let why = if stuck { "looping" } else { "out of steps" };
             self.rook.log(self.session, EventKind::Note, why, told).ok();
-            let used = measure(&messages);
-            let mut request = Request::new(messages);
+            let mut request = prepare_request(Cow::Owned(messages), self.native_tools());
+            let used = measure(&request.messages);
             request.effort = Some(self.effort);
             request.max_output_tokens = self.room_for_output(used)?;
             request.cache_ttl = self.rook.config.agent.cache_ttl();

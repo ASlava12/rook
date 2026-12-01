@@ -2,7 +2,8 @@
 
 use super::{AgentLoop, TurnOutcome};
 use crate::context::estimate_tokens;
-use rook_llm::{Dispatch, Message, Usage};
+use rook_llm::{Dispatch, Message, Request, Usage};
+use std::borrow::Cow;
 
 /// A breakpoint below the minimum cacheable prefix only pays the write premium,
 /// so a small system prompt is left unmarked.
@@ -11,18 +12,10 @@ pub(super) fn cacheable(message: Message) -> Message {
     if estimate_tokens(&message.content) >= MINIMUM_TOKENS { message.cacheable() } else { message }
 }
 
-/// What the request costs, anchored on what the provider last said it cost.
-///
-/// The provider counted what it received exactly. Everything up to that point
-/// therefore needs no estimating, and the error shrinks to whatever has been
-/// appended since.
-pub(super) fn measured(messages: &[Message], anchor: Option<(usize, usize)>) -> usize {
-    match anchor {
-        Some((counted, reported)) if counted <= messages.len() => {
-            reported.saturating_add(measure(&messages[counted..]))
-        }
-        _ => measure(messages),
-    }
+/// Prepare the same messages for budgeting and for the provider. The request
+/// constructor also joins adjacent user messages for local chat templates.
+pub(super) fn prepare_request(messages: Cow<'_, [Message]>, native_tools: bool) -> Request {
+    Request::new(if native_tools { messages.into_owned() } else { rook_llm::prompted::history(&messages) })
 }
 
 /// Cache reads and writes occupy context even when the API reports them
@@ -36,15 +29,6 @@ pub(super) fn reported_input(usage: &Usage, dispatch: Option<&Dispatch>) -> usiz
     } else {
         input
     }
-}
-
-pub(super) fn input_tokens(messages: &[Message], anchor: Option<(usize, usize)>, tools: usize) -> usize {
-    if tools == 0 {
-        return measured(messages, anchor);
-    }
-    // The reported prompt count already includes its schemas. Estimate the
-    // full current input as a floor without adding schemas to that count twice.
-    measured(messages, anchor).max(measure(messages).saturating_add(tools))
 }
 
 pub(super) fn cap_output(window: usize, used: usize, cap: u32) -> crate::Result<u32> {
