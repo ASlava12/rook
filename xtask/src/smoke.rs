@@ -258,7 +258,8 @@ pub fn smoke(model: Option<String>) -> Result<()> {
                 // arguments, answered what. Without it a red run against a
                 // small model reads as "the model is small" whether or not the
                 // tool it reached for was broken.
-                println!("{}", transcript(&rook, home.path()));
+                let roots = 1 + usize::from(scenario.then.is_some());
+                println!("{}", transcript(&rook, home.path(), roots));
             }
         }
     }
@@ -294,24 +295,25 @@ fn no_model_behind_it(why: &str) -> bool {
         .any(|said| why.contains(said))
 }
 
-/// Latest root and at most two direct children, never unrelated earlier turns.
-fn diagnostic_sessions(sessions: &serde_json::Value) -> Vec<(&'static str, &str)> {
+/// The scenario's root sessions in order, with up to two direct children each.
+fn diagnostic_sessions(sessions: &serde_json::Value, root_limit: usize) -> Vec<(&'static str, &str)> {
     let Some(sessions) = sessions.as_array() else { return Vec::new() };
     fn order(s: &serde_json::Value) -> (i64, &str) {
         (s["updated_at"].as_i64().unwrap_or_default(), s["id"].as_str().unwrap_or_default())
     }
-    let Some(id) = sessions
-        .iter()
-        .filter(|s| s["parent"].is_null())
-        .max_by_key(|s| order(s))
-        .and_then(|s| s["id"].as_str())
-    else {
-        return Vec::new();
-    };
-    let mut children: Vec<_> = sessions.iter().filter(|s| s["parent"].as_str() == Some(id)).collect();
-    children.sort_by_key(|s| std::cmp::Reverse(order(s)));
-    let mut selected = vec![("main", id)];
-    selected.extend(children.into_iter().filter_map(|s| s["id"].as_str()).take(2).map(|id| ("child", id)));
+    let mut roots: Vec<_> =
+        sessions.iter().filter(|s| s["parent"].is_null() && s["id"].is_string()).collect();
+    roots.sort_by_key(|s| std::cmp::Reverse(order(s)));
+    let mut selected = Vec::new();
+    for (index, root) in roots.into_iter().take(root_limit).enumerate().rev() {
+        let (_, id) = order(root);
+        let role = if index == 0 { "main" } else { "setup" };
+        selected.push((role, id));
+        let mut children: Vec<_> = sessions.iter().filter(|s| s["parent"].as_str() == Some(id)).collect();
+        children.sort_by_key(|s| std::cmp::Reverse(order(s)));
+        selected
+            .extend(children.into_iter().filter_map(|s| s["id"].as_str()).take(2).map(|id| ("child", id)));
+    }
     selected
 }
 
@@ -354,22 +356,22 @@ fn session_transcript(rook: &Path, home: &Path, id: &str, lines: usize) -> Resul
     Ok(diagnostic_excerpt(&String::from_utf8_lossy(&shown.stdout), lines))
 }
 
-/// Tool calls/results of the latest scenario and its bounded child diagnostics.
-fn transcript(rook: &Path, home: &Path) -> String {
+/// Tool calls/results of the scenario and its bounded child diagnostics.
+fn transcript(rook: &Path, home: &Path, root_limit: usize) -> String {
     let listed = fixture_command(rook, home).args(["--json", "session", "ls", "--all"]).output();
     let Ok(listed) = listed else { return "    (no transcript: `session ls` failed)".into() };
     if !listed.status.success() {
         return format!("    (no transcript: `session ls` exited {})", listed.status);
     }
     let sessions: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap_or_default();
-    let selected = diagnostic_sessions(&sessions);
+    let selected = diagnostic_sessions(&sessions, root_limit);
     if selected.is_empty() {
         return "    (no transcript: no session was recorded)".into();
     }
     selected
         .into_iter()
         .map(|(role, id)| {
-            let limit = if role == "main" { 80 } else { 40 };
+            let limit = if role == "child" { 40 } else { 80 };
             let body = session_transcript(rook, home, id, limit)
                 .unwrap_or_else(|e| format!("    (no transcript: {e})"));
             format!("    [{role} {id}: latest up to 40 events; bounded display]\n{body}")
@@ -447,10 +449,30 @@ mod tests {
             {"id":"second", "parent":"current", "updated_at":4}
         ]);
         assert_eq!(
-            diagnostic_sessions(&sessions),
+            diagnostic_sessions(&sessions, 1),
             [("main", "current"), ("child", "first"), ("child", "second")]
         );
-        assert!(diagnostic_sessions(&serde_json::json!({})).is_empty());
+        assert!(diagnostic_sessions(&serde_json::json!({}), 1).is_empty());
+    }
+
+    #[test]
+    fn failure_diagnostics_show_both_sessions_for_memory_and_skill_scenarios() {
+        let sessions = serde_json::json!([
+            {"id":"unrelated", "updated_at":1},
+            {"id":"setup", "updated_at":2},
+            {"id":"setup-child", "parent":"setup", "updated_at":3},
+            {"id":"follow-up", "updated_at":4},
+            {"id":"follow-up-child", "parent":"follow-up", "updated_at":5}
+        ]);
+        assert_eq!(
+            diagnostic_sessions(&sessions, 2),
+            [
+                ("setup", "setup"),
+                ("child", "setup-child"),
+                ("main", "follow-up"),
+                ("child", "follow-up-child")
+            ]
+        );
     }
 
     /// The contract with `rook run --json`, pinned: the outcome is nested,
