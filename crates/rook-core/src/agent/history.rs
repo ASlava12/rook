@@ -267,7 +267,11 @@ fn replay_inner(
             if let Some(old) = batch.take() {
                 old.finish(&mut messages);
             }
-            let message = crate::provider_history::load(rook, &event)?;
+            let saved = crate::provider_history::load(rook, &event)?;
+            let mut message = saved.message;
+            if saved.carry_text_reasoning {
+                message.content = with_thinking(thought.take(), &message.content);
+            }
             batch = Some(Batch::new(event.seq, &message));
             messages.push(message);
             thought = None;

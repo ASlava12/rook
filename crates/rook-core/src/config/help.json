@@ -259,7 +259,7 @@
   },
   "agent.max_provider_state_bytes": {
     "kind": "integer",
-    "help": "Maximum serialized assistant state per response (1024–33554432 bytes; default 4 MiB). Signed reasoning and original tool IDs are retained for session replay. Oversized state stops before tool execution instead of truncating signatures."
+    "help": "Maximum serialized provider state or parallel tool batch per response (1024–33554432 bytes; default 4 MiB). Rook retains these records whole for session replay. Oversized records stop the turn before tool execution."
   },
   "agent.max_reasoning_tokens": {
     "kind": "integer",

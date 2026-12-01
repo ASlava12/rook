@@ -169,6 +169,121 @@ async fn gemini_reuses_signed_tool_parts_after_execution_and_session_resume() {
 }
 
 #[tokio::test]
+async fn unsigned_parallel_calls_keep_their_ids_and_batch_after_a_store_reopen() {
+    use rook_core::agent::AgentLoop;
+
+    let calls = ["first", "second"].map(|name| {
+        json!({
+            "type":"function", "id":format!("fixture-{name}"),
+            "function":{"name":"read_file","arguments":json!({"path":format!("{name}.txt")}).to_string()}
+        })
+    });
+    let duplicate = json!({"type":"function", "id":"fixture-first", "function":{
+        "name":"read_file", "arguments":"{\"path\":\"duplicate.txt\"}"
+    }});
+    let streamed = calls
+        .into_iter()
+        .chain([duplicate])
+        .enumerate()
+        .map(|(index, mut call)| {
+            call["index"] = json!(index);
+            call
+        })
+        .collect::<Vec<_>>();
+    let (chat_url, seen, chat_task) = server(vec![
+        Reply { status: 200, stream: true, body: format!("data: {}\n\ndata: [DONE]\n\n", json!({
+            "model":"one", "choices":[{"delta":{"content":"Inspecting both files.",
+                "reasoning_content":"SAME_ROUTE_THOUGHT", "tool_calls":streamed},"finish_reason":"tool_calls"}]
+        })) },
+        chat_stream("Both files were inspected."),
+        reply(chat(r#"{"action":"finish"}"#)),
+    ]).await;
+    let gemini = |text| json!({"candidates":[{"content":{"parts":[{"text":text}]},"finishReason":"STOP"}]});
+    let answer = gemini("Recovered the tool results.");
+    let (gemini_url, gemini_seen, gemini_task) = server(vec![
+        Reply { status: 200, stream: true, body: format!("data: {answer}\n\n") },
+        reply(gemini(r#"{"action":"finish"}"#)),
+    ])
+    .await;
+    let mut config = configuration(&chat_url, "openai", "one");
+    let mut gemini_config = configuration(&gemini_url, "google", "gemini-3.1-pro-preview");
+    let mut route = gemini_config.models.remove("desk").unwrap();
+    route.key = "fixture-key".into();
+    config.models.insert("gemini".into(), route);
+    config.agent.install_servers = false;
+    config.agent.plan_first = false;
+    config.agent.one_script = false;
+    config.model_catalog.cache_enabled = false;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("first.txt"), b"RESULT_FROM_FIRST_FILE").unwrap();
+    std::fs::write(workspace.path().join("second.txt"), b"RESULT_FROM_SECOND_FILE").unwrap();
+    let reopen = || {
+        rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path()).unwrap(),
+            config.clone(),
+            rook_skills::Environment::bare("windows", "x86_64", "test"),
+            Default::default(),
+            workspace.path().into(),
+        )
+    };
+    let rook = reopen();
+    let session = rook.start_session("unsigned parallel reads").unwrap();
+    let provider = |name| rook_core::models::provider_for(&config, &Vault::empty(), name).unwrap().into();
+    let run = async {
+        let first = AgentLoop::new(&rook, provider("desk"), session).run("Read both files.").await.unwrap();
+        assert_eq!(first.tools_called, ["read_file", "read_file"]);
+        let continuation = seen.lock().unwrap()[1]["body"].to_string();
+        assert!(continuation.contains("SAME_ROUTE_THOUGHT"));
+        assert!(continuation.contains("one id per"));
+        assert!(!continuation.contains("duplicate.txt"));
+        let first_result = rook
+            .transcript(session, 0, 100, 4096)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.kind == "tool-result")
+            .unwrap();
+        let fork = rook.fork_session(session, first_result.seq + 1).unwrap().id;
+        rook.store.flush().unwrap();
+        drop(rook);
+        let rook = reopen();
+        let history = AgentLoop::new(&rook, provider("desk"), fork).history_for_test().unwrap();
+        let at = history.iter().position(|message| !message.tool_calls.is_empty()).unwrap();
+        assert_eq!(
+            history[at].tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(),
+            ["fixture-first", "fixture-second"]
+        );
+        assert!(history[at].content.contains("SAME_ROUTE_THOUGHT"));
+        assert_eq!(history[at + 1].tool_call_id.as_deref(), Some("fixture-first"));
+        assert!(history[at + 1].content.contains("RESULT_FROM_FIRST_FILE"));
+        assert_eq!(history[at + 2].tool_call_id.as_deref(), Some("fixture-second"));
+        assert!(history[at + 2].content.contains("no result was recorded"));
+        AgentLoop::new(&rook, provider("gemini"), session).run("Summarize both reads.").await.unwrap();
+        tokio::try_join!(chat_task, gemini_task).unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), run).await.unwrap();
+    let captured = gemini_seen.lock().unwrap();
+    let body = &captured[0]["body"];
+    assert!(!body.to_string().contains("SAME_ROUTE_THOUGHT"));
+    let contents = body["contents"].as_array().unwrap();
+    let at = contents
+        .iter()
+        .position(|message| {
+            message["parts"].as_array().unwrap().iter().any(|part| part.get("functionCall").is_some())
+        })
+        .unwrap();
+    let calls = contents[at]["parts"].as_array().unwrap();
+    assert_eq!(calls[0]["text"], "Inspecting both files.");
+    assert_eq!(calls[1]["functionCall"]["args"]["path"], "first.txt");
+    assert_eq!(calls[2]["functionCall"]["args"]["path"], "second.txt");
+    let results = contents[at + 1]["parts"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for (result, expected) in results.iter().zip(["RESULT_FROM_FIRST_FILE", "RESULT_FROM_SECOND_FILE"]) {
+        assert!(result["functionResponse"]["response"]["result"].as_str().unwrap().contains(expected));
+    }
+}
+
+#[tokio::test]
 async fn gemini_fallback_preserves_the_next_user_turn_after_parallel_tool_results() {
     let (primary_url, primary_seen, primary) = server(vec![Reply {
         status: 400,

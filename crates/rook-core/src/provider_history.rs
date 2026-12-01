@@ -1,4 +1,4 @@
-//! Provider-owned assistant state and explicit bindings for its tool results.
+//! Assistant responses that need exact replay and explicit bindings for their tool results.
 //!
 //! Companion notes leave postcard records unchanged and travel with session
 //! forks. The transcript shows a summary, never signed or encrypted payloads.
@@ -12,6 +12,15 @@ use crate::{CoreError, Result, Rook, Vault};
 
 pub(crate) const LABEL: &str = "rook:assistant-state:v1";
 pub(crate) const CALL: &str = "rook:call-state:v1";
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AssistantState {
+    #[serde(flatten)]
+    pub(crate) message: Message,
+    // Older records carried opaque state and did not replay the text trace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) carry_text_reasoning: bool,
+}
 
 fn limit(rook: &Rook) -> Result<usize> {
     let limit = rook.config.agent.max_provider_state_bytes;
@@ -115,7 +124,8 @@ pub(crate) fn record(
         NewEvent::new(EventKind::AssistantMessage, Kind::Message, text.as_bytes()).label(&response.model)
     }
     .usage(response.usage.input_tokens, response.usage.output_tokens);
-    if response.message.reasoning.is_empty() {
+    let has_provider_state = !response.message.reasoning.is_empty();
+    if !has_provider_state && response.message.tool_calls.len() < 2 {
         match route {
             Some(bytes) => {
                 rook.store.append_event_pair(
@@ -138,7 +148,8 @@ pub(crate) fn record(
     // opaque envelope contains a known secret, discard the entire envelope;
     // the sanitized visible text and original call IDs still survive.
     let (message, withheld) = redacted_message(&response.message, vault)?;
-    let bytes = crate::persistence::encode_with_limit(&message, max)?;
+    let saved = AssistantState { message, carry_text_reasoning: !has_provider_state };
+    let bytes = crate::persistence::encode_with_limit(&saved, max)?;
     let state = NewEvent::new(EventKind::Note, Kind::Message, &bytes).label(LABEL);
     let seq = match route {
         Some(route) => rook.store.append_events_with_values(
@@ -152,21 +163,21 @@ pub(crate) fn record(
         )?[0],
         None => rook.store.append_event_pair(session, state, visible)?[0],
     };
-    if withheld {
+    if has_provider_state && withheld {
         rook.log(session, EventKind::Note, "provider-state",
             "Signed provider state contained a known secret and was not retained. Resumed reasoning may need to restart.").ok();
     }
     Ok(Some(seq))
 }
 
-pub(crate) fn load(rook: &Rook, event: &Event) -> Result<Message> {
+pub(crate) fn load(rook: &Rook, event: &Event) -> Result<AssistantState> {
     let size = rook.store.stat_object(&event.record.body)?.map(|meta| meta.size_raw).unwrap_or(0);
     if size > limit(rook)? as u64 {
         return Err(CoreError::Other("stored assistant state exceeds agent.max_provider_state_bytes".into()));
     }
-    let message = serde_json::from_slice(&rook.store.get(&event.record.body)?)?;
-    validate(&message)?;
-    Ok(message)
+    let saved: AssistantState = serde_json::from_slice(&rook.store.get(&event.record.body)?)?;
+    validate(&saved.message)?;
+    Ok(saved)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,7 +296,7 @@ pub(crate) fn batch_end(events: &[Event], start: u64) -> Option<u64> {
 
 pub(crate) fn ends_batch(event: &Event, start: u64) -> bool {
     // The response's visible text or usage note is written immediately after
-    // its signed state. A later one marks a separate model response, even if
+    // its replay record. A later one marks a separate model response, even if
     // that response produced only tool calls and has no state of its own.
     matches!(event.record.kind, EventKind::UserMessage | EventKind::Reasoning)
         || (event.seq.checked_sub(1) != Some(start)
@@ -346,7 +357,9 @@ mod tests {
         let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().unwrap();
         let event = rook.store.events(session, seq, 1).unwrap().remove(0);
         rook.config.agent.max_provider_state_bytes = 1024;
-        assert!(load(&rook, &event).unwrap_err().to_string().contains("max_provider_state_bytes"));
+        assert!(
+            matches!(load(&rook, &event), Err(error) if error.to_string().contains("max_provider_state_bytes"))
+        );
     }
 
     #[test]
@@ -368,7 +381,7 @@ mod tests {
                     .contains("private-access-token")
             );
         }
-        let message = load(&rook, &events[0]).unwrap();
+        let message = load(&rook, &events[0]).unwrap().message;
         assert!(message.reasoning.is_empty());
         assert_eq!(message.tool_calls[0].id, "original-id");
         assert_eq!(message.tool_calls[0].arguments["nested"][0], "${secret}");

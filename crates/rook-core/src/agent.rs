@@ -1750,6 +1750,21 @@ impl<'a> AgentLoop<'a> {
                 response.message.reasoning.clear();
             }
 
+            // Unsigned calls with a duplicate ID are executed once. Use that
+            // same batch for persistence and execution. Provider-owned state
+            // requires the original envelope, which record() validates.
+            let mut dropped = Vec::new();
+            if response.message.reasoning.is_empty() {
+                let mut seen = std::collections::BTreeSet::new();
+                response.message.tool_calls.retain(|call| {
+                    let first = seen.insert(call.id.clone());
+                    if !first {
+                        dropped.push((call.id.clone(), call.name.clone()));
+                    }
+                    first
+                });
+            }
+
             // Only when it is at least what the text plainly weighs. A provider
             // reporting less than that is not counting what this needs counted —
             // several local servers report a constant — and under-counting is
@@ -2136,22 +2151,9 @@ impl<'a> AgentLoop<'a> {
             }
 
             completion_retries = 0;
-            // Two calls given one id would be replayed as two results carrying
-            // it, which every dialect rejects — so the model's mistake would
-            // come back as an opaque error from the provider, after the work had
-            // been done twice.
             // The model-visible copy is masked. Tool execution still needs
             // the original paths/arguments supplied for this call.
-            let mut asked = Message { tool_calls: response.message.tool_calls.clone(), ..carried.clone() };
-            let mut dropped: Vec<(String, String)> = Vec::new();
-            let mut seen = std::collections::BTreeSet::new();
-            asked.tool_calls.retain(|call| {
-                let first = seen.insert(call.id.clone());
-                if !first {
-                    dropped.push((call.id.clone(), call.name.clone()));
-                }
-                first
-            });
+            let asked = Message { tool_calls: response.message.tool_calls, ..carried };
             messages.push(crate::provider_history::redacted_message(&asked, &self.vault)?.0);
 
             for call in &asked.tool_calls {

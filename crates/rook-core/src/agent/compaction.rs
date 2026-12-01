@@ -266,10 +266,10 @@ impl<'a> AgentLoop<'a> {
             .map(|event| event.seq);
         for event in &events {
             if event.record.kind == EventKind::Note && event.record.label == crate::provider_history::LABEL {
-                // The transcript deliberately hides opaque data; its small
-                // preview must not make a large signed response free to retain.
-                let message = crate::provider_history::load(self.rook, event)?;
-                attachment_costs.insert(event.seq, crate::attachments::tokens(&message));
+                // The transcript shows only a preview. Count the arguments
+                // and any opaque state retained with the response.
+                let saved = crate::provider_history::load(self.rook, event)?;
+                attachment_costs.insert(event.seq, crate::attachments::tokens(&saved.message));
             } else if event.record.kind == EventKind::UserMessage
                 && event.record.label == crate::attachments::LABEL
             {

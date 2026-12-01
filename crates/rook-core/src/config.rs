@@ -684,8 +684,8 @@ pub struct AgentConfig {
     /// work does. Past this the middle is elided and the marker says how much
     /// went. 0 carries none, which is what it did before.
     pub max_reasoning_tokens: usize,
-    /// Maximum encoded assistant state retained for provider replay, per reply.
-    /// Signed/encrypted state cannot be truncated; an oversized reply fails before tools run.
+    /// Maximum encoded provider state or parallel tool batch retained per reply.
+    /// An oversized record fails before tools run so the whole batch can be replayed.
     pub max_provider_state_bytes: usize,
     /// How much of a tool's answer is carried back into each later request.
     ///
