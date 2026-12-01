@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 
-use crate::{LlmError, ModelInfo, Provider, Request, Response, ResponseStream, Result};
+use crate::{Delta, LlmError, ModelInfo, Provider, Request, Response, ResponseStream, Result};
 
 /// How long an endpoint that could not be reached is left out.
 ///
@@ -56,7 +56,7 @@ fn is_missing(name: &str) -> bool {
 /// A turn is a great many requests, and a warning per request about a machine
 /// that is switched off is a log nobody reads. The line that matters is the
 /// transition — this is when it went away — so that is the only one written.
-fn note_missing(name: &str, why: &str) {
+fn note_missing(name: &str) {
     let mut held = missing().lock().unwrap_or_else(|e| e.into_inner());
     let fresh = held.get(name).is_none_or(|since| since.elapsed() >= RESTED);
     held.insert(name.to_string(), Instant::now());
@@ -65,7 +65,7 @@ fn note_missing(name: &str, why: &str) {
         // wondering whether to wait or to go and fix something, which is the
         // one thing the line is there to answer.
         tracing::warn!(
-            "{name} is not answering, so it is out of the rotation for the next {}s: {why}",
+            "{name} could not serve the request and is out of rotation for the next {}s",
             RESTED.as_secs()
         );
     }
@@ -215,6 +215,37 @@ impl Failover {
     }
 }
 
+/// Treat a refusal in the first SSE event like an HTTP refusal. Forward route
+/// metadata with the accepted stream. Once it has produced a model event, its
+/// response stays with that route even if the stream fails later.
+async fn start_stream(mut response: ResponseStream) -> Result<ResponseStream> {
+    let mut initial = Vec::new();
+    while let Some(event) = response.next().await {
+        let event = event?;
+        let started = !matches!(&event, Delta::Dispatch(_) | Delta::Effort(_));
+        initial.push(Ok(event));
+        if started {
+            break;
+        }
+    }
+    Ok(Box::pin(stream::iter(initial).chain(response)))
+}
+
+fn stream_failures(response: ResponseStream, endpoint: &str, earlier: Vec<String>) -> ResponseStream {
+    if earlier.is_empty() {
+        return response;
+    }
+    let endpoint = endpoint.to_owned();
+    let earlier = earlier.join("\n  ");
+    Box::pin(response.map(move |event| {
+        event.map_err(|error| LlmError::Failover {
+            endpoint: endpoint.clone(),
+            error: Box::new(error),
+            earlier: earlier.clone(),
+        })
+    }))
+}
+
 /// Runs `call` against each candidate until one answers, and collects what the
 /// others said for the error if none does.
 macro_rules! first_that_answers {
@@ -222,6 +253,9 @@ macro_rules! first_that_answers {
         first_that_answers!($self, None, |$provider| $call)
     }};
     ($self:expr, $request:expr, |$provider:ident| $call:expr) => {{
+        first_that_answers!($self, $request, |$provider| $call, |answer, _, _| answer)
+    }};
+    ($self:expr, $request:expr, |$provider:ident| $call:expr, $accept:expr) => {{
         let request: Option<&Request> = $request;
         let mut refused: Vec<String> = $self.candidates.iter().enumerate()
             .filter(|(at, provider)| !Failover::can_send(provider.as_ref(), *at, request))
@@ -231,13 +265,17 @@ macro_rules! first_that_answers {
             match $call.await {
                 Ok(answer) => {
                     note_answering($provider.id());
-                    return Ok(answer);
+                    return Ok(($accept)(answer, $provider.id(), refused));
                 }
                 Err(why) if somewhere_else(&why) => {
-                    note_missing($provider.id(), &why.to_string());
+                    note_missing($provider.id());
                     refused.push(format!("{}: {why}", $provider.id()));
                 }
-                // This endpoint's answer, and it is the answer.
+                Err(error) if !refused.is_empty() => return Err(LlmError::Failover {
+                    endpoint: $provider.id().into(),
+                    error: Box::new(error),
+                    earlier: refused.join("\n  "),
+                }),
                 Err(theirs) => return Err(theirs),
             }
         }
@@ -405,15 +443,23 @@ impl Provider for Failover {
         request: Request,
         observer: std::sync::Arc<dyn crate::AttemptObserver>,
     ) -> Result<ResponseStream> {
-        first_that_answers!(self, Some(&request), |provider| provider
-            .stream_observed(request.clone(), observer.clone()))
+        first_that_answers!(
+            self,
+            Some(&request),
+            |provider| async {
+                start_stream(provider.stream_observed(request.clone(), observer.clone()).await?).await
+            },
+            stream_failures
+        )
     }
 
-    /// Failing over here is honest because every dialect checks the status
-    /// before it returns the stream: a failure that reaches this point has
-    /// emitted nothing, so there is no half-delivered reply to replace.
     async fn stream(&self, request: Request) -> Result<ResponseStream> {
-        first_that_answers!(self, Some(&request), |provider| provider.stream(request.clone()))
+        first_that_answers!(
+            self,
+            Some(&request),
+            |provider| async { start_stream(provider.stream(request.clone()).await?).await },
+            stream_failures
+        )
     }
 }
 

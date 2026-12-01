@@ -155,7 +155,7 @@ fn names_the_effort(error: &LlmError) -> bool {
 /// to this refusal is not another request: it is summarising the conversation,
 /// which only the loop can do.
 pub fn names_the_context(error: &LlmError) -> bool {
-    let LlmError::Status { status, body, .. } = error else { return false };
+    let LlmError::Status { status, body, .. } = error.terminal_cause() else { return false };
     let said = body.to_ascii_lowercase();
     // The canonical code decides on its own, whatever status carried it: a
     // gateway wrapping its upstream's 400 in a 500 was answered here by four

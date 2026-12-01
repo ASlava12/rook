@@ -878,6 +878,9 @@ requires at least 1024 output tokens and never raises the caller's allowance.
 The balance is not cached as a model limit. A second payment refusal or one
 without a usable integer budget follows the existing error/fallback path.
 Streams can retry only before answer content or completion evidence arrives.
+A recoverable SSE error at the start of a stream can advance the configured
+fallback chain just like an HTTP failure. If the request ultimately fails,
+the error includes the earlier route failures and the final provider's reason.
 
 For retryable provider failures, `Retry-After` accepts either integer seconds
 or an HTTP date. Both forms keep the existing 120-second ceiling. Past dates

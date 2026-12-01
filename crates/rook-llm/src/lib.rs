@@ -413,8 +413,25 @@ pub enum LlmError {
     NeverAnswered { secs: u64, tokens: usize },
     #[error("no model {model:?} on the server at {endpoint} — {}", offers(available))]
     NoSuchModel { model: String, endpoint: String, available: Vec<String> },
+    #[error("Request failed on {endpoint}\n{error}\nEarlier failed or skipped endpoints\n  {earlier}")]
+    Failover {
+        endpoint: String,
+        #[source]
+        error: Box<LlmError>,
+        earlier: String,
+    },
     #[error("{0}")]
     Other(String),
+}
+
+impl LlmError {
+    /// The error that stopped route selection, for status-based recovery.
+    pub fn terminal_cause(&self) -> &Self {
+        match self {
+            Self::Failover { error, .. } => error.terminal_cause(),
+            other => other,
+        }
+    }
 }
 
 /// How long the provider asked us to wait, as delay-seconds or an HTTP date.

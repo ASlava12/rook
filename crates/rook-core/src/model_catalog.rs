@@ -221,7 +221,7 @@ async fn discover_observed(
         }
         Err(error) => {
             let unavailable = matches!(
-                &error,
+                error.terminal_cause(),
                 LlmError::Unreachable { .. }
                     | LlmError::Stalled { .. }
                     | LlmError::Status { status: 429 | 500..=599, .. }

@@ -452,13 +452,84 @@ values = {{ low = false, high = true }}
 }
 
 #[tokio::test]
+async fn sse_failover_retains_each_error_before_content_and_keeps_partial_responses() {
+    use std::time::Duration;
+
+    for (index, (primary_partial, backup_partial)) in
+        [(false, false), (true, false), (false, true)].into_iter().enumerate()
+    {
+        // The failover cooldown is shared by configured names within this process.
+        let primary_name = format!("sse-primary-{index}");
+        let backup_name = format!("sse-backup-{index}");
+        let text = if primary_partial {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"PRIMARY PARTIAL\"}}]}\n\n"
+        } else {
+            ""
+        };
+        let refusal = "event: error\ndata: {\"error\":{\"message\":\"primary model failed to load\"}}\n\n";
+        let (primary_url, primary_seen, primary) =
+            server(vec![Reply { status: 200, stream: true, body: format!("{text}{refusal}") }]).await;
+        let backup_error = json!({"error":{"status":413,"message":"backup rejected the context length"}});
+        let backup_failure = if backup_partial {
+            let text = "data: {\"choices\":[{\"delta\":{\"content\":\"BACKUP PARTIAL\"}}]}\n\n";
+            Reply { status: 200, stream: true, body: format!("{text}event: error\ndata: {backup_error}\n\n") }
+        } else {
+            Reply { status: 413, stream: false, body: backup_error.to_string() }
+        };
+        let (backup_url, backup_seen, backup) = server(vec![backup_failure]).await;
+        let mut config = configuration(&primary_url, "openai", "one");
+        let first = config.models.remove("desk").unwrap();
+        let mut reserve = first.clone();
+        reserve.url = backup_url;
+        config.models.insert(primary_name.clone(), first);
+        config.models.insert(backup_name.clone(), reserve);
+        config.agent.model = primary_name.clone();
+        config.agent.fallbacks.main = Some(vec![backup_name]);
+        config.model_catalog.cache_enabled = false;
+        let provider = rook_core::models::provider_for(&config, &Vault::empty(), &primary_name).unwrap();
+        let mut received = String::new();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            match provider.stream(Request::new(vec![Message::user("original task")])).await {
+                Err(error) => error,
+                Ok(mut stream) => loop {
+                    match stream.next().await {
+                        Some(Ok(rook_llm::Delta::Text(text))) => received.push_str(&text),
+                        Some(Ok(_)) => {}
+                        Some(Err(error)) => break error,
+                        None => panic!("the provider refusal was lost"),
+                    }
+                },
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), primary).await.unwrap().unwrap();
+        assert_eq!(primary_seen.lock().unwrap().len(), 1);
+        assert!(error.to_string().contains("primary model failed to load"), "{error}");
+        if primary_partial {
+            assert_eq!(received, "PRIMARY PARTIAL");
+            assert!(backup_seen.lock().unwrap().is_empty());
+            backup.abort();
+        } else {
+            assert_eq!(received, if backup_partial { "BACKUP PARTIAL" } else { "" });
+            assert!(error.to_string().contains("backup rejected the context length"), "{error}");
+            assert!(rook_llm::retry::names_the_context(&error), "{error}");
+            tokio::time::timeout(Duration::from_secs(5), backup).await.unwrap().unwrap();
+            let requests = backup_seen.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0]["body"]["messages"].to_string().contains("original task"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_catalog_timeout_keeps_the_loaded_window_on_the_actual_fallback_request() {
     use std::time::Duration;
 
     let (primary_url, primary_seen, primary) = server(vec![Reply {
-        status: 400,
-        body: json!({"error":{"message":"model failed to load"}}).to_string(),
-        stream: false,
+        status: 200,
+        body: "event: error\ndata: {\"error\":{\"message\":\"model failed to load\"}}\n\n".into(),
+        stream: true,
     }])
     .await;
     let (backup_url, backup_seen, backup) = server(vec![

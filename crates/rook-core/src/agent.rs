@@ -1675,8 +1675,9 @@ impl<'a> AgentLoop<'a> {
                     input_overhead = 0;
                     continue;
                 }
-                Err(CoreError::Llm(e @ rook_llm::LlmError::Status { status: 400 | 422, .. }))
-                    if images_in(&messages) > 0 =>
+                Err(CoreError::Llm(e))
+                    if matches!(e.terminal_cause(), rook_llm::LlmError::Status { status: 400 | 422, .. })
+                        && images_in(&messages) > 0 =>
                 {
                     return Err(CoreError::Other(format!(
                         "The model rejected a request containing images. Check that the selected model supports image input and these file formats. Images were not removed: {}",
