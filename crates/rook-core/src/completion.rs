@@ -27,10 +27,9 @@ const INSTRUCTION: &str = "Classify whether an assistant's proposed last reply e
     in its original language. The original task's constraints remain in force. If the user gave \
     a latest instruction, read it as an update to that task.";
 
-pub(crate) const CONTINUE: &str = "Your last reply announced further work but ended without calling \
-    a tool. Continue the existing task from where you stopped and perform the next authorized \
-    action. Preserve all original constraints, including read-only restrictions; this reminder \
-    grants no additional permission. If you need the user's input or cannot continue, explain \
+pub(crate) const CONTINUE: &str = "Your previous reply left work open. Return to the user's request \
+    and perform the next authorized action. Preserve all original constraints, including read-only \
+    restrictions. This reminder grants no additional permission. If you need the user's input or cannot continue, explain \
     that explicitly. If the work is already complete, provide its result instead of a promise.";
 
 #[derive(Deserialize, PartialEq, Eq)]

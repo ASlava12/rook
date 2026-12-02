@@ -10034,6 +10034,44 @@ async fn a_progress_only_end_turn_continues_and_writes_the_requested_report() {
     assert!(checks.iter().all(|r| r.tools.is_empty()));
     let seen = provider.work.seen.lock().unwrap();
     assert!(seen[2].messages.last().unwrap().content.contains("read-only restrictions"));
+    assert!(
+        seen[2]
+            .messages
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content.contains(promise))
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_without_tool_work_returns_to_the_users_actual_request() {
+    let f = fixture();
+    let session = f.rook.start_session("remember the environment").unwrap();
+    let task = "Remember for later that this project's staging host is stage-7.internal.";
+    let unrelated = "I need to retrieve the Rust package's local API first.";
+    let fact = "This project's staging host is stage-7.internal.";
+    let provider = Arc::new(CompletionProvider::new(
+        vec![reply(unrelated), call("remember", serde_json::json!({"text": fact})), reply("Saved.")],
+        vec![reply(r#"{"action":"continue"}"#), reply(r#"{"action":"finish"}"#)],
+    ));
+    let outcome = AgentLoop::new(&f.rook, provider.clone(), session).run(task).await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(outcome.facts_learned, [fact]);
+    let requests = provider.work.seen.lock().unwrap();
+    let retry = &requests[1].messages;
+    assert!(retry.iter().any(|message| message.role == Role::User && message.content.contains(task)));
+    assert!(retry.iter().all(|message| !message.content.contains(unrelated)));
+    assert!(
+        retry
+            .iter()
+            .any(|message| message.role == Role::System && message.content.contains("use `remember`"))
+    );
+    assert!(
+        f.rook
+            .transcript(session, 0, 100, 2048)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "assistant" && entry.body == unrelated)
+    );
 }
 
 #[tokio::test]

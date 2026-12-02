@@ -2183,7 +2183,13 @@ impl<'a> AgentLoop<'a> {
                                     "completion",
                                     crate::completion::CONTINUE,
                                 )?;
-                                messages.push(carried.clone());
+                                // The draft is already recorded. With no tool work,
+                                // retry from the request without reinforcing an off-topic plan.
+                                if did_something {
+                                    messages.push(carried.clone());
+                                } else {
+                                    outcome.reply.clear();
+                                }
                                 messages.push(Message::user(crate::completion::CONTINUE));
                                 continue;
                             }

@@ -251,8 +251,9 @@ impl<'a> AgentLoop<'a> {
         if self.rook.config.memory.enabled {
             push(ToolSpec {
                 name: REMEMBER.into(),
-                description: "Remember something for future sessions. Use it for durable facts — preferences, conventions, decisions — not for what is already in this conversation."
-                    .into(),
+                description:
+                    "Save a fact for future sessions. Use for durable preferences, conventions and decisions."
+                        .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
