@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.22.7](docs/releases/0.22.7.md): periodic patch release
+[Rook 0.22.8](docs/releases/0.22.8.md): periodic patch release
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
