@@ -5116,6 +5116,34 @@ fn a_lazily_advertised_tool_can_still_be_called() {
 }
 
 #[tokio::test]
+async fn delegation_can_retry_in_the_workspace_after_a_refused_worktree() {
+    let f = fixture();
+    let session = f.rook.start_session("delegate without git").unwrap();
+    std::fs::write(f.workspace.path().join("port.txt"), "7331\n").unwrap();
+    let task = "Read port.txt and return the port number.";
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("delegate", serde_json::json!({"tasks":[task],"isolation":"worktree"})),
+        call("delegate", serde_json::json!({"tasks":[task],"care":"careful"})),
+        call("read_file", serde_json::json!({"path":"port.txt"})),
+        reply("7331"),
+        reply("7331"),
+    ]));
+    let seen = provider.share();
+    let outcome =
+        AgentLoop::new(&f.rook, provider, session).run("Delegate reading the port number.").await.unwrap();
+    assert_eq!(outcome.reply, "7331");
+    assert_eq!(outcome.delegated.len(), 1, "only the valid delegation starts a child");
+    let requests = seen.lock().unwrap();
+    let delegate = requests[0].tools.iter().find(|spec| spec.name == "delegate").unwrap();
+    assert!(delegate.parameters["properties"].get("isolation").is_none());
+    let refusal = &requests[1].messages.last().unwrap().content;
+    assert!(refusal.contains("No sub-agent was started"));
+    assert!(refusal.contains("omit isolation"));
+    assert!(requests[2].messages.last().unwrap().content.contains(task));
+    assert!(requests[4].messages.last().unwrap().content.contains("7331"));
+}
+
+#[tokio::test]
 async fn default_requests_keep_the_delegate_command_and_edit_requirements() {
     let f = fixture();
     let session = f.rook.start_session("tool constraints").unwrap();
@@ -5132,10 +5160,7 @@ async fn default_requests_keep_the_delegate_command_and_edit_requirements() {
         delegate.parameters["properties"]["tasks"]["items"]["type"],
         serde_json::json!(["string", "object"])
     );
-    assert_eq!(
-        delegate.parameters["properties"]["isolation"]["enum"],
-        serde_json::json!(["shared", "worktree"])
-    );
+    assert!(delegate.parameters["properties"].get("isolation").is_none());
     let command = tools.iter().find(|tool| tool.name == "run_command").unwrap();
     let output = &command.parameters["properties"]["output"];
     assert_eq!(output["enum"], serde_json::json!(["auto", "raw"]));
@@ -10439,8 +10464,16 @@ async fn worktree_delegation_refuses_dirty_inputs_and_a_zero_retention_limit() {
         let outcome = agent.run("start an isolated edit").await.unwrap();
         assert!(outcome.delegated.is_empty());
         let expected = if dirty { "clean workspace" } else { "worktree limit" };
+        let requests = seen.lock().unwrap();
+        let delegate = requests[0].tools.iter().find(|spec| spec.name == "delegate").unwrap();
+        let isolation = delegate.parameters["properties"].get("isolation");
+        if dirty {
+            assert_eq!(isolation.unwrap()["enum"], serde_json::json!(["shared", "worktree"]));
+        } else {
+            assert!(isolation.is_none());
+        }
         assert!(
-            seen.lock().unwrap().iter().flat_map(|r| &r.messages).any(|m| m.content.contains(expected)),
+            requests.iter().flat_map(|r| &r.messages).any(|m| m.content.contains(expected)),
             "expected {expected}"
         );
     }

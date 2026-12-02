@@ -635,10 +635,15 @@ impl<'a> AgentLoop<'a> {
             _ => return Err(CoreError::Other("isolation must be shared or worktree".into())),
         };
         if isolated {
+            let retry = "No sub-agent was started. If the task permits the current workspace, retry delegate with isolation=shared or omit isolation.";
             if self.tool_ctx.files.is_some() || self.tool_ctx.terminals.is_some() {
-                return Err(CoreError::Other("worktree isolation requires local disk tools; editor-owned files/terminals are not supported".into()));
+                return Err(CoreError::Other(format!(
+                    "Worktree isolation requires local disk tools and cannot use editor-owned files or terminals. {retry}"
+                )));
             }
-            let paths = crate::worktrees::allocation_paths(self.rook).await?;
+            let paths = crate::worktrees::allocation_paths(self.rook)
+                .await
+                .map_err(|error| CoreError::Other(format!("{}\n{retry}", error.to_string().trim_end())))?;
             let risk = rook_tools::policy::Risk::Write(paths);
             if let Some(refusal) = self.gate_risk(DELEGATE, args, risk, Shown::Text("Create detached Git worktrees for these tasks; keep their edits separately for review.")).await { return Err(CoreError::Other(refusal)); }
         }

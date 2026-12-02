@@ -359,8 +359,6 @@ impl<'a> AgentLoop<'a> {
                             "type": "string",
                             "description": "none, recent, or literal context."
                         },
-                        "isolation": {"type":"string", "enum":["shared","worktree"],
-                            "description":"shared (default), or a clean Git worktree retaining edits for review."},
                         "output_schema": {"type":["object","boolean"],"description":"Default child JSON schema (max 8 KiB)."},
                         "max_steps": { "type": "integer" },
                         // One word rather than a model and an effort, which
@@ -383,6 +381,20 @@ impl<'a> AgentLoop<'a> {
                     },
                     "required": ["tasks"]
             });
+            // Worktree allocation needs the repository root, not an arbitrary
+            // directory inside it. A linked checkout uses a file at `.git`.
+            // The actual call still asks Git to validate the root and state.
+            if self.rook.config.agent.max_worktrees > 0
+                && self.policy.stance() != Stance::ReadOnly
+                && self.tool_ctx.files.is_none()
+                && self.tool_ctx.terminals.is_none()
+                && self.rook.workspace.join(".git").exists()
+            {
+                delegate_args["properties"]["isolation"] = json!({
+                    "type":"string", "enum":["shared","worktree"],
+                    "description":"Omit for this workspace. Worktree needs a clean Git root and keeps edits separate."
+                });
+            }
             // Only offered where there is a choice to make. One endpoint, or
             // none named, and this field is a question with one answer that
             // costs tokens on every request to ask.
@@ -417,7 +429,7 @@ impl<'a> AgentLoop<'a> {
             push(ToolSpec {
                 name: DELEGATE.into(),
                 description:
-                    "Delegate independent tasks. Use fresh child context for searches or verification.".into(),
+                    "Delegate self-contained tasks here by default. Use fresh child context for searches or verification.".into(),
                 parameters: delegate_args,
             });
             // Only where there is more to ask for.
