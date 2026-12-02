@@ -328,7 +328,8 @@ impl<'a> AgentLoop<'a> {
         }
 
         if call.name == crate::results::READ_RESULT {
-            match crate::results::read(self.rook, self.session, &call.arguments) {
+            let page_tokens = (self.budget.usable() / 4).max(128);
+            match crate::results::read(self.rook, self.session, &call.arguments, page_tokens) {
                 Ok(result) => {
                     let mut text = self.vault.redact(&result.content);
                     return match crate::tool_images::record(

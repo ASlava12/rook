@@ -10687,6 +10687,56 @@ async fn a_model_can_page_the_middle_of_captured_command_output() {
 }
 
 #[tokio::test]
+async fn recovered_result_pages_keep_the_content_and_cursor_within_the_active_window() {
+    let mut config = Config::default();
+    config.agent.context_window = Some(8_192);
+    let f = fixture_with(config);
+    let session = f.rook.start_session("paged result").unwrap();
+    let saved = format!("first line\n{}", "\t\n\u{001b}\"\\😀".repeat(3_000));
+    let id = f.rook.log(session, rook_store::EventKind::ToolResult, "run_command", &saved).unwrap();
+    let mut offset = 0;
+    for _ in 0..2 {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call("read_result", serde_json::json!({"result_id": id, "offset": offset, "limit": 16_384})),
+            reply("Read a page."),
+        ]));
+        let seen = provider.share();
+        let mut page = None;
+        AgentLoop::new(&f.rook, provider, session)
+            .run_with("Read the next page of the saved result.", |progress| {
+                if let rook_core::agent::Progress::ToolDone {
+                    name: "read_result",
+                    failed,
+                    result_seq: Some(seq),
+                } = progress
+                {
+                    assert!(!failed);
+                    let result = f.rook.store.events(session, seq, 1).unwrap().pop().unwrap();
+                    let body = f.rook.store.get(&result.record.body).unwrap();
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let next = parsed["next_offset"].as_u64().unwrap() as usize;
+                    assert!(next > offset && next - offset < 16_000, "unbounded page: {offset} to {next}");
+                    assert_eq!(parsed["content"], &saved[offset..next]);
+                    page = Some(parsed);
+                }
+            })
+            .await
+            .unwrap();
+        let page = page.unwrap();
+        let requests = seen.lock().unwrap();
+        let response =
+            requests.last().unwrap().messages.iter().rev().find(|msg| msg.role == Role::Tool).unwrap();
+        let outer: serde_json::Value = serde_json::from_str(&response.content).unwrap();
+        let wire: serde_json::Value =
+            serde_json::from_str(outer["rook_source"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(wire, page);
+        offset = page["next_offset"].as_u64().unwrap() as usize;
+    }
+    let original = f.rook.store.events(session, id, 1).unwrap().pop().unwrap();
+    assert_eq!(f.rook.store.get(&original.record.body).unwrap(), saved.as_bytes());
+}
+
+#[tokio::test]
 async fn the_loop_prunes_before_requesting_and_can_recover_an_omitted_result() {
     let mut config = Config::default();
     config.agent.prune_tool_results_keep_tokens = 2_000;

@@ -233,7 +233,12 @@ pub(crate) fn inherit(rook: &Rook, parent: u128, child: u128) -> Result<()> {
 
 /// Byte offsets, bounded pages, and an explicit next offset make even a long
 /// single-line result readable without asking the provider to hold it all.
-pub(crate) fn read(rook: &Rook, session: u128, args: &Value) -> Result<rook_tools::ToolOutcome> {
+pub(crate) fn read(
+    rook: &Rook,
+    session: u128,
+    args: &Value,
+    page_tokens: usize,
+) -> Result<rook_tools::ToolOutcome> {
     let session = match args.get("session") {
         None => session,
         Some(value) => {
@@ -319,14 +324,29 @@ pub(crate) fn read(rook: &Rook, session: u128, args: &Value) -> Result<rook_tool
     };
     // Do not split a UTF-8 code point between successive pages. Invalid binary
     // output remains readable with replacement characters and byte offsets.
-    let end = match std::str::from_utf8(&bytes) {
+    let mut end = match std::str::from_utf8(&bytes) {
         Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => e.valid_up_to(),
         _ => bytes.len(),
     };
-    let next = offset + end as u64;
-    let mut result = rook_tools::ToolOutcome::ok(json!({"result_id": seq, "source": source, "offset": offset, "next_offset": (next < total).then_some(next),
-        "total_bytes": total, "capture_complete": complete, "output_available": output.is_some(),
-        "content": String::from_utf8_lossy(&bytes[..end])}).to_string());
+    let page = loop {
+        let next = offset + end as u64;
+        let page = json!({"result_id": seq, "source": source, "offset": offset, "next_offset": (next < total).then_some(next),
+            "total_bytes": total, "capture_complete": complete, "output_available": output.is_some(),
+            "content": String::from_utf8_lossy(&bytes[..end])}).to_string();
+        // The saved-result envelope quotes the JSON page. Prompted tools quote
+        // it once more. Size the page before recording it so it can retain one
+        // contiguous byte range and a cursor into the original result.
+        if end <= 4
+            || estimate_tokens(&Value::String(envelope(READ_RESULT, u64::MAX, &page)).to_string())
+                <= page_tokens
+        {
+            break page;
+        }
+        let half = (end / 2).max(4);
+        let boundary = crate::context::floor_char_boundary(&bytes, half);
+        end = if boundary == 0 { half } else { boundary };
+    };
+    let mut result = rook_tools::ToolOutcome::ok(page);
     if args.get("include_images").and_then(Value::as_bool) == Some(true) {
         result.images = crate::tool_images::load(rook, &event)?;
     }
@@ -392,7 +412,7 @@ mod tests {
         assert_eq!(original["next_offset"], 1024);
     }
     fn read_text(rook: &Rook, session: u128, args: &Value) -> Result<String> {
-        read(rook, session, args).map(|result| result.content)
+        read(rook, session, args, usize::MAX).map(|result| result.content)
     }
     fn fixture() -> (tempfile::TempDir, Rook, u128) {
         let dir = tempfile::tempdir().unwrap();
@@ -439,8 +459,8 @@ mod tests {
         );
         assert!(prune(&rook, session, &mut messages).unwrap() >= 4 * 1536);
         assert!(messages[..4].iter().all(|message| message.images.is_empty()));
-        assert!(read(&rook, session, &json!({"result_id":first})).unwrap().images.is_empty());
-        let restored = read(&rook, session, &json!({"result_id":first,"include_images":true})).unwrap();
+        assert!(read(&rook, session, &json!({"result_id":first}), 1024).unwrap().images.is_empty());
+        let restored = read(&rook, session, &json!({"result_id":first,"include_images":true}), 1024).unwrap();
         assert_eq!(restored.images[0].data, data);
         assert!(!restored.content.contains(data));
     }
@@ -499,7 +519,7 @@ mod tests {
         let other = rook.start_session("other").unwrap();
         assert!(read_text(&rook, other, &json!({"result_id":events[0].seq})).is_err());
         assert!(
-            read(
+            read_text(
                 &rook,
                 other,
                 &json!({"result_id":events[0].seq,"session":rook_store::format_session_id(session)})
@@ -509,13 +529,12 @@ mod tests {
         let child = rook.fork_for_subtask(session, "child").unwrap();
         let child_result = rook.log(child, EventKind::ToolResult, "run_command", "child answer").unwrap();
         assert!(
-            read(
+            read_text(
                 &rook,
                 session,
                 &json!({"result_id":child_result,"session":rook_store::format_session_id(child)})
             )
             .unwrap()
-            .content
             .contains("child answer")
         );
         let listed: Value = serde_json::from_str(&read_text(&rook, session, &json!({})).unwrap()).unwrap();
