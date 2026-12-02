@@ -459,9 +459,13 @@ impl<'a> AgentLoop<'a> {
 
         match call.name.as_str() {
             REMEMBER | FORGET | RECALL => {
-                let text = self.memory_tool(&call.name, &call.arguments, outcome);
+                let (text, failed) = match self.memory_tool(&call.name, &call.arguments, outcome) {
+                    Ok(text) => (text, false),
+                    Err(error) => (error.to_string(), true),
+                };
+                let text = self.vault.redact(&text);
                 self.rook.log(self.session, EventKind::ToolResult, &call.name, &text).ok();
-                return (text, false);
+                return (text, failed);
             }
             _ => {}
         }
@@ -939,16 +943,15 @@ impl<'a> AgentLoop<'a> {
         Ok(format!("Context from the conversation that delegated this:\n{}", tail.join("\n")))
     }
 
-    fn memory_tool(&self, name: &str, args: &serde_json::Value, outcome: &mut TurnOutcome) -> String {
-        let string = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    fn memory_tool(&self, name: &str, args: &serde_json::Value, outcome: &mut TurnOutcome) -> Result<String> {
+        let string = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
         match name {
             REMEMBER => {
-                let text = string("text");
-                if text.trim().is_empty() {
-                    return "remember needs non-empty text".into();
-                }
-                let scope = match string("scope").as_str() {
-                    "global" => crate::memory::Scope::Global,
+                let text = string("text")
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| CoreError::Other("remember needs non-empty text".into()))?;
+                let scope = match string("scope") {
+                    Some("global") => crate::memory::Scope::Global,
                     _ => crate::memory::Scope::Project(self.rook.workspace.display().to_string()),
                 };
                 let tags = args
@@ -962,61 +965,60 @@ impl<'a> AgentLoop<'a> {
                 );
                 fact.pinned = args.get("pinned").and_then(|p| p.as_bool()).unwrap_or(false);
                 let (id, remembered) = (fact.id.clone(), fact.text.clone());
-                // Named, not merged: only the model knows whether this replaces
-                // the older fact, narrows it, or contradicts it.
-                let close = self.rook.similar_facts(&fact.text).unwrap_or_default();
-                match self.rook.remember(fact, Some(format!("learned in turn {}", outcome.steps))) {
-                    Ok(crate::memory::Learned::ScopedElsewhere(scope)) => format!(
-                        "already remembered as [{id}], but scoped to {} — this workspace will \
-                         not see it. Remember it with scope \"global\" to widen it.",
-                        scope.label()
-                    ),
-                    Ok(crate::memory::Learned::Unchanged) => format!("already remembered as [{id}]"),
-                    Ok(learned) => {
-                        if learned == crate::memory::Learned::New {
-                            outcome.facts_learned.push(remembered.clone());
-                        }
+                let learned = self
+                    .rook
+                    .remember(fact, Some(format!("learned in turn {}", outcome.steps)))
+                    .map_err(|error| CoreError::Other(format!("could not remember: {error}")))?;
+                match learned {
+                    crate::memory::Learned::ScopedElsewhere(_) => Err(CoreError::Other(format!(
+                        "a matching fact [{id}] belongs to another workspace. Nothing was saved for this workspace."
+                    ))),
+                    crate::memory::Learned::Unchanged => Ok(format!("already remembered as [{id}]")),
+                    crate::memory::Learned::New | crate::memory::Learned::Merged => {
                         let mut reply = format!("remembered as [{id}]");
-                        for other in close {
+                        for other in self.rook.similar_facts(&remembered).unwrap_or_default() {
                             reply.push_str(&format!(
                                 "\nclose to [{}] {:?} — `forget` it if this replaces it",
                                 other.id, other.text
                             ));
                         }
-                        reply
+                        if learned == crate::memory::Learned::New {
+                            outcome.facts_learned.push(remembered);
+                        }
+                        Ok(reply)
                     }
-                    Err(e) => format!("could not remember: {e}"),
                 }
             }
-            FORGET => match self.rook.forget(&string("id"), Some("forgotten by the agent".into())) {
-                Ok(Some(fact)) => {
+            FORGET => {
+                let id = string("id")
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| CoreError::Other("forget needs a fact id".into()))?;
+                let removed = self
+                    .rook
+                    .forget_in_workspace(id, Some("forgotten by the agent".into()))
+                    .map_err(|error| CoreError::Other(format!("could not forget: {error}")))?;
+                if let Some(fact) = removed {
                     outcome.facts_forgotten.push(fact.text.clone());
-                    format!("forgot [{}] {}", fact.id, fact.text)
+                    return Ok(format!("forgot [{}] {}", fact.id, fact.text));
                 }
-                // Ids here are all one shape, so a model reading "checked in
-                // session 01M1N…" off a `verify` result hands that id to this
-                // — three readings running, twice in one turn. Saying what the
-                // id actually names costs a store lookup nobody notices.
-                Ok(None) => {
-                    let id = string("id");
-                    match self.rook.session_named(&id) {
-                        Ok(_) => format!(
-                            "{id:?} is a session, not a fact — `{FORGET}` removes what was \
-                             remembered, and nothing was remembered under that id"
-                        ),
-                        Err(_) => format!("no fact {id:?} to forget"),
-                    }
-                }
-                Err(e) => format!("could not forget: {e}"),
-            },
+                let reason = if self.rook.session_named(id).is_ok() {
+                    format!("{id:?} is a session, not a fact. `{FORGET}` needs the id of a remembered fact.")
+                } else {
+                    format!("no fact {id:?} to forget in this workspace")
+                };
+                Err(CoreError::Other(reason))
+            }
             _ => {
-                match self.rook.recall(&string("query"), self.rook.config.memory.context_budget_tokens * 2) {
-                    Ok(facts) if facts.is_empty() => "nothing remembered about that".into(),
-                    Ok(facts) => {
-                        facts.iter().map(|f| format!("[{}] {}", f.id, f.text)).collect::<Vec<_>>().join("\n")
-                    }
-                    Err(e) => format!("could not recall: {e}"),
+                let query =
+                    string("query").ok_or_else(|| CoreError::Other("recall needs a query string".into()))?;
+                let facts = self
+                    .rook
+                    .recall(query, self.rook.config.memory.context_budget_tokens * 2)
+                    .map_err(|error| CoreError::Other(format!("could not recall: {error}")))?;
+                if facts.is_empty() {
+                    return Ok("nothing remembered about that".into());
                 }
+                Ok(facts.iter().map(|f| format!("[{}] {}", f.id, f.text)).collect::<Vec<_>>().join("\n"))
             }
         }
     }

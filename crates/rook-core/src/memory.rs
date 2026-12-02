@@ -182,11 +182,13 @@ impl MemoryBook {
         // Identity is the text, so the same sentence learned globally and in a
         // project is one fact. Keeping the first scope silently means a fact
         // asked for globally never applies anywhere else.
-        let elsewhere = (!existing.scope.within(&fact.scope) && !fact.scope.within(&existing.scope))
-            .then(|| existing.scope.clone());
+        let widens_scope = existing.scope.within(&fact.scope);
+        if !widens_scope && !fact.scope.within(&existing.scope) {
+            return Learned::ScopedElsewhere(existing.scope.clone());
+        }
         let before =
             (existing.tags.clone(), existing.pinned, existing.source.clone(), existing.scope.clone());
-        if existing.scope.within(&fact.scope) {
+        if widens_scope {
             existing.scope = fact.scope;
         }
         existing.tags.extend(fact.tags);
@@ -195,9 +197,6 @@ impl MemoryBook {
         existing.pinned |= fact.pinned;
         existing.source = existing.source.clone().or(fact.source);
 
-        if let Some(scope) = elsewhere {
-            return Learned::ScopedElsewhere(scope);
-        }
         if before == (existing.tags.clone(), existing.pinned, existing.source.clone(), existing.scope.clone())
         {
             Learned::Unchanged

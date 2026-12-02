@@ -2405,6 +2405,83 @@ async fn the_agent_can_remember_and_recall_across_sessions() {
 }
 
 #[tokio::test]
+async fn unsuccessful_memory_actions_are_recorded_as_tool_failures() {
+    let f = fixture();
+    let session = f.rook.start_session("memory results").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("remember", serde_json::json!({"text": "  "})),
+        call("forget", serde_json::json!({"id": "missing-fact"})),
+        call("recall", serde_json::json!({"query": "missing-fact"})),
+        call("remember", serde_json::json!({"text": "deploys run on Fridays"})),
+        reply("noted"),
+    ]));
+
+    let mut results = Vec::new();
+    let outcome = AgentLoop::new(&f.rook, provider, session)
+        .run_with("Check memory and save the deployment schedule.", |progress| {
+            if let rook_core::agent::Progress::ToolDone { name, failed, result_seq: Some(seq) } = progress {
+                let result = f.rook.transcript_entry(session, seq, 0).unwrap().entry;
+                assert_eq!(result.tool_measurement.unwrap().failed, failed);
+                results.push((name.to_owned(), failed));
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        results,
+        [
+            ("remember".into(), true),
+            ("forget".into(), true),
+            ("recall".into(), false),
+            ("remember".into(), false)
+        ]
+    );
+    assert_eq!(outcome.facts_learned, ["deploys run on Fridays"]);
+    assert!(outcome.facts_forgotten.is_empty());
+}
+
+#[tokio::test]
+async fn agent_memory_tools_respect_project_scope() {
+    let f = fixture();
+    let foreign_workspace = tempfile::tempdir().unwrap();
+    let foreign = rook_core::Fact::new(
+        "deployments go through staging first",
+        rook_core::Scope::Project(foreign_workspace.path().display().to_string()),
+    );
+    f.rook.remember(foreign.clone(), None).unwrap();
+    let history = f.rook.memory_history().unwrap().len();
+    let session = f.rook.start_session("memory scope").unwrap();
+    let local_text = "deployments first go through staging";
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("remember", serde_json::json!({"text": foreign.text, "tags": ["local"], "pinned": true})),
+        call("remember", serde_json::json!({"text": local_text})),
+        call("forget", serde_json::json!({"id": foreign.id})),
+        reply("noted"),
+    ]));
+    let mut results = Vec::new();
+    let outcome = AgentLoop::new(&f.rook, provider, session)
+        .run_with("Save the deployment facts for this workspace.", |progress| {
+            if let rook_core::agent::Progress::ToolDone { failed, result_seq: Some(seq), .. } = progress {
+                results.push((failed, f.rook.transcript_entry(session, seq, 0).unwrap().entry.body));
+            }
+        })
+        .await
+        .unwrap();
+
+    let book = f.rook.memory().unwrap();
+    assert_eq!(book.get(&foreign.id), Some(&foreign));
+    assert_eq!(f.rook.memory_history().unwrap().len(), history + 1);
+    assert_eq!(outcome.facts_learned, [local_text]);
+    assert!(outcome.facts_forgotten.is_empty());
+    assert_eq!(results.len(), 3);
+    assert!(results[0].0 && results[0].1.contains("another workspace"), "{results:?}");
+    assert!(!results[0].1.contains("global"), "{results:?}");
+    assert!(!results[1].0 && !results[1].1.contains(&foreign.text), "{results:?}");
+    assert!(results[2].0 && !results[2].1.contains(&foreign.text), "{results:?}");
+}
+
+#[tokio::test]
 async fn irrelevant_memory_stays_out_of_the_prompt() {
     let f = fixture();
     f.rook

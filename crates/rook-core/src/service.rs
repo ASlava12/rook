@@ -1867,8 +1867,7 @@ impl Rook {
         }
     }
 
-    /// Returns whether the fact was new. A repeat that folds in new tags or
-    /// pinning is still written — otherwise the merge would be silently lost.
+    /// Save a new fact or a change to an existing one in a compatible scope.
     pub fn remember(&self, fact: Fact, note: Option<String>) -> Result<memory::Learned> {
         loop {
             let head = self.store.get_ref(MEMORY_HEAD)?;
@@ -1877,20 +1876,38 @@ impl Rook {
                 None => MemoryBook::default(),
             };
             let learned = book.learn(fact.clone());
-            if learned == memory::Learned::Unchanged || self.save_memory(&book, note.clone(), head)? {
+            if matches!(learned, memory::Learned::Unchanged | memory::Learned::ScopedElsewhere(_))
+                || self.save_memory(&book, note.clone(), head)?
+            {
                 return Ok(learned);
             }
         }
     }
 
     pub fn forget(&self, id_or_text: &str, note: Option<String>) -> Result<Option<Fact>> {
+        self.forget_fact(id_or_text, note, None)
+    }
+
+    /// Remove a fact only if it is visible to the agent in this workspace.
+    pub(crate) fn forget_in_workspace(&self, id_or_text: &str, note: Option<String>) -> Result<Option<Fact>> {
+        self.forget_fact(id_or_text, note, Some(&self.workspace.display().to_string()))
+    }
+
+    fn forget_fact(
+        &self,
+        id_or_text: &str,
+        note: Option<String>,
+        workspace: Option<&str>,
+    ) -> Result<Option<Fact>> {
         loop {
             let head = self.store.get_ref(MEMORY_HEAD)?;
             let mut book = match head {
                 Some(id) => MemoryBook::load(&self.store, &id)?,
                 None => MemoryBook::default(),
             };
-            let removed = book.forget(id_or_text);
+            let removed = book
+                .forget(id_or_text)
+                .filter(|fact| workspace.is_none_or(|workspace| fact.scope.applies_in(workspace)));
             if removed.is_none() || self.save_memory(&book, note.clone(), head)? {
                 return Ok(removed);
             }
@@ -1920,7 +1937,13 @@ impl Rook {
     /// Facts that already say close to this one, in the workspace's scope.
     pub fn similar_facts(&self, text: &str) -> Result<Vec<Fact>> {
         let book = self.memory()?;
-        Ok(book.similar_to(text).into_iter().cloned().collect())
+        let workspace = self.workspace.display().to_string();
+        Ok(book
+            .similar_to(text)
+            .into_iter()
+            .filter(|fact| fact.scope.applies_in(&workspace))
+            .cloned()
+            .collect())
     }
 
     /// The object a person named by its first few characters.
