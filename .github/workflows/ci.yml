@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -208,7 +208,7 @@ jobs:
           path: ${{ runner.temp }}/rook-google-tool-schemas.json
           if-no-files-found: error
       - name: macOS process-group lifecycle
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: cargo test --locked -p rook-contain process::tests -- --nocapture
       - run: cargo xtask ci
         timeout-minutes: 45
@@ -234,10 +234,9 @@ jobs:
           cargo build --locked -p rook-core --example compaction-ab
           python3 xtask/probes/compaction-comparison/run.py --binary target/debug/examples/compaction-ab --output "$RUNNER_TEMP/rook-compaction-comparison.json"
 
-      # The Intel slice of macOS has no hosted runner any more, but its SDK is
-      # right here on the Apple-silicon one, so it is at least kept compiling.
+      # Use the SDK on Apple silicon CI to keep the Intel slice compiling too.
       - run: rustup target add x86_64-apple-darwin && cargo check --workspace --target x86_64-apple-darwin
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
 
       # The install scripts are the first thing a stranger runs and the one
       # thing no test here executes: a syntax slip in either would be found by
