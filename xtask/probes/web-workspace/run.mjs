@@ -23,7 +23,9 @@ const binaries=Object.fromEntries(['rook','rookd'].map(name=>{
 }));
 
 const baseline = process.argv.includes('--baseline');
-const root = fs.mkdtempSync(path.resolve('target/web-workspace-'));
+const artifactDir = path.resolve('target');
+fs.mkdirSync(artifactDir, { recursive: true });
+const root = fs.mkdtempSync(path.join(artifactDir, 'web-workspace-'));
 const workspace = path.join(root, 'workspace'), home = path.join(root, 'home');
 for (const name of [workspace, home, path.join(root, 'browser')]) fs.mkdirSync(name);
 fs.writeFileSync(path.join(workspace, 'example.js'), 'export const answer = 41;\n');
