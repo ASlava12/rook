@@ -13,6 +13,10 @@ on:
         description: Revision checked by CI when using the release fallback
         default: ''
         type: string
+      macos_intel:
+        description: Use Intel macOS for CI and cross-build the ARM package if ARM runners are unavailable
+        default: false
+        type: boolean
 
 concurrency:
   group: periodic-release-${{ github.repository }}
@@ -58,6 +62,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_revision: ${{ needs.plan.outputs.source }}
+      macos_intel: ${{ inputs.macos_intel || false }}
 
   tag:
     needs: [plan, ci]
@@ -94,6 +99,7 @@ jobs:
     with:
       source_tag: ${{ needs.plan.outputs.tag }}
       publish_draft: true
+      macos_intel: ${{ inputs.macos_intel || false }}
 
   verify:
     needs: [plan, tag, build]

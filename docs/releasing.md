@@ -17,6 +17,9 @@ the new candidate when `main` has moved. Manual edits to the notes take
 precedence. Existing manual tags stay with the manual release process.
 Run the workflow manually with `dry_run` to check the selected version without
 changing Git or GitHub.
+If hosted macOS ARM runners are unavailable, manual dispatch can set
+`macos_intel=true`. The macOS suite then runs natively on Intel, cross-checks
+ARM against the macOS SDK, and builds both macOS packages on Intel.
 
 A successful push CI run for the current `main` also checks the release cadence.
 After three hours without a publication, it can request a periodic release
