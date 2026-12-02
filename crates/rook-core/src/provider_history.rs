@@ -106,6 +106,12 @@ pub(crate) fn redact_message(message: &mut Message, vault: &Vault) -> Result<boo
     Ok(withheld)
 }
 
+#[derive(Debug)]
+pub(crate) struct RecordedAssistant {
+    pub(crate) seq: u64,
+    pub(crate) state: Option<u64>,
+}
+
 /// Persist before effects. An atomic pair prevents a transcript answer without
 /// its provider state (or a state with an absent visible answer) after a crash.
 pub(crate) fn record(
@@ -114,7 +120,7 @@ pub(crate) fn record(
     response: &Response,
     vault: &Vault,
     route: Option<&crate::model_route::Receipt>,
-) -> Result<Option<u64>> {
+) -> Result<RecordedAssistant> {
     let route =
         route.map(|r| crate::persistence::encode_with_limit(r, crate::model_route::MAX_BYTES)).transpose()?;
     let text = vault.redact(&response.message.content);
@@ -126,19 +132,15 @@ pub(crate) fn record(
     .usage(response.usage.input_tokens, response.usage.output_tokens);
     let has_provider_state = !response.message.reasoning.is_empty();
     if !has_provider_state && response.message.tool_calls.len() < 2 {
-        match route {
-            Some(bytes) => {
-                rook.store.append_event_pair(
-                    session,
-                    visible,
-                    NewEvent::new(EventKind::Note, Kind::Message, &bytes).label(crate::model_route::LABEL),
-                )?;
-            }
-            None => {
-                rook.store.append_event(session, visible)?;
-            }
-        }
-        return Ok(None);
+        let seq = match route {
+            Some(bytes) => rook.store.append_event_pair(
+                session,
+                visible,
+                NewEvent::new(EventKind::Note, Kind::Message, &bytes).label(crate::model_route::LABEL),
+            )?[0],
+            None => rook.store.append_event(session, visible)?,
+        };
+        return Ok(RecordedAssistant { seq, state: None });
     }
     let max = limit(rook)?;
     // Check size before cloning/redacting a potentially large response.
@@ -167,7 +169,7 @@ pub(crate) fn record(
         rook.log(session, EventKind::Note, "provider-state",
             "Signed provider state contained a known secret and was not retained. Resumed reasoning may need to restart.").ok();
     }
-    Ok(Some(seq))
+    Ok(RecordedAssistant { seq, state: Some(seq) })
 }
 
 pub(crate) fn load(rook: &Rook, event: &Event) -> Result<AssistantState> {
@@ -359,7 +361,7 @@ mod tests {
         );
         assert_eq!(rook.store.get_session(session).unwrap().unwrap().next_seq, before);
         rook.config.agent.max_provider_state_bytes = 4096;
-        let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().unwrap();
+        let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().state.unwrap();
         let event = rook.store.events(session, seq, 1).unwrap().remove(0);
         rook.config.agent.max_provider_state_bytes = 1024;
         assert!(
@@ -378,7 +380,7 @@ mod tests {
         response.message.content = "private-access-token".into();
         response.message.tool_calls[0].arguments = json!({"nested":["private-access-token"]});
         response.message.reasoning[0]["thinking"] = json!("private-access-token");
-        let seq = record(&rook, session, &response, &vault, None).unwrap().unwrap();
+        let seq = record(&rook, session, &response, &vault, None).unwrap().state.unwrap();
         let events = rook.store.events(session, seq, 100).unwrap();
         for event in &events {
             assert!(
@@ -399,7 +401,7 @@ mod tests {
         let rook = fixture(root.path());
         let session = rook.start_session("binding").unwrap();
         let response = response();
-        let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().unwrap();
+        let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().state.unwrap();
         begin(&rook, session, Some(seq + 99), "original-id").unwrap();
         let marker = rook.store.events(session, seq + 2, 1).unwrap().remove(0);
         let mut batch = Batch::new(seq, &response.message);
@@ -410,7 +412,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let rook = fixture(root.path());
         let session = rook.start_session("compaction boundary").unwrap();
-        let seq = record(&rook, session, &response(), &Vault::empty(), None).unwrap().unwrap();
+        let seq = record(&rook, session, &response(), &Vault::empty(), None).unwrap().state.unwrap();
         begin(&rook, session, Some(seq), "original-id").unwrap();
         let call = rook.log(session, EventKind::ToolCall, "read_file", "{}").unwrap();
         let result = rook.log(session, EventKind::ToolResult, "read_file", "done").unwrap();
@@ -430,7 +432,7 @@ mod tests {
         let session = rook.start_session("adjacent tool-only responses").unwrap();
         let mut signed = response();
         signed.message.content.clear();
-        let first = record(&rook, session, &signed, &Vault::empty(), None).unwrap().unwrap();
+        let first = record(&rook, session, &signed, &Vault::empty(), None).unwrap().state.unwrap();
         begin(&rook, session, Some(first), "original-id").unwrap();
         rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"one.txt"}"#).unwrap();
         let first_result =
@@ -440,7 +442,7 @@ mod tests {
         unsigned.message.reasoning.clear();
         unsigned.message.tool_calls[0].id = "unsigned-id".into();
         unsigned.message.tool_calls[0].arguments = json!({"path":"two.txt"});
-        assert!(record(&rook, session, &unsigned, &Vault::empty(), None).unwrap().is_none());
+        assert!(record(&rook, session, &unsigned, &Vault::empty(), None).unwrap().state.is_none());
         let second_call =
             rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"two.txt"}"#).unwrap();
         let second_result =
@@ -486,7 +488,7 @@ mod tests {
                 arguments: json!({"path":format!("file-{n}")}),
             })
             .collect();
-        let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().unwrap();
+        let seq = record(&rook, session, &response, &Vault::empty(), None).unwrap().state.unwrap();
         for call in &response.message.tool_calls {
             begin(&rook, session, Some(seq), &call.id).unwrap();
             rook.log(session, EventKind::ToolCall, &call.name, &call.arguments.to_string()).unwrap();

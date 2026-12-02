@@ -2663,7 +2663,7 @@ fn continuing_a_killed_predecessor_releases_its_followups_only_after_completion(
     });
     let resumed = model.next();
     let messages = resumed["messages"].to_string();
-    assert!(messages.contains(rook_core::agent::CARRY_ON));
+    assert!(messages.contains("Continue the unfinished task in this session."));
     assert!(!messages.contains("TASK_one"));
     let state =
         runtime.block_on(get(&client, &format!("{}/api/sessions/{session}/recovery", daemon.address)));

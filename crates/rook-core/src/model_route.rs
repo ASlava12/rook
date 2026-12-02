@@ -855,6 +855,7 @@ mod tests {
         let state =
             crate::provider_history::record(&rook, session, &response, &Vault::empty(), Some(&receipt))
                 .unwrap()
+                .state
                 .unwrap();
         let events = rook.store.events(session, state, 4).unwrap();
         assert_eq!(events.len(), 3);

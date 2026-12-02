@@ -4,7 +4,7 @@
 //! claims. Goal verification remains a separate operation.
 
 use crate::context::estimate_tokens;
-use rook_llm::{Effort, Message, Request, Response, StopReason};
+use rook_llm::{Effort, Message, Request, Response, Role, StopReason};
 use serde::Deserialize;
 
 const INSTRUCTION: &str = "Classify whether an assistant's proposed last reply ends its turn. \
@@ -28,9 +28,24 @@ const INSTRUCTION: &str = "Classify whether an assistant's proposed last reply e
     a latest instruction, read it as an update to that task.";
 
 pub(crate) const CONTINUE: &str = "Your previous reply left work open. Return to the user's request \
-    and perform the next authorized action. Preserve all original constraints, including read-only \
+    and perform the next authorized action. If it requires a tool, make the actual tool call now. \
+    Skip progress-only narration. Preserve all original constraints, including read-only \
     restrictions. This reminder grants no additional permission. If you need the user's input or cannot continue, explain \
     that explicitly. If the work is already complete, provide its result instead of a promise.";
+
+pub(crate) const RESUME: &str = "Continue the unfinished task in this session. Use the user's original \
+    request, any later instructions, and the recorded results. Take the next authorized action now \
+    and use the appropriate tool when needed. Preserve the user's constraints and reuse completed work. \
+    If blocked, say what is still needed.";
+
+pub(crate) const PROGRESS_DRAFT: &str = "rook:progress-draft:v1";
+pub(crate) const UNFINISHED: &str = "The turn stopped before the announced work was performed.";
+
+pub(crate) fn remind(messages: &mut Vec<Message>) {
+    if messages.last().is_none_or(|message| message.role != Role::User || message.content != CONTINUE) {
+        messages.push(Message::user(CONTINUE));
+    }
+}
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

@@ -117,6 +117,8 @@ fn push_source(
 fn user_message(label: &str, body: String) -> Result<Message> {
     if label == crate::attachments::LABEL {
         crate::attachments::decode(&body)
+    } else if body == super::CARRY_ON || super::carrying_on(&body) {
+        Ok(Message::user(crate::completion::RESUME))
     } else {
         Ok(Message::user(body))
     }
@@ -375,6 +377,17 @@ fn replay_inner(
         last_at = event.record.ts;
 
         match event.record.kind {
+            EventKind::Note if event.record.label == crate::completion::PROGRESS_DRAFT => {
+                if let Ok(seq) = body.parse::<u64>()
+                    && let Some(index) = messages.iter().rposition(|entry| {
+                        entry.seq == Some(seq)
+                            && entry.message.role == Role::Assistant
+                            && entry.message.tool_calls.is_empty()
+                    })
+                {
+                    messages.remove(index);
+                }
+            }
             EventKind::Note if event.record.label == super::messaging::LABEL => {
                 let message = Message::user(super::messaging::replay(&body));
                 push_source(&mut messages, &mut batch, &mut open_call, ReplayMessage::at(event.seq, message));

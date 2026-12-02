@@ -228,6 +228,7 @@ pub fn carrying_on(typed: &str) -> bool {
     matches!(typed.trim(), "/continue" | "/go on" | "/carry on")
 }
 
+// Keep this value stable for resumed chat submission receipts. History renders the current guidance.
 pub const CARRY_ON: &str = "The previous turn stopped at a limit rather than because the work was \
     done. Everything it read, ran and changed is above, in this same session. Carry on from where \
     it stopped: do not start again, and do not redo what has already been done. If you are stopped \
@@ -245,7 +246,7 @@ pub fn why_it_stopped(stopped: &str) -> Option<String> {
         "budget" => carry_on("the spend limit", "`[agent] max_turn_tokens`"),
         "time" => carry_on("the time limit", "`[agent] max_turn_secs`"),
         "incomplete" => {
-            "the model kept promising further work without performing it; `/continue` resumes the task".into()
+            "the model stopped before completing the next action; `/continue` resumes the task".into()
         }
         "completion_unchecked" => {
             "could not determine whether the model finished; `/continue` resumes the task".into()
@@ -1404,6 +1405,7 @@ impl<'a> AgentLoop<'a> {
                 latest_user_instruction = Some(instruction);
                 checked_goal = false;
                 open_goal_check = None;
+                completion_retries = 0;
                 outcome.reply.clear();
             }
             self.hear_agents(&mut messages)?;
@@ -1458,6 +1460,9 @@ impl<'a> AgentLoop<'a> {
                 worth_compacting |= self.refresh_live_budget().await;
             }
             needs_live_window_refresh = false;
+            if completion_retries > 0 {
+                crate::completion::remind(&mut messages);
+            }
             // Prompted tools wrap calls and observations as JSON. Measure the
             // finished messages and reuse them unless the history changes.
             let request = prepare_request(Cow::Borrowed(&messages), native_tools);
@@ -1493,6 +1498,9 @@ impl<'a> AgentLoop<'a> {
                 // recalled — vanished at the first compaction. It also made the
                 // guard below believe the summary had shrunk something.
                 (messages, source_manifest) = self.request_messages(prompt)?;
+                if completion_retries > 0 {
+                    crate::completion::remind(&mut messages);
+                }
                 input_overhead = 0;
                 prepared = None;
                 // Said once, when it stops being incidental. Each compaction is
@@ -1885,7 +1893,7 @@ impl<'a> AgentLoop<'a> {
             route.usage_reported = route_usage_reported;
             route.elapsed_ms = route_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             route.price(&self.rook.config);
-            let assistant_state = match crate::provider_history::record(
+            let recorded = match crate::provider_history::record(
                 self.rook,
                 self.session,
                 &response,
@@ -2046,6 +2054,7 @@ impl<'a> AgentLoop<'a> {
                     if !cut
                         && response.stop_reason.allows_tool_calls()
                         && did_something
+                        && completion_retries == 0
                         && response.message.content.trim().is_empty()
                         && !asked_to_say
                     {
@@ -2093,9 +2102,19 @@ impl<'a> AgentLoop<'a> {
                                 latest_user_instruction = Some(instruction);
                                 checked_goal = false;
                                 open_goal_check = None;
+                                completion_retries = 0;
                                 outcome.reply.clear();
                             }
                             continue;
+                        }
+                        let progress_only = matches!(decision, Ok(crate::completion::Action::Continue));
+                        if progress_only {
+                            self.rook.log(
+                                self.session,
+                                EventKind::Note,
+                                crate::completion::PROGRESS_DRAFT,
+                                &recorded.seq.to_string(),
+                            )?;
                         }
                         match decision {
                             Ok(crate::completion::Action::Finish) => {}
@@ -2107,14 +2126,9 @@ impl<'a> AgentLoop<'a> {
                                     "completion",
                                     crate::completion::CONTINUE,
                                 )?;
-                                // The draft is already recorded. With no tool work,
-                                // retry from the request without reinforcing an off-topic plan.
-                                if did_something {
-                                    messages.push(carried.clone());
-                                } else {
-                                    outcome.reply.clear();
-                                }
-                                messages.push(Message::user(crate::completion::CONTINUE));
+                                // Keep completed tool exchanges in context. Replaying a progress
+                                // draft and its reasoning steers the retry toward another promise.
+                                outcome.reply.clear();
                                 continue;
                             }
                             decision => {
@@ -2141,12 +2155,15 @@ impl<'a> AgentLoop<'a> {
                                 };
                                 outcome.stopped = stopped.into();
                                 self.rook.log(self.session, EventKind::Note, stopped, &note)?;
+                                if progress_only {
+                                    outcome.reply.clone_from(&note);
+                                }
                                 self.report(Reported::Open(note));
                                 if let Some(rejection) = open_goal_check {
                                     rejection.explain(&mut outcome);
                                     return Ok((outcome, true));
                                 }
-                                return Ok((outcome, false));
+                                return Ok((outcome, progress_only));
                             }
                         }
                     }
@@ -2190,6 +2207,7 @@ impl<'a> AgentLoop<'a> {
                                 latest_user_instruction = Some(instruction);
                                 checked_goal = false;
                                 open_goal_check = None;
+                                completion_retries = 0;
                                 outcome.reply.clear();
                                 needs_live_window_refresh = true;
                                 continue;
@@ -2277,6 +2295,14 @@ impl<'a> AgentLoop<'a> {
                         rejection.explain(&mut outcome);
                         return Ok((outcome, true));
                     }
+                    let unfinished_progress = completion_retries > 0
+                        && (cut || !finished(&outcome.stopped) || response.message.content.trim().is_empty());
+                    if unfinished_progress && finished(&outcome.stopped) {
+                        outcome.stopped = "incomplete".into();
+                        outcome.reply = crate::completion::UNFINISHED.into();
+                        self.rook.log(self.session, EventKind::Note, "incomplete", &outcome.reply)?;
+                        self.report(Reported::Open(outcome.reply.clone()));
+                    }
                     // A turn that said nothing at any step ends in silence every
                     // front end renders as a hang. Set here rather than logged:
                     // the transcript records what the model said, and it said
@@ -2287,13 +2313,14 @@ impl<'a> AgentLoop<'a> {
                             outcome.stopped
                         );
                     }
-                    return Ok((outcome, incomplete_call.is_some()));
+                    return Ok((outcome, incomplete_call.is_some() || unfinished_progress));
                 }
                 messages.push(carried.clone());
                 if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
                     latest_user_instruction = Some(instruction);
                     checked_goal = false;
                     open_goal_check = None;
+                    completion_retries = 0;
                     outcome.reply.clear();
                 }
                 continue;
@@ -2319,7 +2346,7 @@ impl<'a> AgentLoop<'a> {
                 // third is refused and pointed at the answer it has. Same
                 // result is the test, so a command run again after an edit is
                 // not caught by it.
-                crate::provider_history::begin(self.rook, self.session, assistant_state, &call.id)?;
+                crate::provider_history::begin(self.rook, self.session, recorded.state, &call.id)?;
                 let mut timing = crate::diagnostics::Timer::start(
                     self.rook,
                     self.session,
@@ -2476,6 +2503,10 @@ impl<'a> AgentLoop<'a> {
         if let Some(rejection) = open_goal_check {
             rejection.explain(&mut outcome);
         }
+        let progress_draft_pending = completion_retries > 0;
+        if progress_draft_pending && !goal_check_pending {
+            outcome.reply = crate::completion::UNFINISHED.into();
+        }
         // A turn that ran out of steps with a call as its last word has done
         // work nobody was told about. One more call, with nothing to reach
         // for, so the turn ends on what it found rather than on the limit —
@@ -2485,6 +2516,7 @@ impl<'a> AgentLoop<'a> {
         // answer, first let me check" — which is an announcement and not an
         // answer, and it is what the person would otherwise be handed.
         if !goal_check_pending
+            && !progress_draft_pending
             && !self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire)
             && !matches!(outcome.stopped.as_str(), "work_paused" | "work_deferred" | "work_blocked")
             && (stuck || outcome.reply.trim().is_empty())
@@ -2589,7 +2621,7 @@ impl<'a> AgentLoop<'a> {
             outcome.reply =
                 format!("(the model ended the turn without saying anything — {})", outcome.stopped);
         }
-        Ok((outcome, goal_check_pending))
+        Ok((outcome, goal_check_pending || progress_draft_pending))
     }
 
     /// Skip every prompt: run whatever the deny list does not forbid.

@@ -4788,7 +4788,8 @@ impl App {
         // `/continue` is a prompt rather than a command: what it does is start
         // a turn, in the session already open, with a fresh allowance. A limit
         // is not a verdict on the task and the work is still in the session.
-        let prompt = match rook_core::agent::carrying_on(&prompt) {
+        let resume = rook_core::agent::carrying_on(&prompt);
+        let prompt = match resume {
             true => rook_core::agent::CARRY_ON.to_string(),
             false => prompt,
         };
@@ -4796,7 +4797,7 @@ impl App {
             self.chat.push("you", &prompt);
             return self.command(command);
         }
-        self.chat.push("you", &prompt);
+        self.chat.push("you", if resume { "/continue" } else { &prompt });
         self.chat.began();
         self.chat.scroll = 0;
 

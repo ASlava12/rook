@@ -10280,13 +10280,11 @@ async fn a_progress_only_end_turn_continues_and_writes_the_requested_report() {
     assert!(checks[0].messages.last().unwrap().content.contains(promise));
     assert!(checks.iter().all(|r| r.tools.is_empty()));
     let seen = provider.work.seen.lock().unwrap();
-    assert!(seen[2].messages.last().unwrap().content.contains("read-only restrictions"));
-    assert!(
-        seen[2]
-            .messages
-            .iter()
-            .any(|message| message.role == Role::Assistant && message.content.contains(promise))
-    );
+    let reminder = &seen[2].messages.last().unwrap().content;
+    assert!(reminder.contains("make the actual tool call now"));
+    assert!(reminder.contains("read-only restrictions"));
+    assert!(seen[2].messages.iter().any(|message| message.role == Role::Tool));
+    assert!(seen[2].messages.iter().all(|message| !message.content.contains(promise)));
 }
 
 #[tokio::test]
@@ -10323,19 +10321,50 @@ async fn a_continuation_without_tool_work_returns_to_the_users_actual_request() 
 
 #[tokio::test]
 async fn repeated_promises_stop_explicitly_instead_of_claiming_completion() {
-    let f = fixture();
-    let session = f.rook.start_session("promises").unwrap();
-    let provider = Arc::new(CompletionProvider::new(
-        vec![reply("Сейчас продолжу проверку."); 3],
-        vec![reply(r#"{"action":"continue"}"#); 3],
-    ));
-    let outcome = AgentLoop::new(&f.rook, provider.clone(), session).run("Проверь код").await.unwrap();
-    assert_eq!(outcome.stopped, "incomplete");
-    assert_eq!(outcome.steps, 3);
-    assert_eq!(provider.checks.lock().unwrap().len(), 3);
-    assert!(!outcome.open_questions.is_empty());
-    assert!(rook_core::agent::why_it_stopped(&outcome.stopped).unwrap().contains("/continue"));
-    assert!(f.rook.transcript(session, 0, 100, 4096).unwrap().iter().any(|e| e.label == "incomplete"));
+    const TASK: &str = "Проверь код и подготовь отчёт.";
+    const PROMISE: &str = "Записываю готовый отчёт.";
+    for (steps, stopped, silent) in
+        [(1, "max_steps", false), (3, "incomplete", false), (2, "incomplete", true)]
+    {
+        let f = fixture();
+        let session = f.rook.start_session("promises").unwrap();
+        let output = f.workspace.path().join("report.txt");
+        std::fs::write(&output, "existing report\n").unwrap();
+        let count = steps as usize;
+        let mut replies = vec![reply(PROMISE); count];
+        let checks = if silent {
+            replies[1] = reply("");
+            1
+        } else {
+            count
+        };
+        let provider =
+            Arc::new(CompletionProvider::new(replies, vec![reply(r#"{"action":"continue"}"#); checks]));
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.allow_everything_not_denied();
+        agent.max_steps = steps;
+        agent.options = rook_proto::TurnOptions { output: Some("report.txt".into()), ..Default::default() };
+        let outcome = agent.run(TASK).await.unwrap();
+        assert_eq!(outcome.stopped, stopped);
+        assert_eq!(outcome.steps, steps);
+        assert_eq!(provider.checks.lock().unwrap().len(), checks);
+        assert!(!outcome.reply.contains(PROMISE));
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "existing report\n");
+        assert!(rook_core::agent::why_it_stopped(&outcome.stopped).unwrap().contains("/continue"));
+        assert!(f.rook.transcript(session, 0, 100, 4096).unwrap().iter().any(|entry| entry.body == PROMISE));
+        for request in provider.work.seen.lock().unwrap().iter().skip(1) {
+            let reminder = &request.messages.last().unwrap().content;
+            assert_eq!(reminder.matches("make the actual tool call now").count(), 1);
+        }
+
+        let resumed = Arc::new(ScriptedProvider::new(vec![reply("Found one missing check.")]));
+        AgentLoop::new(&f.rook, resumed.clone(), session).run(rook_core::agent::CARRY_ON).await.unwrap();
+        let requests = resumed.seen.lock().unwrap();
+        let messages = &requests[0].messages;
+        assert!(messages.iter().any(|message| message.content.contains(TASK)));
+        assert!(messages.iter().all(|message| !message.content.contains(PROMISE)));
+        assert!(messages.iter().any(|message| message.content.contains("Continue the unfinished task")));
+    }
 }
 
 #[tokio::test]
