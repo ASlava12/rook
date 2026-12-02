@@ -5146,6 +5146,10 @@ async fn default_requests_keep_the_delegate_command_and_edit_requirements() {
         && message.content.contains("Follow the method the user explicitly requests")));
     let edit = tools.iter().find(|tool| tool.name == "edit_file").unwrap();
     assert!(edit.description.contains("edits[{old,new}]"), "{}", edit.description);
+    let write = tools.iter().find(|tool| tool.name == "write_file").unwrap();
+    assert!(write.description.contains("whole file"));
+    assert!(requests[0].messages.iter().any(|message| message.role == Role::System
+        && message.content.contains("Use `edit_file` for targeted file changes")));
 }
 
 /// Every disclosure flag must change what goes on the wire. `lazy_tools` and
@@ -9170,6 +9174,45 @@ async fn the_goal_checker_gets_the_exact_answer_to_compare_with_the_file() {
     assert!(instruction.contains("Compare the proposed reply directly with the evidence"));
     assert!(instruction.contains("use the checked turn's records to establish that it ran"));
     assert!(requests[4].messages.last().unwrap().content.contains("the proposed reply says 1443"));
+}
+
+#[tokio::test]
+async fn the_goal_checker_sees_lines_removed_by_a_full_file_write() {
+    let f = fixture();
+    let session = f.rook.start_session("review a narrow edit").unwrap();
+    std::fs::write(
+        f.workspace.path().join("config.rs"),
+        "const PORT: u16 = 8443;\nconst HOST: &str = \"::1\";\n",
+    )
+    .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("read_file", serde_json::json!({"path":"config.rs"})),
+        call("write_file", serde_json::json!({"path":"config.rs","content":"const PORT: u16 = 9000;\n"})),
+        reply("Changed the port to 9000."),
+        reply("VERDICT: unproven"),
+    ]));
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    agent.run("Change the port to 9000. Leave all other settings unchanged.").await.unwrap();
+
+    let requests = seen.lock().unwrap();
+    let review = &requests[3].messages.last().unwrap().content;
+    let evidence = review
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| record["rook_source"]["kind"] == "transcript")
+        .expect("the checker receives recorded evidence");
+    let span = evidence["rook_source"]["content"].as_str().unwrap();
+    let write = span
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|entry| entry["event"] == "tool-result write_file")
+        .expect("the checker receives the completed write receipt");
+    let content = write["content"].as_str().unwrap();
+    assert!(content.contains("Saved tool-reported file changes"));
+    assert!(content.contains("-const HOST: &str = \"::1\";"), "{content}");
+    assert!(content.contains("+const PORT: u16 = 9000;"), "{content}");
 }
 
 #[tokio::test]

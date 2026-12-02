@@ -285,7 +285,7 @@ impl Tool for WriteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_file".into(),
-            description: "Create or overwrite a file with the given contents.".into(),
+            description: "Create or replace a whole file. For targeted changes use `edit_file`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

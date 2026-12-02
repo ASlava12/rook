@@ -7,6 +7,7 @@ const KEEP_ENTRIES: usize = 128;
 const METADATA_BYTES: usize = 16 * 1024;
 const SESSION_BYTES: usize = 64 * 1024;
 const BODY_BYTES: usize = 2000;
+const CHANGE_LOOKUPS: usize = 4;
 // Range reads verify the entire object, even when retaining only head/tail.
 const PAYLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -20,6 +21,7 @@ pub(super) struct Excerpt {
     body_bytes: usize,
     partial_payloads: usize,
     companion_reads: usize,
+    change_lookups: usize,
     issues: Vec<String>,
 }
 
@@ -35,6 +37,7 @@ impl Excerpt {
             body_bytes: 0,
             partial_payloads: 0,
             companion_reads: 0,
+            change_lookups: 0,
             issues: Vec::new(),
         }
     }
@@ -55,6 +58,7 @@ impl Excerpt {
             "entry_limit":KEEP_ENTRIES, "body_reads":self.body_reads,
             "body_bytes":self.body_bytes, "body_byte_limit":KEEP_ENTRIES * BODY_BYTES,
             "partial_payloads":self.partial_payloads, "companion_reads":self.companion_reads,
+            "change_lookups":self.change_lookups, "change_lookup_limit":CHANGE_LOOKUPS,
             "payload_raw_byte_limit":PAYLOAD_BYTES, "payload_stored_byte_limit":PAYLOAD_BYTES,
             "issues":self.issues
         });
@@ -169,6 +173,31 @@ fn read_at(rook: &Rook, session: u128, floor: u64, through: u64) -> Excerpt {
                 }
             }
         };
+        let preview_room = BODY_BYTES.saturating_sub(body.len()).saturating_sub(64);
+        if admitted
+            && event.record.kind == EventKind::ToolResult
+            && matches!(event.record.label.as_str(), "write_file" | "edit_file")
+            && out.change_lookups < CHANGE_LOOKUPS
+            && preview_room >= 256
+        {
+            out.change_lookups += 1;
+            out.companion_reads += 1;
+            let preview =
+                crate::tool_changes::companion_bounded(rook, &event, METADATA_BYTES).and_then(|note| {
+                    note.filter(|note| note.seq >= floor)
+                        .map(|note| crate::transcript::body(rook, &note, preview_room))
+                        .transpose()
+                });
+            match preview {
+                Ok(Some((preview, shortened))) => {
+                    body.push_str("\n\n");
+                    body.push_str(&preview);
+                    cut |= shortened;
+                }
+                Ok(None) => {}
+                Err(error) => out.issue(format!("Saved file change unavailable at #{}: {error}", event.seq)),
+            }
+        }
         if body.len() > BODY_BYTES {
             // Keep the end of a tool answer too: it commonly carries its
             // outcome. Reserve room for window_bytes' omission marker.
@@ -204,8 +233,8 @@ fn read_at(rook: &Rook, session: u128, floor: u64, through: u64) -> Excerpt {
             };
         out.body_bytes += body.len();
         out.partial_payloads += usize::from(cut);
-        // The checker renderer uses text and image attribution, not the UI's
-        // measurement/change/detail companions. Do not load those companions.
+        // The checker renderer uses text and image attribution. File previews
+        // above are embedded in their result text, within the same body bound.
         out.entries.push(TranscriptEntry {
             internal: event.record.kind == EventKind::Note
                 && !super::note_is_for_a_person(&event.record.label),
@@ -282,6 +311,35 @@ mod tests {
         let excerpt = read_at(&rook, session, first, mail + 1);
         assert_eq!(excerpt.entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [first, mail]);
         assert!(excerpt.entries[1].body.contains("observed result"));
+    }
+
+    #[test]
+    fn file_change_previews_use_the_newest_bounded_result_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let rook = engine(root.path());
+        let session = rook.start_session("owned").unwrap();
+        let floor = rook.log(session, EventKind::UserMessage, "", "check the changes").unwrap();
+        for index in 0..CHANGE_LOOKUPS + 2 {
+            let mut result = format!("overwrote file-{index}");
+            let note = format!("Saved tool-reported file changes\n-previous-{index}\n+replacement-{index}");
+            crate::tool_images::record_with_changes(
+                &rook,
+                session,
+                "write_file",
+                &mut result,
+                &[],
+                Some(&note),
+            )
+            .unwrap();
+        }
+        let excerpt = read(&rook, session, floor);
+        assert_eq!(excerpt.change_lookups, CHANGE_LOOKUPS);
+        assert_eq!(excerpt.companion_reads, CHANGE_LOOKUPS);
+        assert!(excerpt.issues.is_empty());
+        for (index, entry) in excerpt.entries.iter().skip(1).enumerate() {
+            assert_eq!(entry.body.contains(&format!("-previous-{index}")), index >= 2);
+            assert!(entry.body.len() <= BODY_BYTES);
+        }
     }
 
     #[test]

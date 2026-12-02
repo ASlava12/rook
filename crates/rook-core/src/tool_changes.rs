@@ -54,19 +54,29 @@ pub(crate) fn source(rook: &Rook, result: &Event) -> Result<Option<u64>> {
 }
 
 pub(crate) fn source_bounded(rook: &Rook, result: &Event, metadata_bytes: usize) -> Result<Option<u64>> {
+    Ok(companion_bounded(rook, result, metadata_bytes)?.map(|note| note.seq))
+}
+
+pub(crate) fn companion_bounded(rook: &Rook, result: &Event, metadata_bytes: usize) -> Result<Option<Event>> {
     if result.record.kind != EventKind::ToolResult {
         return Ok(None);
     }
     let Some(previous) = result.seq.checked_sub(1) else { return Ok(None) };
-    let Some(mut note) =
-        rook.store.events_bounded(result.session, previous, 1, metadata_bytes)?.into_iter().next()
+    let Some(mut note) = rook
+        .store
+        .events_bounded(result.session, previous, 1, metadata_bytes)?
+        .into_iter()
+        .find(|note| note.seq == previous)
     else {
         return Ok(None);
     };
     if note.record.kind == EventKind::Note && note.record.label == crate::tool_images::LABEL {
         let Some(previous) = previous.checked_sub(1) else { return Ok(None) };
-        let Some(before) =
-            rook.store.events_bounded(result.session, previous, 1, metadata_bytes)?.into_iter().next()
+        let Some(before) = rook
+            .store
+            .events_bounded(result.session, previous, 1, metadata_bytes)?
+            .into_iter()
+            .find(|note| note.seq == previous)
         else {
             return Ok(None);
         };
@@ -75,12 +85,12 @@ pub(crate) fn source_bounded(rook: &Rook, result: &Event, metadata_bytes: usize)
     if note.record.kind != EventKind::Note || note.record.label != LABEL {
         return Ok(None);
     }
-    let size = rook.store.stat_object(&note.record.body)?.map(|m| m.size_raw).unwrap_or(0);
-    if size > MAX_BYTES as u64 {
+    let Some(size) = rook.store.stat_object(&note.record.body)? else { return Ok(None) };
+    if size.size_raw > MAX_BYTES as u64 || size.size_stored > MAX_BYTES as u64 {
         return Ok(None);
     }
     let prefix = rook.store.get_range(&note.record.body, 0, HEADING.len())?;
-    Ok((prefix == HEADING.as_bytes()).then_some(note.seq))
+    Ok((prefix == HEADING.as_bytes()).then_some(note))
 }
 
 #[cfg(test)]
