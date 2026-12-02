@@ -2442,6 +2442,50 @@ async fn unsuccessful_memory_actions_are_recorded_as_tool_failures() {
 }
 
 #[tokio::test]
+async fn remember_does_not_promote_unsupported_scopes_to_durable_memory() {
+    let f = fixture();
+    let session = f.rook.start_session("memory scopes").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call(
+            "remember",
+            serde_json::json!({"text": "temporary error details", "scope": "session", "pinned": true}),
+        ),
+        call("remember", serde_json::json!({"text": "draft incident note", "scope": false})),
+        call("remember", serde_json::json!({"text": "releases use staging", "scope": "project"})),
+        call("remember", serde_json::json!({"text": "prefer short reports", "scope": "global"})),
+        call("remember", serde_json::json!({"text": "tests run on Linux", "scope": null})),
+        reply("noted"),
+    ]));
+
+    let mut results = Vec::new();
+    let outcome = AgentLoop::new(&f.rook, provider, session)
+        .run_with("Keep the lasting facts.", |progress| {
+            if let rook_core::agent::Progress::ToolDone { name: "remember", failed, result_seq: Some(seq) } =
+                progress
+            {
+                results.push((failed, f.rook.transcript_entry(session, seq, 0).unwrap().entry.body));
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.facts_learned, ["releases use staging", "prefer short reports", "tests run on Linux"]);
+    assert_eq!(
+        results.iter().map(|(failed, _)| *failed).collect::<Vec<_>>(),
+        [true, true, false, false, false]
+    );
+    for (_, text) in &results[..2] {
+        assert!(text.contains("scope must be") && text.contains("No fact was saved"), "{text}");
+    }
+    let memory = f.rook.memory().unwrap();
+    assert_eq!(memory.facts.len(), 3);
+    assert!(matches!(memory.facts[0].scope, rook_core::Scope::Project(_)));
+    assert_eq!(memory.facts[1].scope, rook_core::Scope::Global);
+    assert_eq!(memory.facts[2].scope, memory.facts[0].scope);
+    assert_eq!(f.rook.memory_history().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn agent_memory_tools_respect_project_scope() {
     let f = fixture();
     let foreign_workspace = tempfile::tempdir().unwrap();

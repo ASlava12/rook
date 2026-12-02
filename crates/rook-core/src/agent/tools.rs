@@ -950,9 +950,17 @@ impl<'a> AgentLoop<'a> {
                 let text = string("text")
                     .filter(|text| !text.trim().is_empty())
                     .ok_or_else(|| CoreError::Other("remember needs non-empty text".into()))?;
-                let scope = match string("scope") {
-                    Some("global") => crate::memory::Scope::Global,
-                    _ => crate::memory::Scope::Project(self.rook.workspace.display().to_string()),
+                let scope = match args.get("scope") {
+                    Some(value) if value == "global" => crate::memory::Scope::Global,
+                    scope if scope.is_none_or(|value| value.is_null() || value == "project") => {
+                        crate::memory::Scope::Project(self.rook.workspace.display().to_string())
+                    }
+                    _ => {
+                        return Err(CoreError::Other(
+                            "remember scope must be \"project\" or \"global\". Keep session-only notes in the conversation. No fact was saved."
+                                .into(),
+                        ));
+                    }
                 };
                 let tags = args
                     .get("tags")
