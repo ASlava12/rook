@@ -32,6 +32,7 @@ matrix = {f'matrix-{name}-{operation}': (read, write, operation)
 tool_text = {}
 terminal_cases = {'null-terminal', 'null-create', 'missing-create', 'unknown-exit', 'wait-exit',
                   'missing-output', 'malformed-output', 'missing-truncated', 'invalid-exit', 'signal-exit', 'large-exit', 'invalid-release'}
+expected_turn_requests = ['main', 'main', 'classifier', 'verifier']
 ambiguous = dict.fromkeys(['missing-write', 'error-write', 'invalid-write'], 'write_file')
 ambiguous.update(dict.fromkeys(['null-create', 'missing-create', 'unknown-exit', 'missing-output',
                                 'malformed-output', 'missing-truncated', 'invalid-exit'], 'run_command'))
@@ -334,7 +335,7 @@ try:
                 and all(case['buffer'] == 'owned editor update\n' for name, case in cases.items() if name.endswith('-write') and name not in matrix)
                 and all('fs/write_text_file' in case['methods'] for name, case in cases.items() if name.endswith('-write') and name not in matrix),
             'bounded_local_provider_requests': not errors and all(
-                value == ['main', 'main', 'verifier', 'classifier'] if not name.endswith('-retry')
+                value == expected_turn_requests if not name.endswith('-retry')
                 else len(value) <= 4 and (not value or value[0] == 'main')
                 for name, value in request_kinds.items()),
         } if not args.capabilities_only else {}
@@ -352,7 +353,7 @@ try:
             (method != 'fs/read_text_file' or matrix[name][0]) and (method != 'fs/write_text_file' or matrix[name][1])
             for name, case in cases.items() if name in matrix for method in case['methods'])
         checks['capability_matrix_exact_requests'] = not errors and all(
-            request_kinds[name] == ['main', 'main', 'verifier', 'classifier'] for name in matrix)
+            request_kinds[name] == expected_turn_requests for name in matrix)
 finally:
     server.shutdown()
     server.server_close()

@@ -9,8 +9,8 @@ python3 xtask/probes/acp-null/run.py --bin-dir /path/to/package/bin \
 ```
 
 Twenty-six isolated CLI/editor exchanges use local scripted model replies. Each
-performs exactly two main requests, one verifier reporting `unproven`, and one
-completion classifier; these replies do not certify task quality. The editor
+performs exactly two main requests, one completion classifier, and then one
+verifier reporting `unproven`. These replies do not certify task quality. The editor
 uses its own buffers and fake terminal responses. No terminal command or real
 model runs. Capability cases without editor write support change only their owned
 disk fixtures; other cases preserve disk contents. The installed daemon is not
