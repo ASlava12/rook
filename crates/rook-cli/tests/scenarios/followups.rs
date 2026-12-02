@@ -2749,6 +2749,26 @@ fn a_followup_promoted_to_a_goal_keeps_its_observer_and_uses_the_new_goals_optio
         read,
         reply("Read evidence.txt.\nVERDICT: holds"),
     ]);
+    let assert_review = |request: Value, goal: &str, answer: &str| {
+        let sources = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .flat_map(str::lines)
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>();
+        let content = |kind: &str| {
+            sources
+                .iter()
+                .map(|record| &record["rook_source"])
+                .find(|source| source["kind"] == kind && source["authority"] == "data")
+                .and_then(|source| source["content"].as_str())
+        };
+        assert_eq!(content("user_goal").and_then(|text| text.lines().next()), Some(goal));
+        assert_eq!(content("proposed_reply"), Some(answer));
+    };
     rook.write_config(&config(&model.url, "initial", "ask", rook.workspace.path()));
     let session = {
         let store = rook_store::Store::open(rook.home.path().join("store")).unwrap();
@@ -2793,7 +2813,7 @@ fn a_followup_promoted_to_a_goal_keeps_its_observer_and_uses_the_new_goals_optio
         format!("goal.{}", first_goal["generation"].as_str().unwrap())
     );
     model.release.store(1, Ordering::SeqCst);
-    assert!(model.next()["messages"].to_string().contains("The claim:"));
+    assert_review(model.next(), "FIRST_GOAL", "first goal finished");
     assert!(
         runtime.block_on(get(&client, &format!("{queue}/session.one")))["receipt"]["applied_at"].is_null()
     );
@@ -2832,7 +2852,7 @@ fn a_followup_promoted_to_a_goal_keeps_its_observer_and_uses_the_new_goals_optio
         "the new generation must use its own options: {new_work}"
     );
     model.release.store(6, Ordering::SeqCst);
-    assert!(model.next()["messages"].to_string().contains("The claim:"));
+    assert_review(model.next(), "SECOND_GOAL", "new goal finished");
     model.release.store(7, Ordering::SeqCst);
     let checked = model.next();
     assert!(
