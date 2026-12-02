@@ -2043,94 +2043,6 @@ impl<'a> AgentLoop<'a> {
                         messages.push(Message::user(SAY_IT));
                         continue;
                     }
-                    // Autonomy is a task and its boundaries, and this is the
-                    // boundary being held: before the turn ends, a checker asks
-                    // whether the goal is met and whether anything forbidden was
-                    // done. Once per user instruction, and only for a turn that did something.
-                    // The front end's turn only: a checker checking itself
-                    // against the claim it was handed, or a sub-task checked
-                    // against its errand, is a checker per step at every depth.
-                    if !cut
-                        && response.stop_reason.allows_tool_calls()
-                        && self.policy.stance() == Stance::Autonomous
-                        && self.managed_work.is_none()
-                        && self.depth == 0
-                        && !self.checking
-                        && !checked_goal
-                        && did_something
-                    {
-                        checked_goal = true;
-                        // Autonomy is a task and its boundaries; with no goal
-                        // set for the session, the task is what this turn was
-                        // asked. Without that, `rook run` at autonomous checked
-                        // nothing, which is the stance with nobody else to.
-                        let goal = self.rook.goal(self.session).ok().flatten();
-                        let review = checks::GoalReview {
-                            goal: goal.as_deref().unwrap_or(prompt),
-                            turn: goal.as_ref().map(|_| prompt),
-                            latest: latest_user_instruction.as_deref(),
-                            reply: Some(&response.message.content),
-                        };
-                        let (report, verdict) = self.goal_check(review, &mut outcome, &mut on_progress).await;
-                        let said = self.incoming()?;
-                        if !said.is_empty() {
-                            messages.push(carried.clone());
-                            if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
-                                self.rook
-                                    .log(self.session, EventKind::Note, "goal check superseded", &report)
-                                    .ok();
-                                latest_user_instruction = Some(instruction);
-                                checked_goal = false;
-                                open_goal_check = None;
-                                outcome.reply.clear();
-                                needs_live_window_refresh = true;
-                                continue;
-                            }
-                            messages.pop();
-                        }
-                        self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
-                        match verdict {
-                            Some("fails") => {
-                                // "Put it right" was the whole of this, and it
-                                // presumes the goal is a state the workspace
-                                // can be put into. Asked to *check* a claim, a
-                                // turn reported truthfully that the claim was
-                                // false, was told the check failed and to put
-                                // it right, and edited the very function it had
-                                // been asked to judge — writing in its own
-                                // reasoning that the instruction had changed
-                                // and it would follow the newer one. Two models
-                                // did it, the larger one with its eyes open.
-                                // A checker is a second opinion and not an
-                                // order, so disagreeing with it is a move the
-                                // turn is allowed to have.
-                                let told = format!(
-                                    "Checked against the goal before finishing, and the check \
-                                     fails:\n\n{}\n\nContinue the user's task and give your own \
-                                     answer. Address any supported discrepancy or explain why the \
-                                     check is mistaken. For a requested finding, preserve the \
-                                     subject you were asked to check.",
-                                    crate::sources::data("checker_report", "goal verification", &report)
-                                );
-                                open_goal_check = Some(checks::GoalRejection {
-                                    draft: Some(rook_store::ObjectId::of(
-                                        response.message.content.trim().as_bytes(),
-                                    )),
-                                    report,
-                                });
-                                messages.push(carried.clone());
-                                messages.push(Message::user(&told));
-                                needs_live_window_refresh = true;
-                                continue;
-                            }
-                            Some("holds") => {}
-                            // Not a pass and not a fail: the one thing this exists
-                            // to make visible to the person, rather than to bury.
-                            _ => self.report(Reported::Open(format!(
-                                "whether the goal was met could not be settled: {report}"
-                            ))),
-                        }
-                    }
                     let unfinished_goal_reply = open_goal_check.as_ref().is_some_and(|rejection| {
                         cut || !finished(response.stop_reason.as_str())
                             || rejection.needs_revision(&response.message.content)
@@ -2224,6 +2136,95 @@ impl<'a> AgentLoop<'a> {
                                 }
                                 return Ok((outcome, false));
                             }
+                        }
+                    }
+                    // Review the candidate only after completion classification.
+                    // A progress update may precede the action the checker needs
+                    // to inspect. Review once per user instruction and only
+                    // after the turn has attempted work.
+                    // The front end's turn only: a checker checking itself
+                    // against the claim it was handed, or a sub-task checked
+                    // against its errand, is a checker per step at every depth.
+                    if !cut
+                        && !unfinished_goal_reply
+                        && response.stop_reason.allows_tool_calls()
+                        && self.policy.stance() == Stance::Autonomous
+                        && self.managed_work.is_none()
+                        && self.depth == 0
+                        && !self.checking
+                        && !checked_goal
+                        && did_something
+                    {
+                        checked_goal = true;
+                        // Autonomy is a task and its boundaries; with no goal
+                        // set for the session, the task is what this turn was
+                        // asked. Without that, `rook run` at autonomous checked
+                        // nothing, which is the stance with nobody else to.
+                        let goal = self.rook.goal(self.session).ok().flatten();
+                        let review = checks::GoalReview {
+                            goal: goal.as_deref().unwrap_or(prompt),
+                            turn: goal.as_ref().map(|_| prompt),
+                            latest: latest_user_instruction.as_deref(),
+                            reply: Some(&response.message.content),
+                        };
+                        let (report, verdict) = self.goal_check(review, &mut outcome, &mut on_progress).await;
+                        let said = self.incoming()?;
+                        if !said.is_empty() {
+                            messages.push(carried.clone());
+                            if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
+                                self.rook
+                                    .log(self.session, EventKind::Note, "goal check superseded", &report)
+                                    .ok();
+                                latest_user_instruction = Some(instruction);
+                                checked_goal = false;
+                                open_goal_check = None;
+                                outcome.reply.clear();
+                                needs_live_window_refresh = true;
+                                continue;
+                            }
+                            messages.pop();
+                        }
+                        self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
+                        match verdict {
+                            Some("fails") => {
+                                // "Put it right" was the whole of this, and it
+                                // presumes the goal is a state the workspace
+                                // can be put into. Asked to *check* a claim, a
+                                // turn reported truthfully that the claim was
+                                // false, was told the check failed and to put
+                                // it right, and edited the very function it had
+                                // been asked to judge — writing in its own
+                                // reasoning that the instruction had changed
+                                // and it would follow the newer one. Two models
+                                // did it, the larger one with its eyes open.
+                                // A checker is a second opinion and not an
+                                // order, so disagreeing with it is a move the
+                                // turn is allowed to have.
+                                let told = format!(
+                                    "Checked against the goal before finishing, and the check \
+                                     fails:\n\n{}\n\nContinue the user's task and give your own \
+                                     answer. Address any supported discrepancy or explain why the \
+                                     check is mistaken. For a requested finding, preserve the \
+                                     subject you were asked to check.",
+                                    crate::sources::data("checker_report", "goal verification", &report)
+                                );
+                                open_goal_check = Some(checks::GoalRejection {
+                                    draft: Some(rook_store::ObjectId::of(
+                                        response.message.content.trim().as_bytes(),
+                                    )),
+                                    report,
+                                });
+                                messages.push(carried.clone());
+                                messages.push(Message::user(&told));
+                                needs_live_window_refresh = true;
+                                continue;
+                            }
+                            Some("holds") => {}
+                            // Not a pass and not a fail: the one thing this exists
+                            // to make visible to the person, rather than to bury.
+                            _ => self.report(Reported::Open(format!(
+                                "whether the goal was met could not be settled: {report}"
+                            ))),
                         }
                     }
                     outcome.stopped = response.stop_reason.as_str().into();

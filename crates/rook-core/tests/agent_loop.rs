@@ -9362,6 +9362,64 @@ async fn the_goal_checker_sees_lines_removed_by_a_full_file_write() {
 }
 
 #[tokio::test]
+async fn a_goal_review_waits_until_the_agent_stops_promising_work() {
+    let f = fixture();
+    let session = f.rook.start_session("review a retried edit").unwrap();
+    let file = f.workspace.path().join("config.rs");
+    let original = "const PORT: u16 = 8443;\nconst HOST: &str = \"::1\";\n";
+    let expected = "const PORT: u16 = 9000;\nconst HOST: &str = \"::1\";\n";
+    std::fs::write(&file, original).unwrap();
+    let read = call("read_file", serde_json::json!({"path":"config.rs"}));
+    let write = |content: &str| call("write_file", serde_json::json!({"path":"config.rs","content":content}));
+    let provider = Arc::new(CompletionProvider::new(
+        vec![
+            read.clone(),
+            call(
+                "edit_file",
+                serde_json::json!({"path":"config.rs","edits":[{"old":"PORT = 8443","new":"PORT = 9000"}]}),
+            ),
+            reply("The edit failed. I will try again."),
+            write("const PORT: u16 = 9000;\n"),
+            reply("Changed the port and left the host intact."),
+            read,
+            reply("The write removed the HOST setting.\nVERDICT: fails"),
+            write(expected),
+            reply("Changed the port and restored the original host setting."),
+        ],
+        vec![
+            reply(r#"{"action":"continue"}"#),
+            reply(r#"{"action":"finish"}"#),
+            reply(r#"{"action":"finish"}"#),
+        ],
+    ));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    agent.allow_everything_not_denied();
+    let outcome = agent.run("Change the port to 9000. Leave all other settings unchanged.").await.unwrap();
+
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), expected);
+    let requests = provider.work.seen.lock().unwrap();
+    let proposals: Vec<_> = requests
+        .iter()
+        .flat_map(|request| &request.messages)
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| message.content.lines())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["rook_source"]["kind"] == "proposed_reply")
+        .collect();
+    assert!(!proposals.is_empty(), "the completed draft needs evidence review");
+    assert!(
+        proposals.iter().all(|record| {
+            record["rook_source"]["content"] == "Changed the port and left the host intact."
+        })
+    );
+    let saved = f.rook.transcript(session, 0, 200, 4096).unwrap();
+    let reviews: Vec<_> = saved.iter().filter(|entry| entry.label == "goal check").collect();
+    assert_eq!(reviews.len(), 1);
+    assert!(reviews[0].body.contains("The write removed the HOST setting"));
+}
+
+#[tokio::test]
 async fn the_goal_checker_receives_the_turn_and_latest_instruction_as_separate_criteria() {
     let f = fixture();
     let session = f.rook.start_session("review steered work").unwrap();
