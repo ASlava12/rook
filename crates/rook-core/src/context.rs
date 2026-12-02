@@ -408,13 +408,15 @@ fn from_end(text: &str, bytes: usize) -> usize {
 /// uncached. The separate result-pruning pass batches that tradeoff behind a
 /// minimum savings threshold and a durable watermark.
 pub fn shorten_result(text: &str, budget_tokens: usize) -> String {
+    shorten_result_with_hint(text, budget_tokens, "use `read_result` with this result_id for the stored text")
+}
+
+pub(crate) fn shorten_result_with_hint(text: &str, budget_tokens: usize, hint: &str) -> String {
     if budget_tokens == 0 || estimate_tokens(text) <= budget_tokens {
         return text.to_string();
     }
     let dropped = estimate_tokens(text) - budget_tokens;
-    let marker = format!(
-        "\n\n[… {dropped} tokens elided; use `read_result` with this result_id for the stored text …]\n\n"
-    );
+    let marker = format!("\n\n[… {dropped} tokens elided. {hint} …]\n\n");
     let Some(room) = budget_tokens.checked_sub(estimate_tokens(&marker)).map(|left| left * 4) else {
         return String::new();
     };

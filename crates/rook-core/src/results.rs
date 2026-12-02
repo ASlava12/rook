@@ -10,6 +10,7 @@ use crate::{CoreError, Result, Rook, context::estimate_tokens};
 
 pub(crate) const READ_RESULT: &str = "read_result";
 const PAGE: usize = 16 * 1024;
+const RECOVERY_PAGE_BYTES: usize = 1024;
 
 fn mark_key(session: u128) -> String {
     format!("pruned-results/{session:032x}")
@@ -24,12 +25,12 @@ fn protected(name: &str) -> bool {
     matches!(name, "ask" | "load_skill")
 }
 
+fn recovery(seq: u64) -> String {
+    format!(r#"Use `{READ_RESULT}` with {{"result_id":{seq},"limit":{RECOVERY_PAGE_BYTES}}}."#)
+}
+
 fn stub(name: &str, seq: u64) -> String {
-    envelope(
-        name,
-        seq,
-        "[Old result omitted from context. Use read_result with this result_id to retrieve it.]",
-    )
+    envelope(name, seq, &format!("[Old result omitted from context. {}]", recovery(seq)))
 }
 
 fn envelope(name: &str, seq: u64, text: &str) -> String {
@@ -52,11 +53,15 @@ pub(crate) fn render(rook: &Rook, event: &Event, body: &str, through: Option<u64
     }
     // Keep structured human answers whole: shortening their JSON would turn them
     // into ordinary data, losing the authority of the chosen answers.
-    let kept = if protected(name) || name == READ_RESULT {
-        body.to_string()
-    } else {
-        crate::context::shorten_result(body, rook.config.agent.max_replayed_result_tokens)
-    };
+    if protected(name) || name == READ_RESULT {
+        return envelope(name, event.seq, body);
+    }
+    let hint = recovery(event.seq);
+    let mut kept =
+        crate::context::shorten_result_with_hint(body, rook.config.agent.max_replayed_result_tokens, &hint);
+    if kept.is_empty() && !body.is_empty() {
+        kept = format!("[Result preview omitted. {hint}]");
+    }
     envelope(name, event.seq, &kept)
 }
 
@@ -70,9 +75,7 @@ pub(crate) fn shorten_for_context(messages: &mut [Message], mut needed: usize) -
             break;
         }
         let Ok(mut value) = serde_json::from_str::<Value>(&message.content) else { continue };
-        if value["result_id"].as_u64().is_none() {
-            continue;
-        }
+        let Some(seq) = value["result_id"].as_u64() else { continue };
         let source = &value["rook_source"];
         if source["kind"] != "tool_result"
             || source["authority"] != "data"
@@ -84,12 +87,16 @@ pub(crate) fn shorten_for_context(messages: &mut [Message], mut needed: usize) -
         let Some(text) = original.as_str() else { continue };
         let before = estimate_tokens(&message.content);
         let mut limit = estimate_tokens(text).saturating_sub(needed);
+        let hint = recovery(seq);
         loop {
-            let mut kept =
-                if limit == 0 { String::new() } else { crate::context::shorten_result(text, limit) };
+            let mut kept = if limit == 0 {
+                String::new()
+            } else {
+                crate::context::shorten_result_with_hint(text, limit, &hint)
+            };
             let reference_only = kept.is_empty();
             if reference_only {
-                kept = "[Result exceeds the available context. Use read_result with this result_id to recover it.]".into();
+                kept = format!("[Result exceeds the available context. {hint}]");
             }
             value["rook_source"]["content"] = Value::String(kept);
             let shown = value.to_string();
@@ -352,7 +359,37 @@ mod tests {
         let result: Value = serde_json::from_str(&messages[3].content).unwrap();
         assert_eq!(result["result_id"], 3);
         assert_eq!(result["rook_source"]["authority"], "data");
+        assert!(
+            result["rook_source"]["content"]
+                .as_str()
+                .unwrap()
+                .contains(r#"`read_result` with {"result_id":3,"limit":1024}"#)
+        );
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("stored"));
+    }
+
+    #[test]
+    fn replay_keeps_an_actionable_reference_when_the_preview_cannot_fit() {
+        let (_dir, mut rook, session) = fixture();
+        let body = format!("FIRST {} LAST", "evidence\n".repeat(500));
+        let id = rook.log(session, EventKind::ToolResult, "read_file", &body).unwrap();
+        let event = rook.store.events(session, id, 1).unwrap().pop().unwrap();
+        rook.config.agent.max_replayed_result_tokens = 1;
+
+        let replayed: Value = serde_json::from_str(&render(&rook, &event, &body, None)).unwrap();
+        assert_eq!(replayed["result_id"], id);
+        let notice = replayed["rook_source"]["content"].as_str().unwrap();
+        assert!(
+            notice.contains(&format!(r#"`read_result` with {{"result_id":{id},"limit":1024}}"#)),
+            "{notice}"
+        );
+        assert!(!notice.contains("FIRST") && !notice.contains("LAST"));
+
+        let original: Value =
+            serde_json::from_str(&read_text(&rook, session, &json!({"result_id":id,"limit":1024})).unwrap())
+                .unwrap();
+        assert!(original["content"].as_str().unwrap().starts_with("FIRST"));
+        assert_eq!(original["next_offset"], 1024);
     }
     fn read_text(rook: &Rook, session: u128, args: &Value) -> Result<String> {
         read(rook, session, args).map(|result| result.content)

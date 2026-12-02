@@ -75,7 +75,8 @@ pub(super) fn render_span(entries: &[crate::TranscriptEntry], budget_tokens: usi
         let named = crate::context::shorten_thinking(&named, remaining / 8);
         let line = loop {
             let body = if entry.kind == "tool-result" {
-                crate::context::shorten_result(&entry.body, limit)
+                let hint = format!("See saved transcript event #{}.", entry.seq);
+                crate::context::shorten_result_with_hint(&entry.body, limit, &hint)
             } else {
                 crate::context::shorten_thinking(&entry.body, limit)
             };

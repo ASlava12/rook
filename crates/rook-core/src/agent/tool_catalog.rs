@@ -145,7 +145,7 @@ impl<'a> AgentLoop<'a> {
             description: "Page saved results or output; omit result_id to list.".into(),
             parameters: json!({"type":"object", "properties":{
                 "include_images":{"type":"boolean", "description":"Restore this result’s images."}, "result_id":{"type":"integer"}, "session":{"type":"string", "description":"Optional direct child session."}, "offset":{"type":"integer"},
-                "limit":{"type":"integer"}, "source":{"type":"string","enum":["result","output"]}
+                "limit":{"type":"integer","description":"Bytes per result page, or events per listing. Continue at the returned next_offset."}, "source":{"type":"string","enum":["result","output"]}
             }}),
         });
         push(ToolSpec {
