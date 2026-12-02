@@ -8203,12 +8203,48 @@ async fn a_call_cut_in_half_is_asked_to_go_on_whatever_the_stop_reason_said() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|r| r.messages.last().is_some_and(|m| m.content.contains("cut off at the output limit")))
+        .filter(|r| {
+            r.messages.last().is_some_and(|m| m.content.contains("The `read_file` call was incomplete"))
+        })
         .count();
     assert_eq!(asked, 1, "asked once, off the text rather than off the stop reason");
 }
 
 /// Asked once. A second cut ends the turn as what it is, `max_tokens`.
+#[tokio::test]
+async fn repeated_incomplete_tool_json_cannot_finish_the_turn_or_write_an_answer() {
+    let f = fixture();
+    let session = f.rook.start_session("incomplete edit").unwrap();
+    let config_file = f.workspace.path().join("config.rs");
+    let report = f.workspace.path().join("report.txt");
+    let config = "pub const PORT: u16 = 8443;\n";
+    std::fs::write(&config_file, config).unwrap();
+    std::fs::write(&report, "previous report").unwrap();
+    let cut = r#"{"name":"edit_file","arguments":{"path":"config.rs","edits":[{"old":"8443","new":"9000"}]}"#;
+    let provider = Arc::new(ScriptedProvider::new(vec![reply(cut), reply(cut)]));
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    agent.options = rook_proto::TurnOptions { output: Some("report.txt".into()), ..Default::default() };
+    let outcome = agent.run("Change the port to 9000.").await.unwrap();
+
+    assert_eq!(outcome.stopped, "incomplete");
+    assert!(outcome.reply.contains("`edit_file`"));
+    assert!(outcome.reply.contains("did not run"));
+    assert!(outcome.tools_called.is_empty());
+    assert_eq!(std::fs::read_to_string(config_file).unwrap(), config);
+    assert_eq!(std::fs::read_to_string(report).unwrap(), "previous report");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let nudge = &requests[1].messages.last().unwrap().content;
+    assert!(nudge.contains("`edit_file`") && nudge.contains("complete tool call"), "{nudge}");
+    assert!(
+        !requests[1].messages.iter().any(|message| message.role == Role::Assistant && message.content == cut)
+    );
+    let transcript = f.rook.transcript(session, 0, 100, 4096).unwrap();
+    assert_eq!(transcript.iter().filter(|entry| entry.kind == "assistant" && entry.body == cut).count(), 2);
+}
+
 #[tokio::test]
 async fn a_reply_cut_twice_ends_as_cut() {
     let f = fixture();

@@ -265,24 +265,30 @@ fn as_json(value: &str) -> serde_json::Value {
 /// limit. Ollama reports `stop` for a reply it truncated, so the tell has to be
 /// the text — an object that names an offered tool and never closes.
 pub fn cut_off_call(text: &str, known: impl Fn(&str) -> bool) -> bool {
+    incomplete_call_name(text, known).is_some()
+}
+
+/// A tool named in an unfinished JSON object, when it was offered to the model.
+pub fn incomplete_call_name(text: &str, known: impl Fn(&str) -> bool) -> Option<String> {
     // The same walk `calls_in` does, for the same reason: an object that parses
-    // is a call somebody else handles, and its innards must not be examined as
-    // if they were a half-written one.
+    // is either handled elsewhere or ordinary data. Skip its nested fields.
     let mut seen_until = 0;
     for (at, _) in text.match_indices('{') {
         if at < seen_until {
             continue;
         }
-        let mut objects = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Called>();
-        if let Some(Ok(_)) = objects.next() {
-            seen_until = at + objects.byte_offset();
-            continue;
-        }
-        if named_in(&text[at..]).is_some_and(|name| known(&name)) {
-            return true;
+        let mut objects = serde_json::Deserializer::from_str(&text[at..]).into_iter::<serde_json::Value>();
+        match objects.next() {
+            Some(Ok(_)) => seen_until = at + objects.byte_offset(),
+            Some(Err(error)) if error.is_eof() => {
+                if let Some(name) = named_in(&text[at..]).filter(|name| known(name)) {
+                    return Some(name);
+                }
+            }
+            _ => {}
         }
     }
-    false
+    None
 }
 
 /// The tool a half-written object names, by reading the one field that matters
@@ -497,6 +503,7 @@ mod tests {
         let cut = r#"{"name": "find_skill", "arguments": {"install":"config.rs","#;
 
         assert!(cut_off_call(cut, known), "an object that names a tool and never closes");
+        assert_eq!(incomplete_call_name(cut, known).as_deref(), Some("find_skill"));
         assert!(calls_in(cut, known).0.is_empty(), "and it is not a call, because it is not whole");
     }
 
@@ -508,6 +515,7 @@ mod tests {
         assert!(!cut_off_call("I will use find_skill next.", known), "prose naming a tool");
         assert!(!cut_off_call(r#"{"name": "not_a_tool", "argu"#, known), "a tool nobody offered");
         assert!(!cut_off_call(r#"here is a map: {"a": 1,"#, known), "an object naming no tool");
+        assert!(!cut_off_call(r#"{"example":{"name":"find_skill"}}"#, known), "complete outer data");
     }
 
     #[test]

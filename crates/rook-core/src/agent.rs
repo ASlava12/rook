@@ -2014,16 +2014,28 @@ impl<'a> AgentLoop<'a> {
                     // wrote its previous call again. A half-written object
                     // naming a tool that was offered is the same cut, read off
                     // the text.
-                    let cut = response.stop_reason == rook_llm::StopReason::MaxTokens
-                        || (response.stop_reason.allows_tool_calls()
-                            && rook_llm::prompted::cut_off_call(&response.message.content, |name| {
-                                self.tool_specs().iter().any(|t| t.name == name)
-                            }));
+                    let incomplete_call = if response.stop_reason.allows_tool_calls() {
+                        rook_llm::prompted::incomplete_call_name(&response.message.content, |name| {
+                            self.tool_specs().iter().any(|t| t.name == name)
+                        })
+                    } else {
+                        None
+                    };
+                    let cut =
+                        response.stop_reason == rook_llm::StopReason::MaxTokens || incomplete_call.is_some();
                     if cut && !asked_to_go_on && outcome.steps < self.max_steps {
                         asked_to_go_on = true;
-                        self.rook.log(self.session, EventKind::Note, "cut off", GO_ON).ok();
-                        messages.push(carried.clone());
-                        messages.push(Message::user(GO_ON));
+                        let instruction = if let Some(name) = &incomplete_call {
+                            format!(
+                                "The `{name}` call was incomplete and did not run. Reissue it as one \
+                                 complete tool call using the advertised arguments, or explain what is missing."
+                            )
+                        } else {
+                            messages.push(carried.clone());
+                            GO_ON.into()
+                        };
+                        self.rook.log(self.session, EventKind::Note, "cut off", &instruction).ok();
+                        messages.push(Message::user(&instruction));
                         continue;
                     }
                     let did_something = !outcome.tools_called.is_empty() || !outcome.delegated.is_empty();
@@ -2227,7 +2239,17 @@ impl<'a> AgentLoop<'a> {
                             ))),
                         }
                     }
-                    outcome.stopped = response.stop_reason.as_str().into();
+                    if let Some(name) = incomplete_call.as_deref() {
+                        let note = format!(
+                            "The turn stopped with an incomplete `{name}` call. That call did not run."
+                        );
+                        self.rook.log(self.session, EventKind::Note, "incomplete", &note)?;
+                        outcome.stopped = "incomplete".into();
+                        outcome.reply.clone_from(&note);
+                        self.report(Reported::Open(note));
+                    } else {
+                        outcome.stopped = response.stop_reason.as_str().into();
+                    }
                     // Ending on the output limit is the model having no room to
                     // finish, not a turn that finished: asked once to go on it
                     // was cut again, and a reply cut mid-call writes nothing.
@@ -2265,7 +2287,7 @@ impl<'a> AgentLoop<'a> {
                             outcome.stopped
                         );
                     }
-                    return Ok((outcome, false));
+                    return Ok((outcome, incomplete_call.is_some()));
                 }
                 messages.push(carried.clone());
                 if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
