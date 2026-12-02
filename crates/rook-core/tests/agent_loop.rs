@@ -9540,6 +9540,38 @@ async fn a_goal_check_that_fails_at_the_step_limit_does_not_return_the_rejected_
 }
 
 #[tokio::test]
+async fn a_call_after_the_thinking_boundary_can_repair_a_failed_goal_check() {
+    let f = fixture();
+    let session = f.rook.start_session("port revision with a call in the reasoning channel").unwrap();
+    std::fs::write(f.workspace.path().join("config.rs"), "pub const PORT: u16 = 8443;\n").unwrap();
+    let read = call("read_file", serde_json::json!({"path":"config.rs"}));
+    let script = ScriptedProvider::new(vec![
+        read.clone(),
+        reply("1443"),
+        read,
+        reply("config.rs says 8443.\nVERDICT: fails"),
+        reply(""),
+        reply("8443"),
+    ]);
+    let seen = script.share();
+    let thought = concat!(
+        "Check the file to correct the answer.\n[/thinking]\n",
+        r#"{"arguments":{"limit":50,"path":"config.rs"},"tool":"read_file"}"#,
+    );
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(ThinksAtLength(script, thought.into())), session);
+    agent.allow_everything_not_denied();
+    let outcome = agent.run("What port does config.rs use? Answer with the number.").await.unwrap();
+
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    assert_eq!(outcome.reply, "8443");
+    assert_eq!(outcome.tools_called, ["read_file", "read_file"]);
+    let requests = seen.lock().unwrap();
+    assert!(requests.last().unwrap().messages.last().is_some_and(|message| {
+        message.role == Role::Tool && message.content.contains("pub const PORT: u16 = 8443;")
+    }));
+}
+
+#[tokio::test]
 async fn unfinished_revisions_leave_the_failed_goal_check_open() {
     let cut = Response { stop_reason: StopReason::MaxTokens, ..reply("The port is") };
     for (revision, stopped) in [

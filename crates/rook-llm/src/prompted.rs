@@ -98,6 +98,14 @@ struct Called {
     arguments: serde_json::Value,
 }
 
+impl Called {
+    fn into_tool_call(self) -> ToolCall {
+        // IDs must remain unique when calls from different replies are replayed together.
+        let n = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ToolCall { id: format!("prompted-{n}"), name: self.tool, arguments: self.arguments }
+    }
+}
+
 /// Every call in `text`, in order, and what the model said around them.
 ///
 /// Every `{` is tried in turn and the parser decides: a brace in prose fails to
@@ -134,11 +142,7 @@ pub fn calls_in(text: &str, known: impl Fn(&str) -> bool) -> (Vec<ToolCall>, Str
         }
         said.push_str(&text[kept_until..at]);
         kept_until = seen_until;
-        // Unique for the process, not the reply: an id made from the offset
-        // recurred across replies that each began with the object, and a
-        // history replayed with the same id twice is one a dialect may refuse.
-        let n = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        calls.push(ToolCall { id: format!("prompted-{n}"), name: called.tool, arguments: called.arguments });
+        calls.push(called.into_tool_call());
     }
     said.push_str(&text[kept_until..]);
     (calls, cleaned(&said))
@@ -257,18 +261,13 @@ fn as_json(value: &str) -> serde_json::Value {
     }
 }
 
-/// Whether the reply ends inside a tool call it did not finish writing.
+/// A tool named in an unfinished JSON object, when it was offered to the model.
 ///
 /// A call written as text needs the whole object to be read as one, and a reply
 /// cut mid-object is neither an answer nor a call: the loop asks such a reply
 /// to go on, but only knew to when the provider said it had hit the output
 /// limit. Ollama reports `stop` for a reply it truncated, so the tell has to be
 /// the text — an object that names an offered tool and never closes.
-pub fn cut_off_call(text: &str, known: impl Fn(&str) -> bool) -> bool {
-    incomplete_call_name(text, known).is_some()
-}
-
-/// A tool named in an unfinished JSON object, when it was offered to the model.
 pub fn incomplete_call_name(text: &str, known: impl Fn(&str) -> bool) -> Option<String> {
     // The same walk `calls_in` does, for the same reason: an object that parses
     // is either handled elsewhere or ordinary data. Skip its nested fields.
@@ -314,19 +313,43 @@ fn named_in(tail: &str) -> Option<String> {
 /// `apodex-1.1-mini` through LM Studio put a whole `<tool_call>` in
 /// `reasoning_content` and left `content` empty, so a turn that was working
 /// stopped at step fourteen with the call sitting in the transcript, unread.
-/// Only the tag dialects, and only when nothing was said: an explicit
-/// invocation tag is a call however it arrived, while an object sketched in
-/// the middle of thinking out loud is a model considering one.
+/// A JSON call in this channel needs an explicit boundary. Some providers
+/// leave it in `reasoning_content` even after the model emits `[/thinking]`.
 pub fn adopt_thought(response: &mut Response, thinking: &str, known: impl Fn(&str) -> bool) {
     if !response.message.tool_calls.is_empty() {
         return;
     }
-    let (calls, _) = tagged_calls_in(thinking, known);
+    let calls = if response.message.content.trim().is_empty()
+        && response.message.reasoning.is_empty()
+        && let Some(called) = call_after_thinking(thinking).filter(|called| known(&called.tool))
+    {
+        vec![called.into_tool_call()]
+    } else {
+        tagged_calls_in(thinking, known).0
+    };
     if calls.is_empty() {
         return;
     }
     response.message.tool_calls = calls;
     response.stop_reason = StopReason::ToolUse;
+}
+
+/// Only accept a single complete call as the entire suffix after a standalone closing marker.
+fn call_after_thinking(thinking: &str) -> Option<Called> {
+    let mut offset = 0;
+    let mut after = None;
+    for line in thinking.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "[/thinking]" {
+            after = Some(&thinking[offset..]);
+        }
+    }
+    let after = after?.trim();
+    if !after.starts_with('{') {
+        return None;
+    }
+    let called: Called = serde_json::from_str(after).ok()?;
+    called.arguments.is_object().then_some(called)
 }
 
 /// Move the calls the model wrote into the fields native ones would have used,
@@ -446,6 +469,46 @@ mod tests {
     }
 
     #[test]
+    fn only_a_complete_offered_json_call_after_the_thinking_boundary_is_adopted() {
+        const CALL: &str = r#"{"arguments":{"limit":50,"path":"config.rs"},"tool":"read_file"}"#;
+        let empty = Response {
+            message: crate::Message::assistant(""),
+            stop_reason: StopReason::EndTurn,
+            usage: Default::default(),
+            model: "test".into(),
+        };
+        let known = |name: &str| name == "read_file";
+        let committed = format!("Considering {CALL}\r\n[/thinking]\r\n{CALL}\r\n");
+        let mut response = empty.clone();
+        adopt_thought(&mut response, &committed, known);
+        assert_eq!(response.stop_reason, StopReason::ToolUse);
+        assert_eq!(response.message.tool_calls.len(), 1);
+        assert_eq!(response.message.tool_calls[0].arguments["limit"], 50);
+
+        for thought in [
+            format!("Could call:\n{CALL}"),
+            format!("This text mentions [/thinking]\n{CALL}"),
+            format!("[/thinking]\n{CALL}\nAnother thought."),
+            format!("[/thinking]\n{CALL}\n{CALL}"),
+            format!("[/thinking]\n{}", CALL.trim_end_matches('}')),
+            "[/thinking]\n{\"tool\":\"unoffered\",\"arguments\":{}}".into(),
+            "[/thinking]\n{\"tool\":\"read_file\",\"arguments\":\"config.rs\"}".into(),
+            "[/thinking]\n[\"read_file\",{}]".into(),
+        ] {
+            let mut response = empty.clone();
+            adopt_thought(&mut response, &thought, known);
+            assert!(response.message.tool_calls.is_empty(), "{thought}");
+            assert_eq!(response.stop_reason, StopReason::EndTurn);
+        }
+
+        let mut answered = empty;
+        answered.message.content = "The answer is ready.".into();
+        adopt_thought(&mut answered, &committed, known);
+        assert!(answered.message.tool_calls.is_empty());
+        assert_eq!(answered.message.content, "The answer is ready.");
+    }
+
+    #[test]
     fn tags_naming_a_tool_that_was_not_offered_stay_as_text() {
         let (calls, said) = calls_in(AS_TAGS, |name| name == "something_else");
 
@@ -502,7 +565,6 @@ mod tests {
         let known = |name: &str| name == "find_skill";
         let cut = r#"{"name": "find_skill", "arguments": {"install":"config.rs","#;
 
-        assert!(cut_off_call(cut, known), "an object that names a tool and never closes");
         assert_eq!(incomplete_call_name(cut, known).as_deref(), Some("find_skill"));
         assert!(calls_in(cut, known).0.is_empty(), "and it is not a call, because it is not whole");
     }
@@ -511,11 +573,15 @@ mod tests {
     fn a_finished_call_and_ordinary_prose_are_not_cut_off() {
         let known = |name: &str| name == "find_skill";
 
-        assert!(!cut_off_call(r#"{"name": "find_skill", "arguments": {}}"#, known), "whole");
-        assert!(!cut_off_call("I will use find_skill next.", known), "prose naming a tool");
-        assert!(!cut_off_call(r#"{"name": "not_a_tool", "argu"#, known), "a tool nobody offered");
-        assert!(!cut_off_call(r#"here is a map: {"a": 1,"#, known), "an object naming no tool");
-        assert!(!cut_off_call(r#"{"example":{"name":"find_skill"}}"#, known), "complete outer data");
+        for text in [
+            r#"{"name": "find_skill", "arguments": {}}"#,
+            "I will use find_skill next.",
+            r#"{"name": "not_a_tool", "argu"#,
+            r#"here is a map: {"a": 1,"#,
+            r#"{"example":{"name":"find_skill"}}"#,
+        ] {
+            assert_eq!(incomplete_call_name(text, known), None, "{text}");
+        }
     }
 
     #[test]
