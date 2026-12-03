@@ -42,9 +42,9 @@ impl Tool for ReadFile {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" },
-                    "offset": { "type": "integer", "default": 0 },
-                    "limit": { "type": "integer", "default": 2000 }
+                    "path": { "type": "string", "description": "Path, relative to the workspace." },
+                    "offset": { "type": "integer", "description": "First line to return, 0-based.", "default": 0 },
+                    "limit": { "type": "integer", "description": "How many lines to return.", "default": 2000 }
                 },
                 "required": ["path"]
             }),
