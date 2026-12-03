@@ -13198,3 +13198,32 @@ async fn cancelling_a_typed_child_saves_an_interrupted_source_receipt_without_re
     assert!(receipts[0].value.is_none());
     assert_eq!(receipts[0].source, "saved");
 }
+
+#[tokio::test]
+async fn the_agent_can_navigate_the_project_before_reading_source() {
+    let f = fixture();
+    std::fs::write(f.workspace.path().join("lib.rs"), "mod support;\n").unwrap();
+    std::fs::write(f.workspace.path().join("support.rs"), "pub fn owned_symbol() {}\n").unwrap();
+    let session = f.rook.start_session("project graph").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("project_graph", serde_json::json!({"query":"owned_symbol"})),
+        call("project_graph", serde_json::json!({"action":"neighbors","node":"lib.rs"})),
+        reply("lib.rs declares the support module."),
+    ]));
+    let seen = provider.share();
+    let outcome =
+        AgentLoop::new(&f.rook, provider, session).run("Find how support.rs is reached.").await.unwrap();
+    assert_eq!(outcome.tools_called, ["project_graph", "project_graph"]);
+    let requests = seen.lock().unwrap();
+    let first = requests[0].tools.iter().find(|tool| tool.name == "project_graph").unwrap();
+    assert!(first.parameters["properties"].get("query").is_some());
+    assert!(first.parameters["properties"].get("action").is_none());
+    let navigation = requests[1].tools.iter().find(|tool| tool.name == "project_graph").unwrap();
+    assert!(navigation.parameters["properties"]["action"]["enum"].as_array().is_some());
+    assert!(requests[1].messages.iter().any(|message| {
+        message.role == Role::Tool && message.content.contains("support.rs:1 [declaration] owned_symbol")
+    }));
+    assert!(requests[2].messages.iter().any(|message| {
+        message.role == Role::Tool && message.content.contains("lib.rs:1 -> support.rs [mod]")
+    }));
+}

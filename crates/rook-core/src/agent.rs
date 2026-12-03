@@ -763,11 +763,21 @@ impl<'a> AgentLoop<'a> {
                 "move_file",
                 "list_dir",
                 "search",
+                rook_tools::project_graph::NAME,
                 "run_command",
                 "crate_api",
                 "read_pdf",
             ]);
             tools.register(std::sync::Arc::new(rook_tools::environments::native::NativeWorkspace));
+        } else {
+            tools = tools.without(&[rook_tools::project_graph::NAME]);
+            let sandbox = &rook.config.sandbox;
+            tools.register(std::sync::Arc::new(rook_tools::project_graph::ProjectGraph::configured(
+                rook.project_graph.clone(),
+                &rook.config.project_graph,
+                &rook.config.proxy.for_models(),
+                sandbox.network && !sandbox.network_policy.enabled,
+            )));
         }
         crate::browser::register(&mut tools, rook, session);
         // Registered rather than gated at the call: a tool the agent is never
@@ -2735,7 +2745,7 @@ mod checker_tests {
             allowed,
             // PDF helpers receive a snapshot and fixed arguments, so they can
             // inspect source evidence without editing the checked workspace.
-            ["crate_api", "list_dir", "read_file", "read_pdf", "run_command", "search"],
+            ["crate_api", "list_dir", "project_graph", "read_file", "read_pdf", "run_command", "search"],
             "a new toolbox tool reaches a checker unweighed; add it here or to CHANGES_FILES"
         );
     }

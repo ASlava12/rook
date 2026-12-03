@@ -2129,6 +2129,7 @@ separately from the code.
 | [docs/platforms.md](docs/platforms.md) | supported targets, and the two C dependencies that constrain them |
 | [docs/roadmap.md](docs/roadmap.md) | what exists, what is next, what is deliberately not being built |
 | [docs/adr/](docs/adr/) | thirteen decisions, each with the failure that prompted it |
+| [Project graph](docs/project-graph.md) | Compact source navigation, dependency links, and optional BGE-M3 search |
 | [docs/research/agent-landscape.md](docs/research/agent-landscape.md) | the public failures the design answers, with citations |
 | [references/PORTED.md](references/PORTED.md) | every pass over another agent's history: what was taken, and why the rest was not |
 

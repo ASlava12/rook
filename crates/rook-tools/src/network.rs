@@ -480,6 +480,7 @@ pub fn local_tool(name: &str) -> bool {
         "move_file",
         "list_dir",
         "search",
+        crate::project_graph::NAME,
         "read_pdf",
         "run_command",
         "job",

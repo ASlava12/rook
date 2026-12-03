@@ -657,11 +657,7 @@ impl crate::Tool for JobTool {
     fn spec(&self) -> rook_llm::ToolSpec {
         rook_llm::ToolSpec {
             name: "job".into(),
-            description: "Read what a background command has printed, or stop it. No id lists them. \
-                          Says how long each has been running, how long it has been quiet, and its \
-                          process id — enough to tell a build from something stuck, and to ask the \
-                          operating system about it yourself when it is not obvious."
-                .into(),
+            description: "Inspect or stop jobs. Omit id to list.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {

@@ -51,6 +51,9 @@ impl<'a> AgentLoop<'a> {
         }
         let lazy = self.rook.config.agent.lazy_tools;
         let mut specs = if lazy { self.tools.stubs() } else { self.tools.specs() };
+        if self.tool_ctx.files.is_some() {
+            specs.retain(|spec| spec.name != rook_tools::project_graph::NAME);
+        }
         let domains = self.rook.config.sandbox.network_policy.enabled;
         if domains {
             specs.retain(|spec| rook_tools::network::local_tool(&spec.name));

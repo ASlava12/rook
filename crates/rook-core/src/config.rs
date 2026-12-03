@@ -54,6 +54,7 @@ pub struct Config {
     pub tui: crate::keybindings::Settings,
     pub user_input: rook_tools::pending::Limits,
     pub documents: rook_tools::pdf::Settings,
+    pub project_graph: rook_tools::project_graph::Settings,
     /// Language servers, as `[[lsp]]` tables. When empty, known servers found
     /// on `PATH` are used.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -352,6 +353,7 @@ impl Default for Config {
             tui: Default::default(),
             user_input: Default::default(),
             documents: Default::default(),
+            project_graph: Default::default(),
             server: Default::default(),
             lsp: Vec::new(),
             mcp: Vec::new(),

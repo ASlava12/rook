@@ -38,15 +38,13 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file".into(),
-            description: "Read a text file. Large files are paged: pass `offset` and `limit` \
-                          (in lines) to walk through the rest rather than being refused."
-                .into(),
+            description: "Read text by zero-based line range.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path, relative to the workspace." },
-                    "offset": { "type": "integer", "description": "First line to return, 0-based.", "default": 0 },
-                    "limit": { "type": "integer", "description": "How many lines to return.", "default": 2000 }
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "default": 0 },
+                    "limit": { "type": "integer", "default": 2000 }
                 },
                 "required": ["path"]
             }),
@@ -536,12 +534,7 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Replace text via edits[{old,new}]. Every edit to one file goes in one \
-                          call, and a refactor across several in one `files`: they apply in order \
-                          and either all land or none do. Each `old` is matched literally, \
-                          indentation included, and must match exactly once against the text as \
-                          it then stands — add context to disambiguate, or set `replace_all`."
-                .into(),
+            description: "Apply edits[{old,new}] or files[{path,edits}] atomically. Apply in order and match each old literally and once unless replace_all.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

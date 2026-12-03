@@ -1,4 +1,8 @@
 {
+  "project_graph": {"kind":"section","help":"Local source graph with optional OpenAI-compatible semantic search. Embedding settings are operator-only."},
+  "project_graph.embedding_url": {"kind":"string","help":"OpenAI-compatible base URL, for example http://127.0.0.1:11434/v1. Omit for local search only. Semantic searches send bounded source passages to this backend."},
+  "project_graph.embedding_model": {"kind":"string","help":"Embedding model name at the configured backend. Default bge-m3."},
+  "project_graph.embedding_secret": {"kind":"string","help":"Optional name of a bearer token in the local Rook vault."},
   "remote_agents": {"kind":"section","help":"Opt-in authenticated Rook-to-Rook HTTP(S). Incoming tasks reuse operator-defined inbound routes and durable work; peers are operator-only configuration."},
   "remote_agents.enabled": {"kind":"boolean","help":"Default false. Enable the remote_agent model tool for configured peers and /api/a2a/{route} ingress for existing enabled inbound routes."},
   "remote_agents.routes": {"kind":"array","help":"Explicit inbound route names that accept A2A task/status/message/result/cancel requests. Default empty; enabling outbound peers never exposes ordinary webhook routes."},

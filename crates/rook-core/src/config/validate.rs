@@ -68,6 +68,9 @@ impl Config {
         }
         errors.extend(self.agent.fallbacks.errors(self));
         errors.extend(self.price_catalog.errors());
+        if let Err(error) = self.project_graph.validate() {
+            errors.push(error.into());
+        }
         errors.extend(self.review.errors());
         errors.extend(self.shell_undo.errors());
         errors.extend(self.experiments.errors());

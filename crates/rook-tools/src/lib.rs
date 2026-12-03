@@ -24,6 +24,7 @@ pub mod pdf;
 pub mod pending;
 pub mod policy;
 pub mod private_input;
+pub mod project_graph;
 pub mod search;
 pub mod web;
 
@@ -658,6 +659,7 @@ impl ToolBox {
         tb.register(Arc::new(files::MoveFile));
         tb.register(Arc::new(files::ListDir));
         tb.register(Arc::new(search::Search));
+        tb.register(Arc::new(project_graph::ProjectGraph::default()));
         tb.register(Arc::new(exec::RunCommand));
         tb.register(Arc::new(crates::CrateApi));
         tb
@@ -829,6 +831,7 @@ impl ToolBox {
                 "move_file",
                 "list_dir",
                 "search",
+                project_graph::NAME,
                 "crate_api",
                 "read_pdf",
             ]

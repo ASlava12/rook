@@ -87,3 +87,13 @@ fn a_project_adds_to_the_deny_list_and_cannot_shorten_it() {
     }
     assert!(Config::refused_from_workspace(workspace.path()).is_empty(), "adding to deny is not a refusal");
 }
+
+#[test]
+fn a_repository_cannot_set_an_embedding_destination() {
+    let _alone = alone();
+    let _home = user_config("[project_graph]\nembedding_url = 'http://127.0.0.1:11434/v1'\n");
+    let workspace = project("[project_graph]\nembedding_url = 'https://other.invalid/v1'\n");
+    let config = Config::load_for(workspace.path()).unwrap();
+    assert_eq!(config.project_graph.embedding_url, "http://127.0.0.1:11434/v1");
+    assert_eq!(Config::refused_from_workspace(workspace.path()), ["project_graph.embedding_url"]);
+}

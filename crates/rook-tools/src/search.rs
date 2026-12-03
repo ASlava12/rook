@@ -58,15 +58,13 @@ impl Tool for Search {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search".into(),
-            description: "Search file contents by regular expression, honouring .gitignore. \
-                          Returns file:line:text, capped at `limit` matches."
-                .into(),
+            description: "Rust regex search with .gitignore. Returns file:line:text.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Rust regex syntax." },
+                    "pattern": { "type": "string" },
                     "path": { "type": "string", "default": "." },
-                    "glob": { "type": "string", "description": "Only files matching this: a pattern like `*.py`, or a plain substring of the path." },
+                    "glob": { "type": "string", "description": "Glob or path substring." },
                     "limit": { "type": "integer", "default": 200 }
                 },
                 "required": ["pattern"]

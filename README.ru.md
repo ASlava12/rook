@@ -1605,6 +1605,7 @@ Linux, macOS, Windows и FreeBSD. FreeBSD собирается **и тестир
 | [docs/ru/platforms.md](docs/ru/platforms.md) | поддерживаемые цели и две зависимости на C, которые их ограничивают |
 | [docs/roadmap.md](docs/roadmap.md) | что есть, что дальше и что намеренно не строится (только по-английски) |
 | [docs/adr/](docs/adr/) | тринадцать решений, каждое с провалом, который его вызвал (только по-английски) |
+| [Граф проекта](docs/project-graph.md) | Навигация по исходникам, связи между файлами и опциональный поиск BGE-M3 |
 | [docs/research/agent-landscape.md](docs/research/agent-landscape.md) | публичные провалы, на которые отвечает дизайн, с цитатами (только по-английски) |
 | [references/PORTED.md](references/PORTED.md) | каждый проход по истории другого агента: что взято и почему остальное — нет |
 

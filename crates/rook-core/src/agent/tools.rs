@@ -810,6 +810,9 @@ impl<'a> AgentLoop<'a> {
         if !outcome.is_error {
             self.note_paths(&wrote);
         }
+        if !wrote.is_empty() {
+            self.rook.project_graph.invalidate();
+        }
         // A checker's reading is not recorded. The registry holds one holder
         // per path, so a look from any session makes every other session's
         // overwrite stale until it looks again — right for a sub-task, which
