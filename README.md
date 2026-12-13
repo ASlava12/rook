@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.23.0](docs/releases/0.23.0.md) adds shared ACP sessions, background work and agent teams.
+[Rook 0.23.1](docs/releases/0.23.1.md) fixes empty edit requests, reduces repeated file context and adds model selection to `rook ask`.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
