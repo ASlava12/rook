@@ -40,6 +40,95 @@ fn envelope(name: &str, seq: u64, text: &str) -> String {
     value.to_string()
 }
 
+#[derive(Default)]
+pub(crate) struct ReadWindow {
+    // (path hash, body hash, seq of the result that still holds the full text)
+    seen: std::collections::VecDeque<(rook_store::ObjectId, rook_store::ObjectId, u64)>,
+    recent: u8,
+}
+
+impl ReadWindow {
+    /// Called only for successful `read_file` results; never stores file text.
+    pub(crate) fn observe(
+        &mut self,
+        messages: &[Message],
+        path: &str,
+        body: &str,
+        seq: u64,
+    ) -> (Option<String>, bool) {
+        let path_hash = rook_store::ObjectId::of(path.as_bytes());
+        let body_hash = rook_store::ObjectId::of(body.as_bytes());
+        let prior = self
+            .seen
+            .iter()
+            .rev()
+            .find(|(p, _, _)| *p == path_hash)
+            .filter(|(_, hash, _)| *hash == body_hash)
+            .map(|&(_, _, id)| id)
+            .filter(|&id| {
+                // Pruning or compaction may have removed the earlier evidence.
+                let full = envelope("read_file", id, body);
+                messages.iter().rev().any(|m| m.role == Role::Tool && m.content == full)
+            });
+        let repeat = prior.is_some();
+        self.recent = ((self.recent << 1) | u8::from(repeat)) & 0b1_1111;
+        let nudge = self.recent.count_ones() >= 3;
+        if nudge {
+            self.recent = 0;
+        }
+        let compact = prior.filter(|_| body.len() > 512).map(|id| {
+            envelope("read_file", seq, &format!("[Same returned lines as result {id}. {}]", recovery(seq)))
+        });
+        self.seen.push_back((path_hash, body_hash, prior.unwrap_or(seq)));
+        while self.seen.len() > 32 {
+            self.seen.pop_front();
+        }
+        (compact, nudge)
+    }
+}
+
+#[cfg(test)]
+mod read_window_tests {
+    use super::*;
+
+    fn big() -> String {
+        "x".repeat(600)
+    }
+
+    #[test]
+    fn changed_input_is_not_compacted() {
+        let mut w = ReadWindow::default();
+        w.observe(&[], "a", &big(), 1);
+        let (out, nudge) = w.observe(&[], "a", &format!("{}y", big()), 2);
+        assert!(out.is_none() && !nudge);
+    }
+
+    #[test]
+    fn missing_prior_envelope_keeps_full_result() {
+        let mut w = ReadWindow::default();
+        assert!(w.observe(&[], "a", &big(), 1).0.is_none());
+        // Same body, but the prior envelope is no longer in the request: never stub.
+        assert!(w.observe(&[], "a", &big(), 2).0.is_none());
+    }
+
+    #[test]
+    fn repeats_are_tracked_per_path() {
+        let mut w = ReadWindow::default();
+        let messages =
+            [1, 2].map(|id| Message::tool_result(id.to_string(), envelope("read_file", id, &big())));
+        w.observe(&messages, "a", &big(), 1);
+        assert!(w.observe(&messages, "b", &big(), 2).0.is_none());
+        let (out, nudge) = w.observe(&messages, "a", &big(), 3);
+        let short = out.unwrap();
+        assert!(short.contains("result 1") && short.contains("read_result") && !short.contains(&big()));
+        assert_eq!(serde_json::from_str::<Value>(&short).unwrap()["result_id"], 3);
+        assert!(!nudge);
+        assert!(!w.observe(&messages, "b", &big(), 4).1);
+        assert!(w.observe(&messages, "a", &big(), 5).1);
+        assert!(!w.observe(&messages, "a", &big(), 6).1);
+    }
+}
+
 pub(crate) fn fresh(event: &Event, body: &str) -> String {
     // The existing replay ceiling must not become a new limit on a tool answer
     // the model has only just requested. Old results are pruned in batches.

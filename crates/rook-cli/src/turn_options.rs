@@ -1,5 +1,5 @@
 //! Turn configuration shared by CLI arguments and REPL/TUI slash commands.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rook_proto::TurnOptions;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,8 @@ pub(crate) struct TurnArgs {
     /// Attach a local PNG, JPEG, WebP or GIF (repeatable, up to 2 MiB each).
     #[arg(long = "image")]
     images: Vec<PathBuf>,
-    /// Embed a UTF-8 file as untrusted source context (repeatable).
+    /// Embed a UTF-8 file as untrusted source context (repeatable). Relative
+    /// paths resolve against the process working directory, unaffected by -C.
     #[arg(long = "context")]
     contexts: Vec<PathBuf>,
     /// Run .rook/recipes/<name>.toml, or a workspace-relative recipe file.
@@ -20,7 +21,8 @@ pub(crate) struct TurnArgs {
     /// A recipe parameter, as NAME=VALUE. May be repeated.
     #[arg(long = "param", requires = "recipe")]
     parameters: Vec<String>,
-    /// Save the final answer atomically inside the session workspace.
+    /// Save the final answer atomically inside the session workspace. Relative
+    /// paths resolve there (-C sets it for a new session).
     #[arg(long)]
     output: Option<String>,
     /// Validate the answer against this local JSON Schema file.
@@ -58,8 +60,20 @@ impl TurnArgs {
             .iter()
             .map(|p| (p, true))
             .chain(self.contexts.iter().map(|p| (p, false)))
-            .map(|(p, image)| rook_core::attachments::from_file(p, image))
-            .collect::<rook_core::Result<Vec<_>>>()?;
+            .map(|(p, image)| {
+                rook_core::attachments::from_file(p, image).with_context(|| {
+                    let flag = if image { "--image" } else { "--context" };
+                    let path = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+                    let mut message = format!("failed to load {flag} {}", path.display());
+                    if p.is_relative()
+                        && let Ok(base) = std::env::current_dir()
+                    {
+                        message.push_str(&format!(" (working directory: {})", base.display()));
+                    }
+                    message
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(rook_proto::TurnOptions {
             record_model_calls: self.record_model_calls,
             attachments,

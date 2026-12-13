@@ -46,6 +46,9 @@ pub(crate) enum Command {
         /// System instruction for this request.
         #[arg(long)]
         instruction: Option<String>,
+        /// Model alias for this request only; defaults to agent.model.
+        #[arg(long)]
+        model: Option<String>,
         /// Question (reads stdin when omitted).
         prompt: Vec<String>,
     },

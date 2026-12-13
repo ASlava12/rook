@@ -80,8 +80,8 @@ fn main() -> Result<()> {
             tui::run(source, cli.yes, started, session.as_deref(), explicit_workspace)
         }
         Some(Command::CheckShell { stance }) => ask::check_command(stance, cli.json),
-        Some(Command::Ask { instruction, prompt, mcp_stdio }) => {
-            ask::run(instruction, prompt, cli.json, mcp_stdio)
+        Some(Command::Ask { instruction, prompt, mcp_stdio, model }) => {
+            ask::run(instruction, prompt, cli.json, mcp_stdio, model)
         }
         Some(Command::Init) => commands::config::cmd_init(cli.workspace),
         Some(Command::Doctor) => commands::doctor::cmd_doctor(&workspace_of(&cli.workspace), cli.json),

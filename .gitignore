@@ -9,3 +9,6 @@ scratch
 # Generated Python bytecode from local research probes.
 __pycache__/
 *.py[cod]
+
+# Local observations and verification notes
+/report.md

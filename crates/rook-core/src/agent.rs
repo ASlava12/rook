@@ -1417,6 +1417,7 @@ impl<'a> AgentLoop<'a> {
         let mut asked_to_go_on = false;
         let mut handed_left = false;
         let mut cycle_warning_reported = false;
+        let mut reads = crate::results::ReadWindow::default();
         let mut stuck = false;
         let mut checked_goal = false;
         let mut open_goal_check: Option<checks::GoalRejection> = None;
@@ -1478,6 +1479,7 @@ impl<'a> AgentLoop<'a> {
             // steerable instead of only stoppable.
             let incoming = self.incoming()?;
             if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
+                reads = crate::results::ReadWindow::default();
                 latest_user_instruction = Some(instruction);
                 checked_goal = false;
                 open_goal_check = None;
@@ -2408,6 +2410,7 @@ impl<'a> AgentLoop<'a> {
             let asked = Message { tool_calls: response.message.tool_calls, ..carried };
             messages.push(crate::provider_history::redacted_message(&asked, &self.vault)?.0);
 
+            let mut repeated_reads = false;
             for call in &asked.tool_calls {
                 // Pausing during one call must not execute the rest of a batch
                 // that the model requested before the user pressed pause.
@@ -2484,7 +2487,23 @@ impl<'a> AgentLoop<'a> {
                 if call.name == crate::work::managed::blocked::TOOL && !failed {
                     outcome.reply = result.clone();
                 }
-                let shown = if loaded_body {
+                let mut summary = None;
+                if !failed && self.rook.config.agent.tool_cycle_guard {
+                    if CHANGES_FILES.contains(&call.name.as_str()) {
+                        reads = crate::results::ReadWindow::default();
+                        repeated_reads = false;
+                    } else if call.name == "read_file"
+                        && let Some(path) = call.arguments.get("path").and_then(|v| v.as_str())
+                        && let Some(seq) = result_seq
+                    {
+                        let (compact, warn) = reads.observe(&messages, path, &result, seq);
+                        summary = compact;
+                        repeated_reads |= warn;
+                    }
+                }
+                let shown = if let Some(summary) = summary {
+                    summary
+                } else if loaded_body {
                     result
                 } else {
                     match recorded.as_ref() {
@@ -2560,6 +2579,11 @@ impl<'a> AgentLoop<'a> {
                 }
             } else {
                 cycle_warning_reported = false;
+                if repeated_reads {
+                    let said = "Repeated file reads returned the same lines already in context. Use the existing evidence to take the next requested action or answer now. If evidence is missing, target the specific missing lines.";
+                    self.rook.log(self.session, EventKind::Note, "looping", said)?;
+                    messages.push(Message::user(format!("[Rook tool-cycle guard]\n{said}")));
+                }
             }
         }
 

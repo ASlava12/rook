@@ -25,6 +25,7 @@ pub(crate) async fn run(
     prompt: Vec<String>,
     json: bool,
     mcp_stdio: bool,
+    model: Option<String>,
 ) -> Result<()> {
     let mut text = prompt.join(" ");
     let mut remaining = 4;
@@ -47,16 +48,24 @@ pub(crate) async fn run(
     }
     let config = rook_core::Config::load()?;
     let vault = rook_core::Vault::load()?;
-    let provider = rook_core::models::provider_for(&config, &vault, &config.agent.model)?;
+    let name = model.as_deref().unwrap_or(&config.agent.model).trim();
+    ensure!(!name.is_empty(), "empty model name");
+    let endpoint = config.models.get(name).map(|m| m.endpoint.trim()).unwrap_or("");
+    let diagnostic = |error: rook_llm::LlmError| {
+        let route = if endpoint.is_empty() {
+            format!("selected model {name:?}")
+        } else {
+            format!("selected model {name:?}, endpoint {endpoint:?}")
+        };
+        anyhow::anyhow!("{}", vault.redact(&format!("rook ask ({route}): {error}")))
+    };
+    let provider = rook_core::models::provider_for(&config, &vault, name).map_err(diagnostic)?;
     let mut next = 3;
     // Count all rounds, including calls preceding the final answer. A provider
     // that omits its counters must not look like a free completion.
     let mut usage = Some((0u64, 0u64));
     let response = loop {
-        let completion = provider
-            .complete_with_metadata(req.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", vault.redact(&e.to_string())))?;
+        let completion = provider.complete_with_metadata(req.clone()).await.map_err(diagnostic)?;
         let response = completion.response;
         usage = usage.and_then(|(input, output)| {
             if !completion.usage_reported {

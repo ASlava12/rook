@@ -82,14 +82,14 @@ impl<'a> AgentLoop<'a> {
         };
         push(ToolSpec {
             name: super::capabilities::TOOL.into(),
-            description: "List available tools.".into(),
+            description: "List tools.".into(),
             parameters: json!({"type":"object","properties":{
                 "query":{"type":"string","maxLength":129}
             }}),
         });
         push(ToolSpec {
             name: super::messaging::TOOL.into(),
-            description: "Message agents in this turn family. peers lists IDs; send needs to (ID or parent) and text; status needs id. Queued data arrives next step; delivered means recorded.".into(),
+            description: "Team peers, send(to,text), status(id). Use an ID or parent for to. Queued data arrives next step; delivered means recorded.".into(),
             parameters: json!({"type":"object","properties":{
                 "action":{"type":"string","enum":["peers","send","status"]},
                 "after":{"type":"string"},
@@ -163,7 +163,7 @@ impl<'a> AgentLoop<'a> {
         push(super::review::spec());
         push(ToolSpec {
             name: crate::results::READ_RESULT.into(),
-            description: "Page saved results or output; omit result_id to list.".into(),
+            description: "Page results or output, omit ID to list.".into(),
             parameters: json!({"type":"object", "properties":{
                 "include_images":{"type":"boolean", "description":"Restore this result’s images."}, "result_id":{"type":"integer"}, "session":{"type":"string", "description":"Optional direct child session."}, "offset":{"type":"integer"},
                 "limit":{"type":"integer","description":"Maximum bytes per result page, or events per listing. Continue at the returned next_offset."}, "source":{"type":"string","enum":["result","output"]}
@@ -222,7 +222,7 @@ impl<'a> AgentLoop<'a> {
         });
         push(ToolSpec {
             name: LOAD_SKILL.into(),
-            description: "Load a skill or bundled resource.".into(),
+            description: "Load skill or resource.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": { "name": { "type": "string" }, "resource": {"type":"object", "properties":{"path":{"type":"string"}, "identity":{"type":"string"}, "offset":{"type":"integer","minimum":0}, "limit":{"type":"integer","maximum":16384}}, "required":["path","identity"], "additionalProperties":false} },
@@ -231,7 +231,7 @@ impl<'a> AgentLoop<'a> {
         });
         push(ToolSpec {
             name: FIND_SKILL.into(),
-            description: "Search configured skill sources. Install a result with write approval.".into(),
+            description: "Find skills. Install a result with write approval.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -272,9 +272,8 @@ impl<'a> AgentLoop<'a> {
         if self.rook.config.memory.enabled {
             push(ToolSpec {
                 name: REMEMBER.into(),
-                description:
-                    "Save a fact for future sessions. Use for durable preferences, conventions and decisions."
-                        .into(),
+                description: "Remember a fact. Use for durable preferences, conventions and decisions."
+                    .into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -288,7 +287,7 @@ impl<'a> AgentLoop<'a> {
             });
             push(ToolSpec {
                 name: FORGET.into(),
-                description: "Forget a fact by id. Use once it is wrong or stale.".into(),
+                description: "Forget by id. Use once it is wrong or stale.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": { "id": { "type": "string" } },
@@ -297,7 +296,7 @@ impl<'a> AgentLoop<'a> {
             });
             push(ToolSpec {
                 name: RECALL.into(),
-                description: "Search remembered facts.".into(),
+                description: "Find saved facts.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": { "query": { "type": "string" } },
@@ -463,7 +462,7 @@ impl<'a> AgentLoop<'a> {
             if self.policy.stance() < Stance::Free {
                 push(ToolSpec {
                     name: STANCE.into(),
-                    description: "Ask for more latitude for the rest of this run. A person decides.".into(),
+                    description: "Request broader permissions for this run. A person decides.".into(),
                     parameters: json!({
                         "type": "object",
                         "properties": {
@@ -476,7 +475,7 @@ impl<'a> AgentLoop<'a> {
             }
             push(ToolSpec {
                 name: SUBAGENTS.into(),
-                description: "Inspect child tasks and results. Omit id for all.".into(),
+                description: "View child results. Omit id for all.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {

@@ -39,7 +39,7 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file".into(),
-            description: "Read text by zero-based line range.".into(),
+            description: "Read lines (0-based).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -284,7 +284,7 @@ impl Tool for WriteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_file".into(),
-            description: "Create or replace a whole file. For targeted changes use `edit_file`.".into(),
+            description: "Write a whole file. For targeted changes use `edit_file`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -342,6 +342,7 @@ impl Tool for WriteFile {
 fn edit_list() -> serde_json::Value {
     json!({
         "type": "array",
+        "minItems": 1,
         "items": {
             "type": "object",
             "properties": {
@@ -431,7 +432,7 @@ impl Tool for MoveFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "move_file".into(),
-            description: "Move or rename one file, contents untouched. Use this rather than \
+            description: "Move or rename a file. Use this rather than \
                           reading and rewriting it, which retypes every line."
                 .into(),
             parameters: json!({
@@ -515,6 +516,24 @@ fn move_one(ctx: &ToolContext, from: &str, to: &str) -> Result<ToolOutcome> {
         .with("bytes", bytes))
 }
 
+#[test]
+fn lazy_advertisement_keeps_nested_shapes_and_constraints() {
+    let lazy = EditFile.advertisement(true).parameters;
+    let p = EditFile.spec().parameters;
+    assert_eq!(lazy["required"], json!(["files"]));
+    assert_eq!(lazy["properties"]["files"], p["properties"]["files"]);
+    let edits = &p["properties"]["edits"];
+    assert_eq!(edits["type"], "array");
+    assert_eq!(edits["minItems"], 1);
+    assert_eq!(edits["items"]["properties"]["old"]["type"], "string");
+    assert_eq!(edits["items"]["properties"]["new"]["type"], "string");
+    assert_eq!(edits["items"]["required"], json!(["old", "new"]));
+    let files = &p["properties"]["files"];
+    assert_eq!(files["minItems"], 1);
+    assert_eq!(files["items"]["required"], json!(["path", "edits"]));
+    assert_eq!(&files["items"]["properties"]["edits"], edits);
+}
+
 pub struct EditFile;
 
 /// The names other tools taught a model for the same two strings, accepted
@@ -536,10 +555,26 @@ impl Tool for EditFile {
         "edit_file"
     }
 
+    // A type-only array stub leaves constrained decoders without an item
+    // shape. Qwen then returns empty arrays even for a single substitution.
+    fn advertisement(&self, lazy: bool) -> ToolSpec {
+        let mut spec = self.spec();
+        if lazy {
+            // The batch form also covers a single file. Advertise the
+            // nested edit schema once while accepting both forms.
+            spec.description = "Atomic literal replacements.".into();
+            spec.parameters = json!({
+                "type":"object", "required":["files"],
+                "properties":{"files":spec.parameters["properties"]["files"].take()}
+            });
+        }
+        spec
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description: "Apply edits[{old,new}] or files[{path,edits}] atomically. Apply in order and match each old literally and once unless replace_all.".into(),
+            description: "Apply edits atomically. Use {path, edits:[{old,new}]} or {files:[{path, edits:[{old,new}]}]}. Match each old literally and once unless replace_all.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -547,9 +582,11 @@ impl Tool for EditFile {
                     "edits": edit_list(),
                     "files": {
                         "type": "array",
+                        "minItems": 1,
                         "items": {
                             "type": "object",
-                            "properties": { "path": { "type": "string" }, "edits": edit_list() }
+                            "properties": { "path": { "type": "string" }, "edits": edit_list() },
+                            "required": ["path", "edits"]
                         }
                     }
                 }
@@ -930,7 +967,7 @@ impl Tool for ListDir {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_dir".into(),
-            description: "List a directory, honouring .gitignore. Output is capped.".into(),
+            description: "List entries honoring .gitignore. Output is capped.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
