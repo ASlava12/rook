@@ -255,8 +255,13 @@ impl<'a> AgentLoop<'a> {
             self.rook.log(self.session, EventKind::ToolResult, &call.name, &result.0).ok();
             return result;
         }
-        if call.name == super::messaging::TOOL {
-            let result = match self.agent_message(&call.arguments) {
+        if matches!(call.name.as_str(), super::messaging::TOOL | super::team::TOOL) {
+            let response = if call.name == super::team::TOOL {
+                self.team_task(&call.arguments)
+            } else {
+                self.agent_message(&call.arguments)
+            };
+            let result = match response {
                 Ok(value) => (value.to_string(), false),
                 Err(why) => (why, true),
             };
@@ -442,6 +447,7 @@ impl<'a> AgentLoop<'a> {
                     Ok(text) => (text, false),
                     Err(error) => (error.to_string(), true),
                 };
+            let text = self.with_team_board(text);
             self.rook.log(self.session, EventKind::ToolResult, DELEGATE, &text).ok();
             return (text, failed);
         }
@@ -454,6 +460,7 @@ impl<'a> AgentLoop<'a> {
 
         if call.name == SUBAGENTS {
             let text = self.subagents(&call.arguments, outcome, nursery).await;
+            let text = self.with_team_board(text);
             self.rook.log(self.session, EventKind::ToolResult, SUBAGENTS, &text).ok();
             return (text, false);
         }
@@ -472,27 +479,42 @@ impl<'a> AgentLoop<'a> {
         }
 
         if call.name == PLAN {
-            let steps: Vec<serde_json::Value> =
-                call.arguments.get("steps").and_then(|s| s.as_array()).cloned().unwrap_or_default();
-            let list: Vec<String> = steps
-                .iter()
-                .map(|s| {
-                    let done = s.get("done").and_then(serde_json::Value::as_bool).unwrap_or(false);
-                    let text = s.get("step").and_then(serde_json::Value::as_str).unwrap_or("");
-                    format!("- [{}] {text}", if done { "x" } else { " " })
-                })
-                .collect();
-            if list.is_empty() {
+            let Some(steps) = call
+                .arguments
+                .get("steps")
+                .and_then(serde_json::Value::as_array)
+                .filter(|steps| !steps.is_empty())
+            else {
                 return ("a plan needs at least one step".into(), true);
+            };
+            if self.turn_checklist && steps.len() > 32 {
+                return ("use at most 32 checklist steps".into(), true);
             }
-            let plan = list.join("\n");
-            if let Err(e) = self.rook.set_plan(self.session, &plan) {
+            let mut list = Vec::new();
+            let mut left = 0;
+            for step in steps {
+                let Some(text) = step["step"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return ("each plan step needs text".into(), true);
+                };
+                if step.get("done").is_some_and(|done| !done.is_boolean()) {
+                    return ("done must be a boolean".into(), true);
+                }
+                let done = step["done"] == true;
+                left += usize::from(!done);
+                list.push(format!(
+                    "- [{}] {}",
+                    if done { "x" } else { " " },
+                    text.replace(['\r', '\n'], " ")
+                ));
+            }
+            let plan = self.vault.redact(&list.join("\n"));
+            if self.turn_checklist {
+                if plan.len() > 3800 {
+                    return ("shorten the checklist to 3800 UTF-8 bytes".into(), true);
+                }
+            } else if let Err(e) = self.rook.set_plan(self.session, &plan) {
                 return (format!("could not keep the plan: {e}"), true);
             }
-            let left = steps
-                .iter()
-                .filter(|s| !s.get("done").and_then(serde_json::Value::as_bool).unwrap_or(false))
-                .count();
             let said = format!("plan kept, {left} step(s) left:\n{plan}");
             self.rook.log(self.session, EventKind::ToolResult, PLAN, &said).ok();
             return (said, false);
@@ -678,7 +700,7 @@ impl<'a> AgentLoop<'a> {
 
         // `_writing` is held across the call and dropped when it returns: the
         // window it protects is the one between the checkpoint and the write.
-        let (_writing, unprotected) = match self.checkpoint_before(call) {
+        let (_writing, unprotected, checkpoint) = match self.checkpoint_before(call) {
             Ok(pair) => pair,
             Err(refusal) => {
                 self.rook.log(self.session, EventKind::ToolResult, &call.name, &refusal).ok();
@@ -720,7 +742,18 @@ impl<'a> AgentLoop<'a> {
         // knows which, and had nowhere to say it.
         let (say, mut said) = tokio::sync::mpsc::unbounded_channel::<String>();
         let output_activity = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
+        let call_seq = if call.name == "ssh_workspace" {
+            crate::execution::current(self.rook, self.session)
+                .ok()
+                .flatten()
+                .and_then(|state| state.pending)
+                .filter(|op| op.tool == call.name)
+                .map(|op| op.call_seq)
+        } else {
+            None
+        };
         let ctx = rook_tools::ToolContext {
+            call_seq,
             elicitor: self.mcp_elicitor(call),
             session: Some(self.session),
             read_only: self.checking || self.review_only,
@@ -739,6 +772,12 @@ impl<'a> AgentLoop<'a> {
         let mut received = job_output();
         let mut sampling = tokio::time::interval(std::time::Duration::from_millis(500));
         sampling.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let review = checkpoint
+            .filter(|_| {
+                ctx.files.is_none()
+                    && matches!(call.name.as_str(), "write_file" | "edit_file" | "delete_file")
+            })
+            .map(|seq| crate::changes::review::Capture::new(self.rook, seq, &will_write));
         let calling = self.tools.call(&ctx, &call.name, &call.arguments);
         tokio::pin!(calling);
         let outcome = loop {
@@ -771,6 +810,13 @@ impl<'a> AgentLoop<'a> {
             Err(e) => rook_tools::ToolOutcome::error(format!("tool error: {e}")),
         };
         let mut outcome = outcome;
+        let hashes = outcome.meta.remove("_written_sha256");
+        if !outcome.is_error
+            && let Some(review) = review
+            && let Err(error) = review.finish(self.rook, self.session, hashes, call.name == "delete_file")
+        {
+            tracing::warn!("file review unavailable: {error}");
+        }
         if call.name == "run_command" {
             *self.launched_job.lock().unwrap_or_else(|e| e.into_inner()) =
                 outcome.meta.get("job").and_then(serde_json::Value::as_str).map(str::to_owned);

@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::AppState;
 
 #[derive(Default)]
-pub struct Tasks(pub(crate) Mutex<HashMap<String, Running>>);
+pub struct Tasks(pub(crate) Mutex<HashMap<String, Running>>, pub(crate) crate::acp::Reservations);
 
 type Observed = Arc<std::sync::Mutex<Option<Arc<crate::chat::activity::Observation>>>>;
 

@@ -1704,9 +1704,19 @@ impl Rook {
         if paths.is_empty() {
             return Ok(());
         }
+        self.checkpoint_record(session, label, paths, limits).map(|_| ())
+    }
+
+    pub(crate) fn checkpoint_record(
+        &self,
+        session: u128,
+        label: &str,
+        paths: &[PathBuf],
+        limits: &CaptureLimits,
+    ) -> Result<u64> {
         let (set, _) =
             fileset::capture_paths(&self.store, "checkpoint", label, &self.workspace, paths, limits)?;
-        self.store.append_event(
+        let seq = self.store.append_event(
             session,
             rook_store::NewEvent::new(
                 EventKind::Checkpoint,
@@ -1715,7 +1725,7 @@ impl Rook {
             )
             .label(label),
         )?;
-        Ok(())
+        Ok(seq)
     }
 
     pub fn log(&self, session: u128, kind: EventKind, label: &str, body: &str) -> Result<u64> {
@@ -1842,7 +1852,7 @@ impl Rook {
     /// A scan of the sessions, which is what a rewind can afford: it is asked
     /// for by hand, once, and the alternative is a list on the parent that has
     /// to be kept in step with the sessions themselves.
-    fn delegated_after(&self, session: u128, seq: u64) -> Result<Vec<u128>> {
+    pub(crate) fn delegated_after(&self, session: u128, seq: u64) -> Result<Vec<u128>> {
         let all = self.store.list_sessions()?;
         let mut found = Vec::new();
         let mut frontier = vec![session];
@@ -1873,12 +1883,28 @@ impl Rook {
 
     /// Save a new fact or a change to an existing one in a compatible scope.
     pub fn remember(&self, fact: Fact, note: Option<String>) -> Result<memory::Learned> {
+        self.remember_fact(fact, note, false)
+    }
+
+    /// Keep a project editor's writes within this exact scope even after a concurrent update.
+    pub fn remember_project_fact(&self, text: &str) -> Result<memory::Learned> {
+        let fact = Fact::new(text, memory::Scope::Project(self.workspace.display().to_string()));
+        self.remember_fact(fact, None, true)
+    }
+
+    fn remember_fact(&self, fact: Fact, note: Option<String>, exact: bool) -> Result<memory::Learned> {
         loop {
             let head = self.store.get_ref(MEMORY_HEAD)?;
             let mut book = match head {
                 Some(id) => MemoryBook::load(&self.store, &id)?,
                 None => MemoryBook::default(),
             };
+            if exact
+                && let Some(old) = book.get(&fact.id)
+                && (old.scope != fact.scope || old.text != fact.text)
+            {
+                return Ok(memory::Learned::ScopedElsewhere(old.scope.clone()));
+            }
             let learned = book.learn(fact.clone());
             if matches!(learned, memory::Learned::Unchanged | memory::Learned::ScopedElsewhere(_))
                 || self.save_memory(&book, note.clone(), head)?
@@ -1889,19 +1915,26 @@ impl Rook {
     }
 
     pub fn forget(&self, id_or_text: &str, note: Option<String>) -> Result<Option<Fact>> {
-        self.forget_fact(id_or_text, note, None)
+        self.forget_fact(id_or_text, note, |_| true)
     }
 
     /// Remove a fact only if it is visible to the agent in this workspace.
     pub(crate) fn forget_in_workspace(&self, id_or_text: &str, note: Option<String>) -> Result<Option<Fact>> {
-        self.forget_fact(id_or_text, note, Some(&self.workspace.display().to_string()))
+        let workspace = self.workspace.display().to_string();
+        self.forget_fact(id_or_text, note, |fact| fact.scope.applies_in(&workspace))
+    }
+
+    /// Only remove a fact owned by this project, never a global or inherited note.
+    pub fn forget_project_fact(&self, id: &str) -> Result<Option<Fact>> {
+        let scope = memory::Scope::Project(self.workspace.display().to_string());
+        self.forget_fact(id, None, |fact| fact.id == id && fact.scope == scope)
     }
 
     fn forget_fact(
         &self,
         id_or_text: &str,
         note: Option<String>,
-        workspace: Option<&str>,
+        allowed: impl Fn(&Fact) -> bool,
     ) -> Result<Option<Fact>> {
         loop {
             let head = self.store.get_ref(MEMORY_HEAD)?;
@@ -1909,9 +1942,7 @@ impl Rook {
                 Some(id) => MemoryBook::load(&self.store, &id)?,
                 None => MemoryBook::default(),
             };
-            let removed = book
-                .forget(id_or_text)
-                .filter(|fact| workspace.is_none_or(|workspace| fact.scope.applies_in(workspace)));
+            let removed = book.forget(id_or_text).filter(&allowed);
             if removed.is_none() || self.save_memory(&book, note.clone(), head)? {
                 return Ok(removed);
             }

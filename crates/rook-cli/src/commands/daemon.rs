@@ -6,12 +6,44 @@ use anyhow::{Result, bail};
 use rook_core::Rook;
 use std::path::PathBuf;
 
-pub(crate) fn cmd_acp(workspace: Option<PathBuf>) -> Result<()> {
+use rook_acp::ssh_project;
+
+pub(crate) fn cmd_acp(
+    workspace: Option<PathBuf>,
+    list: bool,
+    profile: Option<(String, String)>,
+    local: bool,
+    shared: bool,
+) -> Result<()> {
+    if list {
+        return ssh_project::list();
+    }
+    if profile.is_some() && workspace.is_some() {
+        bail!("--workspace cannot override an SSH project");
+    }
+    if shared && crate::source::ensure_acp_daemon()? {
+        let target = rook_acp::bridge::Target {
+            cwd: workspace.unwrap_or(std::env::current_dir()?).canonicalize()?,
+            profile,
+            local,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let result = runtime.block_on(rook_acp::bridge::relay(target));
+        // A pipe read on stdin can remain blocked after the daemon disconnects.
+        runtime.shutdown_background();
+        return result;
+    }
     // stdout carries the protocol, so logs must not: a stray line there is an
     // unparsable message to the editor.
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async move {
-        let rook = Rook::open(workspace)?;
+        let rook = match profile {
+            Some((name, id)) => ssh_project::open(name, id, None)?,
+            None => Rook::open(workspace)?,
+        };
+        if local && rook.config.execution_environment.native_workspace {
+            bail!("native SSH workspace configured; select an explicit SSH profile");
+        }
         rook_acp::serve_stdio(rook).await?;
         anyhow::Ok(())
     })

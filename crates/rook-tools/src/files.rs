@@ -4,6 +4,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use rook_llm::ToolSpec;
 
@@ -312,6 +313,10 @@ impl Tool for WriteFile {
         ))
         .with("created", !existed)
         .with(
+            "_written_sha256",
+            json!([[path.to_string_lossy(), format!("{:x}", Sha256::digest(content.as_bytes()))]]),
+        )
+        .with(
             "file_changes",
             json!({"files":[changes::file(&path, before.as_deref(), &content)],"omitted_files":0}),
         ))
@@ -619,7 +624,13 @@ impl Tool for EditFile {
             .take(HUNKS_SHOWN)
             .map(|(path, text, before)| changes::file(path, Some(before), text))
             .collect();
-        Ok(ToolOutcome::ok(said).with("occurrences", replaced as u64).with(
+        let hashes: Vec<_> = edited
+            .iter()
+            .map(|(path, text, _)| {
+                json!([path.to_string_lossy(), format!("{:x}", Sha256::digest(text.as_bytes()))])
+            })
+            .collect();
+        Ok(ToolOutcome::ok(said).with("_written_sha256", hashes).with("occurrences", replaced as u64).with(
             "file_changes",
             json!({"files":changes,"omitted_files":edited.len().saturating_sub(HUNKS_SHOWN)}),
         ))

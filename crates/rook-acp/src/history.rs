@@ -145,7 +145,7 @@ async fn text(
     Ok(())
 }
 
-fn admitted_body(rook: &Rook, event: &Event, maximum: usize) -> Result<Vec<u8>, Error> {
+pub(super) fn admitted_body(rook: &Rook, event: &Event, maximum: usize) -> Result<Vec<u8>, Error> {
     let meta = rook
         .store
         .stat_object(&event.record.body)
@@ -199,7 +199,12 @@ async fn attachment(rook: &Rook, peer: &Peer, session: &str, event: &Event, id: 
 
 /// No per-session history count cap: admit only bounded metadata pages and one
 /// text/image frame at a time, awaiting the shared queue between chunks.
-pub(super) async fn replay(rook: &Rook, peer: &Peer, session: u128) -> Result<u64, Error> {
+pub(super) async fn replay(
+    rook: &Rook,
+    peer: &Peer,
+    session: u128,
+    tool_previews: bool,
+) -> Result<u64, Error> {
     let through = rook
         .store
         .get_session_limited(session, 64 * 1024)
@@ -239,11 +244,23 @@ pub(super) async fn replay(rook: &Rook, peer: &Peer, session: u128) -> Result<u6
                 }
                 EventKind::ToolCall => {
                     let name = rook_tools::elide_middle(&event.record.label, 256);
+                    let bytes = admitted_body(rook, event, rook.config.server.acp_history_body_bytes)?;
+                    let args = std::str::from_utf8(&bytes).map_err(error)?;
+                    let title = if tool_previews && args.len() <= 65536 {
+                        let description = rook_core::calls::doing(
+                            &name,
+                            serde_json::from_str(args).ok().as_ref(),
+                            &rook.workspace,
+                        );
+                        super::preview::mask_result(description, &super::setup::secrets(rook))
+                    } else {
+                        name.clone()
+                    };
                     let mut params = crate::protocol::tool_call(
                         &wire,
                         &id,
                         &name,
-                        &name,
+                        &title,
                         crate::protocol::tool_kind(&name),
                     );
                     // Saved admission is no claim that a command is live now.
@@ -251,7 +268,7 @@ pub(super) async fn replay(rook: &Rook, peer: &Peer, session: u128) -> Result<u6
                     params["update"]["_meta"]["rook"] =
                         serde_json::json!({"historical":true,"event":event.seq});
                     peer.notify_wait("session/update", &params).await?;
-                    raw(rook, peer, &wire, event, &Target::Tool(&id)).await?;
+                    text(peer, &wire, event, &Target::Tool(&id), args).await?;
                     pending = Some(id);
                 }
                 EventKind::ToolResult => {
@@ -271,7 +288,9 @@ pub(super) async fn replay(rook: &Rook, peer: &Peer, session: u128) -> Result<u6
                         peer.notify_wait("session/update", &params).await?;
                         id
                     };
-                    raw(rook, peer, &wire, event, &Target::Tool(&id)).await?;
+                    let bytes = admitted_body(rook, event, rook.config.server.acp_history_body_bytes)?;
+                    let result = std::str::from_utf8(&bytes).map_err(error)?;
+                    text(peer, &wire, event, &Target::Tool(&id), result).await?;
                     let details = rook.transcript_entry(session, event.seq, 0).map_err(error)?.entry;
                     if let Some(seq) = details.image_note {
                         let companion =
@@ -312,11 +331,29 @@ pub(super) async fn replay(rook: &Rook, peer: &Peer, session: u128) -> Result<u6
                         }
                     }
                     if let Some(measurement) = details.tool_measurement {
-                        peer.notify_wait(
-                            "session/update",
-                            &crate::protocol::tool_call_done(&wire, &id, measurement.failed),
-                        )
-                        .await?;
+                        let mut update = crate::protocol::tool_call_done(&wire, &id, measurement.failed);
+                        if tool_previews {
+                            let meta = &mut update["update"]["_meta"]["rook"];
+                            super::preview::attach_facts(
+                                meta,
+                                details.change_note.is_some(),
+                                details.tool_details.as_ref(),
+                            );
+                            meta["durationMs"] = measurement.duration_ms.into();
+                            meta["resultSeq"] = event.seq.into();
+                            meta["resultObject"] = event.record.body.to_hex().into();
+                        }
+                        if tool_previews && result.len() <= 1 << 20 {
+                            super::preview::attach_native(&mut update, event, result);
+                            super::preview::attach_result(
+                                &mut update,
+                                event.seq,
+                                &event.record.label,
+                                result,
+                                &super::setup::secrets(rook),
+                            );
+                        }
+                        peer.notify_wait("session/update", &update).await?;
                     }
                 }
                 // Provider state, checkpoints and receipts are not conversation

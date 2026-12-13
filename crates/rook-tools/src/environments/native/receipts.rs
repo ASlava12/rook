@@ -13,9 +13,19 @@ const MAX_BYTES: usize = 65536;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_seq: Option<u64>,
     pub path: String,
     pub kind: String,
     pub status: String,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub timed_out: bool,
     pub before_sha256: Option<String>,
     pub after_sha256: Option<String>,
     pub arguments_sha256: Option<String>,
@@ -32,6 +42,7 @@ pub(super) struct Receipts {
     pub identity: String,
     pub owner: String,
     max: usize,
+    call_seq: Option<u64>,
 }
 impl Receipts {
     pub fn new(ctx: &ToolContext, settings: &Settings) -> Result<Self> {
@@ -48,6 +59,7 @@ impl Receipts {
             identity: super::super::identity(&(host, program, remote_workspace, &ctx.workspace))?,
             owner: ulid::Ulid::from(session).to_string(),
             max: settings.max_calls,
+            call_seq: ctx.call_seq,
         })
     }
     fn files(&self) -> Result<RecoveryFiles> {
@@ -107,6 +119,11 @@ impl Receipts {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("native receipt byte budget reached before mutation"));
         }
+        // Polls commonly leave the same durable state. Avoid rewriting and
+        // syncing the entire ledger when only the live byte count changed.
+        if old.as_deref() == Some(bytes.as_slice()) {
+            return Ok(result);
+        }
         if !files
             .replace_checked(&self.path(), old.as_deref(), old.as_ref().map(|_| 0o600), Some(&bytes), 0o600)
             .map_err(|_| invalid("cannot persist native receipt"))?
@@ -115,10 +132,17 @@ impl Receipts {
         }
         Ok(result)
     }
-    pub fn begin(&self, path: &str, kind: &str) -> Result<String> {
+    pub fn begin(&self, path: &str, kind: &str, background: bool) -> Result<String> {
         let call = ulid::Ulid::generate().to_string();
         self.change(|ledger| {
-            if ledger.entries.values().any(|e|["preparing","prepared","unknown"].contains(&e.status.as_str())) {return Err(invalid("a native outcome is unresolved; inspect and undo its exact receipt before a new mutation"));}
+            if let Some(entry) = ledger.entries.values().find(|e| {
+                ["preparing", "prepared", "unknown"].contains(&e.status.as_str())
+            }) {
+                return Err(invalid(format!(
+                    "unresolved SSH operation {}; inspect this checkpoint before another mutation. Never replay the original command",
+                    entry.call
+                )));
+            }
             if ledger.entries.len() >= self.max {
                 return Err(invalid(
                     "native max_calls reached; retain and review checkpoints before another mutation",
@@ -128,9 +152,14 @@ impl Receipts {
                 call.clone(),
                 Entry {
                     call: call.clone(),
+                    call_seq: self.call_seq,
                     path: path.into(),
                     kind: kind.into(),
                     status: "preparing".into(),
+                    background,
+                    exit_code: None,
+                    interrupted: false,
+                    timed_out: false,
                     before_sha256: None,
                     after_sha256: None,
                     arguments_sha256: None,
@@ -199,6 +228,15 @@ impl Receipts {
             }
             if entry.status == "applied" && status == "prepared" {
                 return Err(invalid("stale native preparation cannot replace an applied receipt"));
+            }
+            if entry.background && status == "applied" {
+                let execution = &value["execution"];
+                if execution["background"] != true || execution["quiet"] != true {
+                    return Err(invalid("background process cleanup is unconfirmed"));
+                }
+                entry.exit_code = execution["code"].as_i64().and_then(|n| i32::try_from(n).ok());
+                entry.interrupted = execution["interrupted"] == true;
+                entry.timed_out = execution["timed_out"] == true;
             }
             let was_unknown = entry.status == "unknown";
             entry.status = match status {

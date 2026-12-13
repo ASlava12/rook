@@ -921,6 +921,22 @@ impl Store {
         Ok(ids)
     }
 
+    /// Newest-first key-only scan; an exclusive cursor also survives session deletion.
+    pub fn session_ids_before(&self, before: Option<u128>, limit: usize) -> Result<Vec<u128>> {
+        let Some(end) = before.map_or(Some(u128::MAX), |id| id.checked_sub(1)) else { return Ok(Vec::new()) };
+        let txn = self.db.begin_read()?;
+        let sessions = txn.open_table(schema::SESSIONS)?;
+        let end = schema::session_key(end);
+        let mut ids = Vec::new();
+        for entry in sessions.range(..=end.as_slice())?.rev().take(limit) {
+            let (key, _) = entry?;
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(key.value());
+            ids.push(u128::from_be_bytes(bytes));
+        }
+        Ok(ids)
+    }
+
     /// Append one event. The body is stored as an object, so a repeated payload
     /// costs only the ~50-byte log record.
     pub fn append_event(&self, session: u128, event: NewEvent<'_>) -> Result<u64> {

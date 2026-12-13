@@ -7,6 +7,7 @@
 //! accident.
 
 mod a2a;
+mod acp;
 mod agent_api;
 mod api;
 mod chat;
@@ -476,6 +477,13 @@ async fn serve() -> Result<()> {
     let addr = listener.local_addr().unwrap_or(addr);
     tracing::info!("rookd listening on http://{addr}");
     let address_file = rook_core::paths::daemon_address_file();
+    let editors = match acp::start(state.clone()).await {
+        Ok(editor) => Some(editor),
+        Err(error) => {
+            tracing::warn!(%error, "local ACP unavailable");
+            None
+        }
+    };
     publish_address(&address_file, &format!("http://{addr}"));
     println!("rook API:     http://{addr}/api/health");
 
@@ -485,6 +493,9 @@ async fn serve() -> Result<()> {
     // a daemon still holding the lock meets it with the error this ordering
     // exists to prevent — which is what a restart hit, every time, on the
     // daemon it had just stopped.
+    if let Some(editors) = editors {
+        editors.stop().await;
+    }
     drain.abort();
     let _ = drain.await;
     telegram.abort();

@@ -165,6 +165,15 @@ pub(crate) fn cmd_models(
 /// minute ago.
 pub(crate) fn cmd_config(cmd: ConfigCmd, json: bool) -> Result<()> {
     match cmd {
+        ConfigCmd::Extensions { set, revision } => {
+            let path = rook_core::paths::config_file();
+            let mut editor = rook_core::config::edit::Editor::open(path)
+                .map_err(|_| anyhow::anyhow!("could not open user config.toml"))?;
+            let report =
+                editor.extensions(set.as_deref(), revision.as_deref()).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         ConfigCmd::Edit => {
             anyhow::ensure!(!json, "rook config edit is interactive; omit --json");
             super::config_edit::run()

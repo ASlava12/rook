@@ -12,15 +12,22 @@ static QUESTIONS: LazyLock<Arc<tokio::sync::Semaphore>> =
 /// Dropping this future cancels only this auxiliary request. No task is detached,
 /// no message is queued, and the existing aside route accounts for its own usage.
 pub async fn reply(rook: &Rook, session: u128, request: Request) -> Reply {
-    reply_using(rook, session, request, |model| Ok(crate::models::chosen(&rook.config, model)?.into()))
-        .await
-        .unwrap_or_else(|error| Reply::Failed {
-            question: None,
-            error: crate::Vault::load()
-                .unwrap_or_else(|_| crate::Vault::empty())
-                .redact_bounded(&error.to_string(), 4096)
-                .unwrap_or_else(|| "side question failed; the diagnostic exceeds its display limit".into()),
-        })
+    let explicit = request.model.is_some();
+    reply_using(rook, session, request, |model| {
+        if explicit {
+            Ok(crate::models::chosen(&rook.config, model)?.into())
+        } else {
+            Ok(rook.aside_provider(session, model)?.into())
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Reply::Failed {
+        question: None,
+        error: crate::Vault::load()
+            .unwrap_or_else(|_| crate::Vault::empty())
+            .redact_bounded(&error.to_string(), 4096)
+            .unwrap_or_else(|| "side question failed; the diagnostic exceeds its display limit".into()),
+    })
 }
 
 async fn reply_using(

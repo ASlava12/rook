@@ -43,6 +43,8 @@ struct Receipt {
 }
 #[derive(Default)]
 struct State {
+    board: super::team::Board,
+    saved: Option<super::team::Saved>,
     peers: BTreeMap<u128, Peer>,
     receipts: Vec<Receipt>,
 }
@@ -55,7 +57,72 @@ pub(super) struct Mailboxes {
     peers: usize,
 }
 
+/// Read-only access to the live board. A subscriber cannot prolong membership
+/// or see pending messages, permissions or private tool inputs.
+#[derive(Clone, Default)]
+pub struct TeamMonitor(Arc<Mutex<std::sync::Weak<Mailboxes>>>);
+impl TeamMonitor {
+    pub(super) fn observe(&self, mailboxes: &Arc<Mailboxes>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(mailboxes);
+    }
+    pub fn snapshot(&self) -> Option<Value> {
+        let mailboxes = self.0.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+        let state = mailboxes.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(json!(&state.board))
+    }
+}
+pub(super) struct Assignment {
+    mailboxes: Arc<Mailboxes>,
+    role: String,
+    session: u128,
+    pub(super) context: String,
+}
+impl Assignment {
+    pub(super) fn finish(&self, rook: &crate::Rook, reply: &str, done: bool) -> Result<()> {
+        let mut state = self.mailboxes.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = state.board.clone();
+        next.returned(&self.role, self.session, reply, done).map_err(CoreError::Other)?;
+        state
+            .saved
+            .as_mut()
+            .ok_or_else(|| CoreError::Other("named board missing".into()))?
+            .save(rook, &next)
+            .map_err(CoreError::Other)?;
+        state.board = next;
+        Ok(())
+    }
+}
+impl Drop for Assignment {
+    fn drop(&mut self) {
+        self.mailboxes
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .board
+            .interrupt_role(&self.role, self.session);
+    }
+}
 impl Mailboxes {
+    pub(super) fn assign(
+        self: &Arc<Self>,
+        rook: &crate::Rook,
+        role: &str,
+        session: u128,
+        task: &str,
+    ) -> Result<Assignment> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = state.board.clone();
+        let context = next.assign(role, session, task).map_err(CoreError::Other)?;
+        state
+            .saved
+            .as_mut()
+            .ok_or_else(|| CoreError::Other("named board missing".into()))?
+            .save(rook, &next)
+            .map_err(CoreError::Other)?;
+        state.board = next;
+        Ok(Assignment { mailboxes: self.clone(), role: role.to_owned(), session, context })
+    }
+
     pub(super) fn new(config: &crate::config::AgentConfig) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
@@ -64,6 +131,14 @@ impl Mailboxes {
             total: config.max_agent_messages_per_turn.min(4096),
             peers: config.max_subagents_per_turn.saturating_add(1).min(4096),
         })
+    }
+
+    pub(super) fn open_board(&self, rook: &crate::Rook, session: u128, name: &str) -> Result<()> {
+        let (saved, board) = super::team::Saved::open(rook, session, name)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.board = board;
+        state.saved = Some(saved);
+        Ok(())
     }
 
     pub(super) fn join(
@@ -155,6 +230,7 @@ impl Drop for Membership {
             peer.inbox.clear();
         }
         let id = rook_store::format_session_id(self.session);
+        state.board.leave(&id);
         for receipt in &mut state.receipts {
             if receipt.to == id && receipt.state == "queued" {
                 receipt.state = "recipient_closed";
@@ -169,6 +245,41 @@ impl AgentLoop<'_> {
             messages.push(rook_llm::Message::user(text));
         }
         Ok(())
+    }
+
+    // Keep the worker snapshot on the lead's own recorded result even when
+    // the model finishes without calling list. Only the engine writes line 1.
+    pub(super) fn with_team_board(&self, report: String) -> String {
+        if self.team_tasks
+            && let Ok(board) = self.team_task(&json!({"action":"list"}))
+        {
+            return format!("rook-team-v1 {board}\n{report}");
+        }
+        report
+    }
+
+    pub(super) fn team_task(&self, args: &Value) -> std::result::Result<Value, String> {
+        if !self.team_tasks || self.review_only || self.checking {
+            return Err("task board unavailable for this request".into());
+        }
+        let mut state = self.mailboxes.state.lock().unwrap_or_else(|e| e.into_inner());
+        let lead = state
+            .peers
+            .get(&self.session)
+            .filter(|p| p.active)
+            .ok_or("not an active member")?
+            .parent
+            .is_none();
+        let mut next = state.board.clone();
+        let mut result = next.update(self.session, lead, args.clone(), |text| self.vault.redact(text))?;
+        if let Some(saved) = &mut state.saved {
+            if !result["changed"].is_null() {
+                saved.save(self.rook, &next)?;
+            }
+            result["name"] = json!(saved.name());
+        }
+        state.board = next;
+        Ok(result)
     }
 
     pub(super) fn agent_message(&self, args: &Value) -> std::result::Result<Value, String> {
@@ -265,6 +376,46 @@ mod tests {
         async fn complete(&self, _: rook_llm::Request) -> rook_llm::Result<rook_llm::Response> {
             unreachable!("tool admission tests never contact a model")
         }
+    }
+
+    #[test]
+    fn team_board_concurrent_claim_and_worker_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = crate::Rook::from_parts(
+            rook_store::Store::open(dir.path()).unwrap(),
+            crate::Config::default(),
+            rook_skills::Environment::bare("linux", "x86_64", "test"),
+            rook_skills::SkillIndex::default(),
+            dir.path().to_path_buf(),
+        );
+        let mut lead = AgentLoop::new(&rook, Arc::new(Silent), 1);
+        let _lead = lead.mailboxes.join(1, None, "lead").unwrap();
+        let create = json!({"action":"create","title":"one"});
+        assert!(lead.team_task(&create).is_err());
+        lead.team_tasks = true;
+        lead.team_task(&create).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let workers = [2, 3].map(|id| {
+            let membership = lead.mailboxes.join(id, Some(1), "worker").unwrap();
+            let mut agent = AgentLoop::new(&rook, Arc::new(Silent), id);
+            agent.team_tasks = true;
+            agent.mailboxes = lead.mailboxes.clone();
+            (membership, agent)
+        });
+        let winners = std::thread::scope(|scope| {
+            let handles = workers.each_ref().map(|(_, agent)| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    agent.team_task(&json!({"action":"claim","id":1})).is_ok()
+                })
+            });
+            handles.map(|h| h.join().unwrap())
+        });
+        assert_ne!(winners[0], winners[1]);
+        let claim = json!({"action":"claim","id":1});
+        assert!(lead.team_task(&claim).is_err());
+        drop(workers);
+        assert!(lead.team_task(&claim).is_ok());
     }
 
     #[test]

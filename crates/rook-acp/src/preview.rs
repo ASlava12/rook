@@ -26,7 +26,44 @@ pub(super) fn prefix(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+#[derive(Default)]
+struct Inbox {
+    // At most one outstanding message. Keep the sequence after delivery so
+    // retransmission cannot repeat an instruction within this delegation.
+    input: Option<String>,
+    sequence: u64,
+    heard: u64,
+}
+impl Inbox {
+    fn push(&mut self, p: &serde_json::Value) -> bool {
+        let text = p["text"].as_str().unwrap_or("").trim();
+        if self.heard != self.sequence
+            || self.sequence >= 32
+            || p["sequence"].as_u64() != Some(self.sequence + 1)
+            || text.is_empty()
+            || text.len() > 4096
+        {
+            return false;
+        }
+        self.input = Some(text.to_owned());
+        self.sequence += 1;
+        true
+    }
+    fn take(&mut self) -> Option<(u64, String)> {
+        Some((self.sequence, self.input.take()?))
+    }
+    fn acknowledge(&mut self, id: u64) -> bool {
+        if self.input.is_some() || self.sequence != id || self.heard >= id {
+            return false;
+        }
+        self.heard = id;
+        true
+    }
+}
 struct Child {
+    inbox: Inbox,
+    listening: bool,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
     parent: u128,
     turn: String,
     message: u64,
@@ -40,13 +77,217 @@ pub(super) struct Preview {
     rook: Arc<Rook>,
     peer: Arc<Peer>,
     root: u128,
+    pub(super) allow_child_stop: bool,
+    pub(super) allow_child_input: bool,
+    pub(super) tool_previews: bool,
+    steering: Option<(String, Mutex<Inbox>)>,
+    pub(super) child_results: bool,
     subagents: bool,
     compaction: bool,
     children: Mutex<HashMap<u128, Child>>,
 }
+pub(super) fn mask_result(mut text: String, secrets: &[String]) -> String {
+    for secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[redacted]");
+        }
+    }
+    text
+}
+
+// The engine renders committed plan results in a single canonical format.
+// Omit malformed or oversized lists instead of advertising partial progress.
+fn checklist(text: &str) -> Option<serde_json::Value> {
+    if text.len() > 4096 {
+        return None;
+    }
+    let mut lines = text.lines();
+    let left =
+        lines.next()?.strip_prefix("plan kept, ")?.strip_suffix(" step(s) left:")?.parse::<usize>().ok()?;
+    let mut remaining = 0;
+    let mut rows = Vec::new();
+    for line in lines {
+        let (done, step) = if let Some(step) = line.strip_prefix("- [x] ") {
+            (true, step)
+        } else {
+            remaining += 1;
+            (false, line.strip_prefix("- [ ] ")?)
+        };
+        if rows.len() == 32 || step.trim().is_empty() {
+            return None;
+        }
+        rows.push(serde_json::json!({"done":done,"step":step}));
+    }
+    (!rows.is_empty() && left == remaining).then_some(rows.into())
+}
+
+// Keep both the start of the response and diagnostics at the end. Only
+// verified text results qualify, never the model's arguments or reasoning.
+pub(super) fn attach_result(
+    update: &mut serde_json::Value,
+    seq: u64,
+    tool: &str,
+    text: &str,
+    secrets: &[String],
+) {
+    let safe = mask_result(text.to_owned(), secrets);
+    let snapshot = match tool {
+        "team_tasks" => Some(safe.as_str()),
+        "delegate" | "subagents" => safe.strip_prefix("rook-team-v1 ").and_then(|s| s.lines().next()),
+        _ => None,
+    };
+    if update["update"]["status"] == "completed"
+        && let Some(data) = snapshot.filter(|s| s.len() <= 64 * 1024)
+        && let Ok(board) = serde_json::from_str::<serde_json::Value>(data)
+        && board["tasks"].as_array().is_some_and(|tasks| tasks.len() <= 32)
+    {
+        update["update"]["_meta"]["rook"]["teamBoard"] = board;
+    }
+    if tool == rook_core::agent::PLAN
+        && update["update"]["status"] == "completed"
+        && let Some(steps) = checklist(&safe)
+    {
+        update["update"]["_meta"]["rook"]["checklist"] = steps;
+    }
+    let meta = &mut update["update"]["_meta"]["rook"];
+    meta["resultSeq"] = seq.into();
+    let safe = if meta.get("teamBoard").is_some() && tool != "team_tasks" {
+        safe.split_once('\n').map(|(_, report)| report.to_owned()).unwrap_or_default()
+    } else {
+        safe
+    };
+    meta["resultPreview"] = if safe.len() <= 4096 {
+        safe.into()
+    } else {
+        let head = prefix(&safe, 1360);
+        let tail = &safe[prefix(&safe, safe.len() - 2700).len()..];
+        format!("{head}\n[…]\n{tail}").into()
+    };
+}
+
+// Keep identifiers, environment names and MCP addresses out of the envelope.
+pub(super) fn attach_facts(
+    meta: &mut serde_json::Value,
+    changes: bool,
+    details: Option<&rook_core::transcript::ToolDetails>,
+) {
+    use rook_core::transcript::ToolResultDetails;
+    use serde_json::json;
+    if changes {
+        meta["savedChanges"] = true.into();
+    }
+    if let Some(details) = details {
+        meta["facts"] = match &details.result {
+            ToolResultDetails::Command { exit_code, timed_out, running, .. } => {
+                json!({"type":"command","exitCode":exit_code,"timedOut":timed_out,"running":running})
+            }
+            ToolResultDetails::Search { matches, files_scanned, complete } => {
+                json!({"type":"search","matches":matches,"files":files_scanned,"complete":complete})
+            }
+            ToolResultDetails::Mcp { text_blocks, resource_blocks, unsupported_blocks, images, .. } => {
+                json!({"type":"mcp","texts":text_blocks,"resources":resource_blocks,"unsupported":unsupported_blocks,"images":images.len()})
+            }
+        };
+    }
+}
+
+// A native workspace reports an owned receipt in its structured envelope.
+// Only expose a link. NativeInspect rechecks ownership and workspace identity.
+pub(super) fn attach_native(update: &mut serde_json::Value, event: &rook_store::Event, text: &str) {
+    use serde_json::{Value, json};
+    if event.record.label != "ssh_workspace" || event.record.kind != rook_store::EventKind::ToolResult {
+        return;
+    }
+    let Some(Ok(report)) = serde_json::Deserializer::from_str(text).into_iter::<Value>().next() else {
+        return;
+    };
+    let row = &report["receipt"];
+    let obs = &report["observation"];
+    let Some(call) = row["call"].as_str().filter(|s| rook_store::parse_session_id(s).is_some()) else {
+        return;
+    };
+    // The local undo ledger deliberately records an unfinished mutation as
+    // unknown. A matching remote observation still confirms a background start.
+    let started = row["kind"] == "run"
+        && row["background"] == true
+        && row["status"] == "unknown"
+        && obs["status"] == "running"
+        && obs["execution"]["background"] == true
+        && obs["execution"]["started"] == true;
+    if obs["owner"] != rook_store::format_session_id(event.session)
+        || obs["call"] != call
+        || (!started && obs["status"] != row["status"])
+        || obs["kind"] != row["kind"]
+        || row["kind"] != report["operation"]
+    {
+        return;
+    }
+    let meta = &mut update["update"]["_meta"]["rook"];
+    match row["kind"].as_str() {
+        Some("edit" | "write") if row["status"] == "applied" => meta["nativeChange"] = call.into(),
+        Some("run") if started => {
+            meta["facts"] = json!({"type":"command","running":true});
+        }
+        Some("run") if row["status"] == "applied" && obs["execution"]["quiet"] == true => {
+            let execution = &obs["execution"];
+            meta["facts"] = json!({"type":"command","exitCode":execution["code"].as_i64(),
+                "timedOut":execution["timed_out"]==true,"interrupted":execution["interrupted"]==true});
+        }
+        _ => {}
+    }
+}
+
 impl Preview {
+    pub(super) fn tool_done(
+        &self,
+        session: u128,
+        name: &str,
+        seq: Option<u64>,
+        id: &str,
+        failed: bool,
+    ) -> serde_json::Value {
+        let mut update = protocol::tool_call_done(&rook_store::format_session_id(session), id, failed);
+        let server = &self.rook.config.server;
+        if self.tool_previews
+            && let Some(seq) = seq
+            && let Ok(events) =
+                self.rook.store.events_bounded(session, seq, 1, server.chat_queue_bytes.min(65536))
+            && let Some(event) = events.first()
+            && event.seq == seq
+            && event.record.kind == rook_store::EventKind::ToolResult
+            && event.record.label == name
+        {
+            let meta = &mut update["update"]["_meta"]["rook"];
+            meta["resultSeq"] = seq.into();
+            meta["resultObject"] = event.record.body.to_hex().into();
+            if let Ok((changes, details)) = self.rook.tool_annotations(event) {
+                attach_facts(meta, changes.is_some(), details.as_ref());
+            }
+            if let Ok(bytes) =
+                super::history::admitted_body(&self.rook, event, server.acp_history_body_bytes.min(1 << 20))
+                && let Ok(text) = std::str::from_utf8(&bytes)
+            {
+                attach_native(&mut update, event, text);
+                attach_result(&mut update, seq, name, text, &super::setup::secrets(&self.rook));
+            }
+        }
+        update
+    }
+
     pub fn new(rook: Arc<Rook>, peer: Arc<Peer>, root: u128, subagents: bool, compaction: bool) -> Self {
-        Self { rook, peer, root, subagents, compaction, children: Mutex::new(HashMap::new()) }
+        Self {
+            allow_child_input: false,
+            tool_previews: false,
+            steering: None,
+            child_results: false,
+            allow_child_stop: false,
+            rook,
+            peer,
+            root,
+            subagents,
+            compaction,
+            children: Mutex::new(HashMap::new()),
+        }
     }
     fn update(&self, session: u128, update: serde_json::Value) {
         self.peer.notify(
@@ -83,6 +324,9 @@ impl Preview {
         children.insert(
             child,
             Child {
+                cancel: None,
+                inbox: Inbox::default(),
+                listening: running && self.allow_child_input,
                 parent,
                 turn: rook_store::format_session_id(rook_store::new_session_id()),
                 message: 0,
@@ -93,8 +337,7 @@ impl Preview {
             },
         );
         // The association precedes every child-addressed event/request. The
-        // runtime has no independently cancellable child handle, so no control
-        // is advertised. Descriptions are display metadata, not copied prompts.
+        // Only a live delegation can register a stop handle after this announcement.
         self.update(
             parent,
             serde_json::json!({
@@ -181,13 +424,10 @@ impl Preview {
                     ),
                 );
             }
-            Progress::ToolDone { failed, .. } => {
+            Progress::ToolDone { name, failed, result_seq } => {
                 let id = format!("{}:call_{}", child.turn, child.finished);
                 child.finished += 1;
-                self.peer.notify(
-                    "session/update",
-                    protocol::tool_call_done(&rook_store::format_session_id(session), &id, *failed),
-                );
+                self.peer.notify("session/update", self.tool_done(session, name, *result_seq, &id, *failed));
             }
             Progress::Context { used, size } => self.peer.notify(
                 "session/update",
@@ -221,6 +461,66 @@ impl Preview {
             left = &left[part.len()..];
         }
     }
+    pub fn enable_steering(&mut self) {
+        let token = rook_store::format_session_id(rook_store::new_session_id());
+        let inbox = Inbox::default();
+        self.steering_status(&token, &inbox);
+        self.steering = Some((token, Mutex::new(inbox)));
+    }
+    fn steering_status(&self, token: &str, inbox: &Inbox) {
+        self.peer.notify(
+            "_rook/steering",
+            serde_json::json!({
+                "sessionId":rook_store::format_session_id(self.root),
+                "turn":token,"queued":inbox.sequence,"received":inbox.heard,
+            }),
+        );
+    }
+    pub fn steer(&self, p: &serde_json::Value) -> bool {
+        let Some((token, inbox)) = &self.steering else { return false };
+        if p["turn"].as_str() != Some(token.as_str()) {
+            return false;
+        }
+        let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        if !inbox.push(p) {
+            return false;
+        }
+        self.steering_status(token, &inbox);
+        true
+    }
+    fn input_status(&self, id: u128, child: &Child) {
+        self.update(
+            child.parent,
+            serde_json::json!({
+                "sessionUpdate":"subagent_update","sessionId":rook_store::format_session_id(id),
+                "state":child.state,"_meta":{"rook":{"messageChild":child.listening,
+                    "queued":child.inbox.sequence,"received":child.inbox.heard}}
+            }),
+        );
+    }
+    pub fn message_child(&self, p: &serde_json::Value) -> bool {
+        let Some(id) = p["childId"].as_str().and_then(rook_store::parse_session_id) else { return false };
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = children.get_mut(&id) else { return false };
+        if !child.listening || !child.inbox.push(p) {
+            return false;
+        }
+        self.input_status(id, child);
+        true
+    }
+    pub fn cancel_child(&self, id: &str) -> bool {
+        let Some(child) = rook_store::parse_session_id(id) else { return false };
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        children
+            .get_mut(&child)
+            .and_then(|c| {
+                c.listening = false;
+                c.inbox.input = None;
+                c.cancel.take()
+            })
+            .is_some_and(|tx| tx.send(()).is_ok())
+    }
+
     pub fn snapshot(&self) {
         let children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         let mut queue = std::collections::VecDeque::from([self.root]);
@@ -273,6 +573,8 @@ impl Preview {
         let mut pages = 0;
         let mut truncated = false;
         let mut compactions = 0;
+        // Leave capacity for root history and metadata even with many children.
+        let mut result_bytes = (self.peer.outbound.byte_limit() / 12).min(256 * 1024);
         while let Some(parent) = queue.pop_front() {
             if visited.contains(&parent) {
                 continue;
@@ -347,10 +649,30 @@ impl Preview {
                     };
                     self.announce(parent, child, &node.title, false);
                     if let Some(outcome) = self.rook.completed_turn(child)? {
+                        if self.child_results {
+                            let shown = prefix(&outcome.reply, result_bytes.min(32768));
+                            result_bytes -= shown.len();
+                            truncated |= shown.len() < outcome.reply.len();
+                            self.narrative_to(child, shown, "saved-result", false, Some(parent));
+                        }
                         self.association(
                             parent,
                             child,
                             serde_json::json!({"state":"idle", "stopReason":child_stop(&outcome.stopped)}),
+                        );
+                    } else if self.child_results
+                        && let Some(meta) = self.rook.store.get_session_limited(child, 64 * 1024)?
+                        && self.rook.store.events(child, meta.next_seq.saturating_sub(8), 8)?.iter().any(
+                            |e| {
+                                e.record.kind == rook_store::EventKind::Note
+                                    && e.record.label == "delegation.cancelled"
+                            },
+                        )
+                    {
+                        self.association(
+                            parent,
+                            child,
+                            serde_json::json!({"state":"idle","stopReason":"cancelled"}),
                         );
                     }
                     if queue.len() < 64 {
@@ -389,6 +711,55 @@ fn child_stop(reason: &str) -> &str {
     }
 }
 impl Observer for Preview {
+    fn take_instruction(&self, session: u128) -> Option<(u64, String)> {
+        if session == self.root {
+            return self.steering.as_ref()?.1.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        if !self.allow_child_input {
+            return None;
+        }
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        let child = children.get_mut(&session)?;
+        child.inbox.take()
+    }
+    fn instruction_received(&self, session: u128, id: u64) {
+        if session == self.root {
+            if let Some((token, inbox)) = &self.steering {
+                let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                if inbox.acknowledge(id) {
+                    self.steering_status(token, &inbox);
+                }
+            }
+            return;
+        }
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = children.get_mut(&session)
+            && child.inbox.acknowledge(id)
+        {
+            self.input_status(session, child);
+        }
+    }
+    fn child_cancellation(&self, child: u128) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
+        let known = children.get_mut(&child)?;
+        if known.listening {
+            self.input_status(child, known);
+        }
+        if !self.allow_child_stop {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        known.cancel = Some(tx);
+        self.update(
+            known.parent,
+            serde_json::json!({
+                "sessionUpdate":"subagent_update","sessionId":rook_store::format_session_id(child),
+                "state":known.state, "_meta":{"rook":{"cancelChild":true}}
+            }),
+        );
+        Some(rx)
+    }
+
     fn observe(&self, event: Event<'_>) {
         match event {
             Event::ModelQueued { .. }
@@ -407,6 +778,9 @@ impl Observer for Preview {
                     Some(Err(_)) => serde_json::json!({"state":"idle", "stopReason":"error",
                         "error":{"code":-32603,"message":"Child turn failed; inspect its saved session."}}),
                 };
+                known.cancel = None;
+                known.listening = false;
+                known.inbox.input = None;
                 known.state = state;
                 self.association(known.parent, child, known.state.clone());
             }
@@ -446,6 +820,50 @@ mod tests {
         frames: rook_core::delivery::Receiver,
         _dirs: (tempfile::TempDir, tempfile::TempDir),
     }
+    #[test]
+    fn escaped_team_handoffs_fit_the_snapshot_and_keep_bounded_previews() {
+        let tasks: Vec<_> = (1..=32)
+            .map(|id| {
+                serde_json::json!({
+                    "id":id, "after":[], "done":false, "title":"\\".repeat(240), "note":"\\".repeat(384)
+                })
+            })
+            .collect();
+        let data = serde_json::json!({"revision":96,"name":"release","tasks":tasks}).to_string();
+        assert!(data.len() > 32768);
+        let mut u = protocol::tool_call_done("s", "c", false);
+        attach_result(&mut u, 2, "team_tasks", &data, &[]);
+        let meta = &u["update"]["_meta"]["rook"];
+        assert_eq!(meta["teamBoard"]["tasks"].as_array().unwrap().len(), 32);
+        assert!(meta["resultPreview"].as_str().unwrap().len() <= 4096);
+    }
+    #[test]
+    fn only_a_saved_successful_plan_can_publish_progress() {
+        let list = "plan kept, 1 step(s) left:\n- [x] done\n- [ ] secret123";
+        for (name, failed) in [("plan", true), ("run_command", false), ("plan", false)] {
+            let mut u = protocol::tool_call_done("s", "c", failed);
+            attach_result(&mut u, 2, name, list, &["secret123".into()]);
+            let rows = &u["update"]["_meta"]["rook"]["checklist"];
+            assert_eq!(rows.is_array(), name == "plan" && !failed);
+            assert!(!u.to_string().contains("secret123"));
+        }
+        assert!(checklist(&list.replace("1 step", "2 step")).is_none());
+        assert!(checklist(&format!("{list}\ntruncated")).is_none());
+    }
+
+    #[test]
+    fn result_preview_is_bounded_and_masks_credentials_before_clipping() {
+        let mut update = protocol::tool_call_done("s", "c", true);
+        let text = format!("secret123 {} ошибка secret123", "ы".repeat(4096));
+        attach_result(&mut update, 10, "run_command", &text, &["secret123".into()]);
+        let meta = &update["update"]["_meta"]["rook"];
+        let result = meta["resultPreview"].as_str().unwrap();
+        assert!(result.len() <= 4096 && result.contains("[…]") && result.ends_with("ошибка [redacted]"));
+        assert!(!result.contains("secret123"));
+        assert_eq!(meta["resultSeq"], 10);
+        assert_eq!(update["update"]["status"], "failed");
+    }
+
     fn fixture() -> Fixture {
         let store = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -463,6 +881,129 @@ mod tests {
             frames,
             _dirs: (store, workspace),
         }
+    }
+    #[test]
+    fn ssh_facts_require_an_owned_result_and_confirmed_completion() {
+        use rook_store::{EventKind, Kind, NewEvent, format_session_id};
+        use serde_json::json;
+        let f = fixture();
+        let host = &f.preview.rook;
+        let id = host.start_session("native").unwrap();
+        let seq = host
+            .store
+            .append_event(
+                id,
+                NewEvent::new(EventKind::ToolResult, Kind::ToolResult, b"result").label("ssh_workspace"),
+            )
+            .unwrap();
+        let event = host.store.events(id, seq, 1).unwrap().pop().unwrap();
+        let call = format_session_id(123);
+        let mut report = json!({"operation":"run","receipt":{"kind":"run","call":call,"status":"applied","exit_code":null},
+            "observation":{"call":call,"kind":"run","owner":format_session_id(id),"status":"applied",
+            "execution":{"quiet":true,"code":17,"stdout":"exit 0"}}});
+        let facts = |v: &serde_json::Value| {
+            let mut u = protocol::tool_call_done("s", "c", true);
+            attach_native(&mut u, &event, &v.to_string());
+            u["update"]["_meta"]["rook"]["facts"].clone()
+        };
+        assert_eq!(facts(&report)["exitCode"], 17);
+        report["observation"]["execution"]["quiet"] = false.into();
+        assert!(facts(&report).is_null());
+        report["observation"]["status"] = "running".into();
+        report["receipt"]["status"] = "unknown".into();
+        assert!(facts(&report).is_null());
+        report["observation"]["execution"] = json!({"background":true,"started":true,"quiet":false});
+        report["receipt"]["background"] = true.into();
+        assert_eq!(facts(&report), json!({"type":"command","running":true}));
+        report["observation"]["owner"] = format_session_id(id + 1).into();
+        assert!(facts(&report).is_null());
+    }
+
+    #[tokio::test]
+    async fn output_stream_is_scoped_to_saved_results_in_the_delegation_tree() {
+        use rook_store::{EventKind, Kind, NewEvent, ObjectId, SessionMeta, format_session_id};
+        let mut f = fixture();
+        let host = &f.preview.rook;
+        let text = "а🙂".repeat(13000);
+        for id in 1..=4 {
+            let mut meta = SessionMeta::new(id, "", host.workspace.display().to_string(), 0);
+            if id > 1 {
+                meta.parent = Some(1);
+            }
+            if id == 2 || id == 4 {
+                meta.tags.push("subtask".into());
+            }
+            host.store.create_session(&meta).unwrap();
+            let kind = if id == 4 { EventKind::Reasoning } else { EventKind::ToolResult };
+            host.store.append_event(id, NewEvent::new(kind, Kind::ToolResult, text.as_bytes())).unwrap();
+        }
+        let params = |owner| serde_json::json!({"sessionId":format_session_id(1),"owner":format_session_id(owner),"seq":0,"object":ObjectId::of(text.as_bytes()).to_hex()});
+        for owner in [3, 4] {
+            assert!(crate::tool_output::stream(host.clone(), &f.preview.peer, params(owner)).await.is_err());
+        }
+        let mut part = params(2);
+        part["part"] = "changes".into();
+        assert!(crate::tool_output::stream(host.clone(), &f.preview.peer, part).await.is_err());
+        let receipt = crate::tool_output::stream(host.clone(), &f.preview.peer, params(2)).await.unwrap();
+        assert_eq!(receipt["bytes"], text.len());
+        let mut collected = String::new();
+        while collected.len() < text.len() {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(2), f.frames.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_str(&frame.text).unwrap();
+            assert_eq!(v["method"], "_rook/tool_output");
+            assert_eq!(v["params"]["offset"], collected.len());
+            collected.push_str(v["params"]["text"].as_str().unwrap());
+        }
+        assert_eq!(collected, text);
+    }
+
+    #[tokio::test]
+    async fn steering_is_negotiated_per_prompt_and_acknowledged_after_delivery() {
+        let mut f = fixture();
+        let p = &mut f.preview;
+        let mut msg = serde_json::json!({"turn":"old","sequence":1,"text":"next"});
+        assert!(!p.steer(&msg));
+        p.enable_steering();
+        assert!(!p.steer(&msg));
+        msg["turn"] = p.steering.as_ref().unwrap().0.clone().into();
+        assert!(p.steer(&msg));
+        p.instruction_received(1, 1);
+        assert!(!p.steer(&msg));
+        assert_eq!(p.take_instruction(2), None);
+        assert_eq!(p.take_instruction(1), Some((1, "next".into())));
+        msg["sequence"] = 2.into();
+        assert!(!p.steer(&msg));
+        p.instruction_received(1, 1);
+        assert!(p.steer(&msg));
+        p.enable_steering();
+        msg["sequence"] = 1.into();
+        assert!(!p.steer(&msg));
+        assert_eq!(p.take_instruction(1), None);
+    }
+    #[tokio::test]
+    async fn directed_input_is_scoped_and_ordered() {
+        let mut f = fixture();
+        f.preview.allow_child_input = true;
+        let preview = &f.preview;
+        preview.announce(1, 2, "first", true);
+        preview.announce(1, 3, "second", true);
+        let mut p =
+            serde_json::json!({"childId":rook_store::format_session_id(2),"sequence":1,"text":"only here"});
+        assert!(preview.message_child(&p));
+        assert!(!preview.message_child(&p));
+        assert_eq!(preview.take_instruction(1), None);
+        assert_eq!(preview.take_instruction(3), None);
+        assert_eq!(preview.take_instruction(2), Some((1, "only here".into())));
+        assert_eq!(preview.take_instruction(2), None);
+        p["sequence"] = 2.into();
+        assert!(!preview.message_child(&p));
+        preview.instruction_received(2, 1);
+        assert!(preview.message_child(&p));
+        preview.cancel_child(&rook_store::format_session_id(2));
+        assert_eq!(preview.take_instruction(2), None);
     }
     #[tokio::test]
     async fn duplicate_child_announcements_are_idempotent_but_reparenting_and_cycles_close_observation() {

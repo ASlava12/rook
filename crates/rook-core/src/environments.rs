@@ -13,6 +13,21 @@ pub fn arguments(text: &str) -> Result<Request> {
     Ok(serde_json::from_str(text)?)
 }
 impl Rook {
+    pub async fn remote_project_paths(&self) -> Result<Value> {
+        let ctx = crate::agent::tool_context(&self.config, &self.workspace, &self.output_dir);
+        rook_tools::environments::native::project_paths(&ctx, &self.config.execution_environment)
+            .await
+            .map_err(|e| CoreError::Other(e.to_string()))
+    }
+
+    /// Read the configured SSH project's Git state independently of a model turn.
+    pub async fn remote_git_review(&self, file: Option<(&str, &str)>) -> Result<Value> {
+        let ctx = crate::agent::tool_context(&self.config, &self.workspace, &self.output_dir);
+        rook_tools::environments::native::git_review(&ctx, &self.config.execution_environment, file)
+            .await
+            .map_err(|e| CoreError::Other(e.to_string()))
+    }
+
     pub async fn environment_request(&self, owner: u128, request: Request) -> Result<Value> {
         let meta = self
             .store
@@ -31,7 +46,12 @@ impl Rook {
             state_root: self.output_dir.clone(),
         };
         let recovering = matches!(request, Request::Recover { .. } | Request::NativeUndo { .. });
-        let stopping = matches!(request, Request::Stop { .. });
+        let stopping = matches!(request, Request::Stop { .. } | Request::NativeStop { .. });
+        if matches!(request, Request::NativeStop { .. })
+            && self.config.sandbox.stance == rook_tools::policy::Stance::ReadOnly
+        {
+            return Err(CoreError::Other("read-only policy cannot stop SSH commands".into()));
+        }
         if recovering {
             if let Some(reason) = self.recovery_block(owner)? {
                 return Err(CoreError::Other(reason));
@@ -56,6 +76,7 @@ impl Rook {
                     &ctx,
                     &env,
                     match &request {
+                        Request::NativeStop { id } => Request::NativeStatus { id: id.clone() },
                         Request::NativeUndo { id } => Request::NativeInspect { id: Some(id.clone()) },
                         _ => Request::Inspect,
                     },

@@ -1694,6 +1694,24 @@ pub(crate) fn asked_about(workspace: Option<std::path::PathBuf>) -> std::path::P
     workspace.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+pub(crate) fn ensure_acp_daemon() -> Result<bool> {
+    if Daemon::running().is_some() {
+        return Ok(true);
+    }
+    if rookd_beside_us().is_none() {
+        return Ok(false);
+    }
+    // Simultaneous first turns must wait for the same daemon to publish its address.
+    paths::ensure_dirs()?;
+    let lock =
+        std::fs::OpenOptions::new().create(true).append(true).open(paths::home().join("acp-start.lock"))?;
+    lock.lock()?;
+    if Daemon::running().is_none() {
+        Source::start_a_daemon(None)?;
+    }
+    Ok(true)
+}
+
 /// Start `rookd` beside this binary, detached, and say where it came from.
 ///
 /// Beside rather than on the `PATH`: the two are installed together and a

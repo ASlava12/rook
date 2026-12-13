@@ -42,6 +42,7 @@ pub(crate) mod history;
 mod lifecycle;
 mod mcp_input;
 pub(crate) mod messaging;
+pub use messaging::TeamMonitor;
 pub mod observe;
 mod output;
 mod private_input;
@@ -52,6 +53,7 @@ mod review;
 mod routing;
 mod setup;
 mod stream;
+mod team;
 mod tool_catalog;
 mod tool_cycles;
 mod tools;
@@ -331,6 +333,7 @@ const CHANGES_THINGS: &[&str] = &[
     crate::composite_recipes::TOOL,
     SUBAGENTS,
     messaging::TOOL,
+    team::TOOL,
     crate::remote_agents::TOOL,
     STANCE,
     VERIFY,
@@ -575,6 +578,17 @@ pub struct AgentLoop<'a> {
     /// Socket admission receipt for this top-level prompt only. Follow-ups
     /// build a fresh loop and never inherit its caller identity.
     pub submission_key: Option<String>,
+    /// Request a fresh checklist for this loop only. Saved tool results remain
+    /// available in history without replacing the session-wide plan.
+    pub turn_checklist: bool,
+    /// Enable a shared, ephemeral task board for this native turn family.
+    pub team_tasks: bool,
+    /// Optional session-local board name. Only the root selects the durable board.
+    pub team_name: Option<String>,
+    /// Route a single explicit user assignment to a native child on the named board.
+    pub direct_role: Option<String>,
+    role_context: Option<String>,
+    pub team_monitor: Option<TeamMonitor>,
     /// Connection-scoped observation, inherited by children and follow-ups.
     /// Delivery must remain bounded and must not wait while an engine lock is held.
     pub observer: Option<std::sync::Arc<dyn observe::Observer>>,
@@ -829,6 +843,12 @@ impl<'a> AgentLoop<'a> {
             retry_status: tokio::sync::watch::channel(None).0,
             reserved_execution: None,
             submission_key: None,
+            turn_checklist: false,
+            team_tasks: false,
+            team_name: None,
+            direct_role: None,
+            role_context: None,
+            team_monitor: None,
             observer: None,
             launched_job: Default::default(),
             build_note_errors: Default::default(),
@@ -1227,6 +1247,14 @@ impl<'a> AgentLoop<'a> {
         self.execution = Some(std::sync::Arc::downgrade(&journal));
         if self.mailbox_parent.is_none() {
             self.mailboxes = messaging::Mailboxes::new(&self.rook.config.agent);
+            if self.team_tasks
+                && let Some(name) = self.team_name.as_deref()
+            {
+                self.mailboxes.open_board(self.rook, self.session, name)?;
+                if let Some(monitor) = &self.team_monitor {
+                    monitor.observe(&self.mailboxes);
+                }
+            }
             self.remote_tasks = Default::default();
         }
         let _membership = if !self.checking && !self.review_only && self.external_executor.is_none() {
@@ -1345,6 +1373,44 @@ impl<'a> AgentLoop<'a> {
             self.rook.config.agent.delegation_progress_entries,
         );
         let mut carrying = tokio::time::interval(std::time::Duration::from_millis(200));
+
+        // A user-selected worker gets the actual request. Keep dispatch, hooks,
+        // policy, journal, progress and child accounting on the normal tool path.
+        // No coordinator inference and no fallback to another worker on failure.
+        if let Some(role) = self.direct_role.as_deref() {
+            if self.depth != 0
+                || !self.team_tasks
+                || self.team_name.is_none()
+                || !team::valid_role(role)
+                || self.checking
+                || self.review_only
+                || !self.tool_specs().iter().any(|t| t.name == DELEGATE)
+            {
+                return Err(CoreError::Other("direct role unavailable for this turn".into()));
+            }
+            let call = rook_llm::ToolCall {
+                id: format!("direct-{}", rook_store::format_session_id(rook_store::new_session_id())),
+                name: DELEGATE.into(),
+                arguments: serde_json::json!({"tasks":[{"role":role,"task":prompt}],"context":"none","care":"careful"}),
+            };
+            let mut shown = call.clone();
+            shown.arguments["tasks"][0]["task"] = self.vault.redact(prompt).into();
+            on_progress(Progress::Delta(&Delta::ToolCall(shown)));
+            let (result, failed, result_seq) =
+                self.dispatch_recorded(&call, &mut outcome, &mut on_progress, &crew, &mut nursery).await?;
+            on_progress(Progress::ToolDone { name: DELEGATE, failed, result_seq });
+            if failed || outcome.delegated.is_empty() {
+                outcome.stopped = "incomplete".into();
+                outcome.reply = result
+                    .strip_prefix("rook-team-v1 ")
+                    .and_then(|body| body.split_once('\n'))
+                    .map_or_else(|| result.clone(), |(_, error)| error.to_owned());
+            }
+            outcome.reply = format!("**{role}**\n\n{}", self.vault.redact(&outcome.reply));
+            self.rook.log(self.session, EventKind::AssistantMessage, "direct role", &outcome.reply)?;
+            on_progress(Progress::Delta(&Delta::Text(outcome.reply.clone())));
+            return Ok((outcome, failed));
+        }
 
         let mut asked_for_one_script = false;
         let mut asked_to_say = false;

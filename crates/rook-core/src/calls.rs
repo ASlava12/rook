@@ -64,6 +64,10 @@ pub fn doing(name: &str, arguments: Option<&Value>, workspace: &Path) -> String 
         "delete_file" => first_path().map(nearer).map(|p| format!("delete {p}")),
         "move_file" => field("from").map(nearer).map(|from| format!("move {from}")),
         "list_dir" => first_path().map(nearer).map(|p| format!("list {p}")),
+        "ssh_workspace" => field("operation").map(|op| {
+            let target = if op == "run" { field("command") } else { first_path() };
+            target.map_or_else(|| format!("ssh {op}"), |target| format!("ssh {op} {target}"))
+        }),
         "run_command" => field("command").map(|c| format!("run {c}")),
         "search" => field("pattern").map(|p| format!("search {p}")),
         "web_fetch" => field("url").map(|u| format!("fetch {u}")),
@@ -193,6 +197,12 @@ mod tests {
         let cases = [
             ("read_file", json!({"path": "src/main.rs"}), "read src/main.rs"),
             ("run_command", json!({"command": "cargo test"}), "run cargo test"),
+            ("ssh_workspace", json!({"operation":"run","command":"cargo test"}), "ssh run cargo test"),
+            (
+                "ssh_workspace",
+                json!({"operation":"write","path":"notes","content":"private"}),
+                "ssh write notes",
+            ),
             ("search", json!({"pattern": "TODO"}), "search TODO"),
             ("edit_file", json!({"files": [{"path": "a.rs"}, {"path": "b.rs"}]}), "edit a.rs"),
             ("web_fetch", json!({"url": "https://redis.io"}), "fetch https://redis.io"),

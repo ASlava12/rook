@@ -464,3 +464,91 @@ fn a_cli_turn_reads_only_explicit_attachments_and_rejects_oversized_files() {
     assert_ne!(status, 0);
     assert!(stderr.contains("exceeds"), "{stderr}");
 }
+
+#[test]
+fn ask_returns_a_single_completion_as_json() {
+    let _serial = one_at_a_time();
+    let endpoint = serve_sequence(vec![("application/json", completion_verdict("finish"))]);
+    let (stdout, stderr, status) =
+        run_with_status(&["ask", "--json", "--instruction", "Be brief", "hello"], &endpoint, "");
+    assert_eq!(status, 0, "{stderr}");
+    let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["answer"], r#"{"action":"finish"}"#);
+    assert_eq!(result["usage"], serde_json::json!({"input":2,"output":1}));
+}
+
+#[test]
+fn check_command_respects_rules_without_running_the_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |stance: &str, command: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rook"))
+            .env("ROOK_HOME", dir.path())
+            .current_dir(dir.path())
+            .args(["check-command", "--stance", stance, "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(command.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["decision"].clone()
+    };
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[sandbox]\nallow=[]\nask=['date']\ndeny=['uptime']\n").unwrap();
+    assert_eq!(check("assist", "pwd"), "ask");
+    assert_eq!(check("autonomous", "touch marker"), "allow");
+    assert!(!dir.path().join("marker").exists());
+    assert_eq!(check("free", "uptime"), "deny");
+    assert_eq!(check("autonomous", "date"), "ask");
+    std::fs::write(config, "[sandbox]\nstance='readonly'\n").unwrap();
+    assert_eq!(check("free", "pwd"), "deny");
+}
+
+#[test]
+fn ask_discovers_and_calls_only_the_parent_tool() {
+    use serde_json::json;
+    let _serial = one_at_a_time();
+    let tool = json!({
+        "id":"call", "model":"test-model",
+        "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"lookup","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}
+        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":1}
+    });
+    let endpoint = serve_sequence(vec![
+        ("application/json", tool.to_string()),
+        ("application/json", completion_verdict("finish")),
+    ]);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[agent]\nmodel='openai-compatible/test-model'").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rook"))
+        .env("ROOK_HOME", home.path())
+        .env("ROOK_LLM_BASE_URL", endpoint)
+        .args(["ask", "--mcp-stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for frame in [
+        json!({"prompt":"look it up","maxCalls":1}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":rook_mcp::PROTOCOL_VERSION,"capabilities":{"tools":{}}}}),
+        json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object"}}]}}),
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"found"}]}}),
+    ] {
+        writeln!(stdin, "{frame}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<serde_json::Value> =
+        std::str::from_utf8(&out.stdout).unwrap().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(lines[0]["method"], "initialize");
+    assert_eq!(lines[1]["method"], "notifications/initialized");
+    assert_eq!(lines[2]["method"], "tools/list");
+    assert_eq!(lines[3]["method"], "tools/call");
+    assert_eq!(lines[3]["params"]["name"], "lookup");
+    assert_eq!(lines[4]["answer"], r#"{"action":"finish"}"#);
+    assert_eq!(lines[4]["usage"], serde_json::json!({"input":4,"output":2}));
+}

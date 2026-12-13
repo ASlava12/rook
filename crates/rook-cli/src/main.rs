@@ -2,6 +2,7 @@
 
 mod approve;
 mod args;
+mod ask;
 mod chat;
 mod clipboard;
 mod commands;
@@ -78,6 +79,10 @@ fn main() -> Result<()> {
             };
             tui::run(source, cli.yes, started, session.as_deref(), explicit_workspace)
         }
+        Some(Command::CheckShell { stance }) => ask::check_command(stance, cli.json),
+        Some(Command::Ask { instruction, prompt, mcp_stdio }) => {
+            ask::run(instruction, prompt, cli.json, mcp_stdio)
+        }
         Some(Command::Init) => commands::config::cmd_init(cli.workspace),
         Some(Command::Doctor) => commands::doctor::cmd_doctor(&workspace_of(&cli.workspace), cli.json),
         Some(Command::Update { check, force, rollback, json }) => {
@@ -111,7 +116,15 @@ fn main() -> Result<()> {
             cli.json,
             resume,
         ),
-        Some(Command::Acp) => commands::daemon::cmd_acp(cli.workspace),
+        Some(Command::Acp { ssh_profiles, ssh_profile, profile_id, local_workspace, shared }) => {
+            commands::daemon::cmd_acp(
+                cli.workspace,
+                ssh_profiles,
+                ssh_profile.zip(profile_id),
+                local_workspace,
+                shared,
+            )
+        }
         Some(Command::Serve { port }) => commands::daemon::cmd_serve(port),
         Some(Command::Daemon(c)) => commands::daemon::cmd_daemon(c, cli.json),
         Some(Command::Store(c)) => commands::store::cmd_store(&Source::open(cli.workspace)?, c, cli.json),

@@ -729,3 +729,44 @@ async fn closing_the_parent_refuses_child_controls_and_retains_unfinished_child_
     }
     editor.close().await;
 }
+
+#[tokio::test]
+async fn project_history_can_only_branch_at_owned_user_prompts() {
+    let mut owner = 0;
+    let mut child = 0;
+    let mut seq = 0;
+    let mut reply = 0;
+    let mut editor = Editor::start(Config::default(), |rook| {
+        owner = rook.start_session("test history").unwrap();
+        child = rook.fork_for_subtask(owner, "nested").unwrap();
+        seq = rook.log(owner, EventKind::UserMessage, "user", "draft").unwrap();
+        reply = rook.log(owner, EventKind::AssistantMessage, "assistant", "result").unwrap();
+    });
+    editor.initialize(json!({})).await;
+    let id = rook_store::format_session_id(owner);
+    let nested = rook_store::format_session_id(child);
+    for (n, params) in [
+        json!({"action":"history","sessionId":nested,"page":{}}),
+        json!({"action":"branch_before","sessionId":nested,"seq":seq}),
+        json!({"action":"branch_before","sessionId":id,"seq":reply}),
+        json!({"action":"branch_before","sessionId":id,"seq":reply+100}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = n as u64 + 2;
+        editor.request(n, "_rook/project", params).await;
+        assert_eq!(editor.until(n).await.last().unwrap()["error"]["code"], -32602);
+    }
+    editor
+        .request(6, "_rook/project", json!({"action":"history","sessionId":id,"page":{"from":seq,"limit":1}}))
+        .await;
+    let page = editor.until(6).await;
+    assert_eq!(page.last().unwrap()["result"]["items"][0]["body"], "draft");
+    editor.request(7, "_rook/project", json!({"action":"branch_before","sessionId":id,"seq":seq})).await;
+    let response = editor.until(7).await;
+    let branch = &response.last().unwrap()["result"];
+    assert_eq!(branch["parent"], id);
+    assert_ne!(branch["session"].as_str().unwrap(), id);
+    editor.close().await;
+}

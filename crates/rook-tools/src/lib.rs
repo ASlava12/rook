@@ -208,6 +208,8 @@ pub struct Ran {
 /// explicitly widens it.
 #[derive(Clone)]
 pub struct ToolContext {
+    /// Event number of the tool invocation admitted by the owning journal.
+    pub call_seq: Option<u64>,
     pub documents: pdf::Settings,
     pub session: Option<u128>,
     pub read_only: bool,
@@ -379,6 +381,7 @@ impl ToolContext {
     pub fn new(workspace: PathBuf) -> Self {
         Self {
             documents: Default::default(),
+            call_seq: None,
             session: None,
             read_only: false,
             isolation: isolate::Isolation::for_workspace(&workspace),

@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 pub enum Request {
     Inspect,
     NativeInspect { id: Option<String> },
+    NativePreview { id: String },
+    NativeStop { id: String },
+    NativeStatus { id: String },
     NativeUndo { id: String },
     PrepareRelease,
     PrepareRecover,

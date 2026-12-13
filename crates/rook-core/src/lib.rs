@@ -63,6 +63,7 @@ pub mod memory;
 pub mod mention;
 pub mod message_queue;
 mod model_accounting;
+pub use model_accounting::{ByPurpose, SessionCosts};
 mod model_attempt;
 pub mod model_calls;
 pub mod model_catalog;

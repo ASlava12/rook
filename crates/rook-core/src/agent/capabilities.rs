@@ -167,7 +167,7 @@ impl AgentLoop<'_> {
             "excluded by domain network policy"
         } else if ["remember", "forget", "recall"].contains(&name) && !self.rook.config.memory.enabled {
             "memory is disabled in this session's configuration"
-        } else if name == "plan" && !self.rook.config.agent.todo_tool {
+        } else if name == "plan" && !self.turn_checklist && !self.rook.config.agent.todo_tool {
             "the optional checklist tool is disabled"
         } else if [crate::work::managed::deferred::TOOL, crate::work::managed::blocked::TOOL].contains(&name)
         {

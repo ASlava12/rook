@@ -585,6 +585,14 @@ async fn serve(
                 if let Some(waiting) = waiting {
                     waiting.waited(rook_core::runtime_diagnostics::Metric::AdmissionWait);
                 }
+                if session
+                    .as_deref()
+                    .and_then(rook_store::parse_session_id)
+                    .is_some_and(|id| state.work.1.contains(id))
+                {
+                    report_window(&outbound, "this session is running in an editor".into()).await;
+                    continue;
+                }
                 let claimed = match (session.as_deref(), submission_id.as_deref()) {
                     (None, Some(request)) => {
                         if submission_target.is_some() {

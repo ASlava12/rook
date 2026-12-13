@@ -242,6 +242,32 @@ async fn an_unknown_method_gets_method_not_found_rather_than_silence() {
 }
 
 #[tokio::test]
+async fn a_direct_role_requires_a_valid_named_team_before_dispatch() {
+    let mut editor = Editor::start();
+    let created = editor.call(1, "session/new", serde_json::json!({"cwd":".","mcpServers":[]})).await;
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    for meta in [
+        serde_json::json!({"teamRole":"qa"}),
+        serde_json::json!({"teamTasks":true,"teamRole":"qa"}),
+        serde_json::json!({"teamTasks":true,"teamName":"release","teamRole":"a/b"}),
+        serde_json::json!({"teamTasks":true,"teamName":"release","teamRole":"а".repeat(17),"detached":true}),
+        serde_json::json!({"teamTasks":true,"teamName":"release","teamRole":"qa","turnChecklist":true}),
+    ] {
+        let reply = editor
+            .call(
+                2,
+                "session/prompt",
+                serde_json::json!({
+                    "sessionId":id, "prompt":[{"type":"text","text":"test"}], "_meta":{"rook":meta}
+                }),
+            )
+            .await;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(reply["error"]["message"].as_str().unwrap().contains("teamRole"));
+    }
+}
+
+#[tokio::test]
 async fn a_prompt_with_no_text_is_rejected_before_a_model_is_contacted() {
     let mut editor = Editor::start();
     let created = editor.call(1, "session/new", serde_json::json!({ "cwd": ".", "mcpServers": [] })).await;

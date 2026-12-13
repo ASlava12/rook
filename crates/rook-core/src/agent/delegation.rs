@@ -21,6 +21,7 @@ use rook_tools::{ToolBox, ToolContext};
 /// them in the wrong order.
 #[derive(Clone)]
 pub(super) struct Bounds {
+    pub(super) role: Option<String>,
     pub(super) isolated: bool,
     pub(super) steps: Option<u32>,
     /// The turn's deadline, passed down unchanged: every sub-agent of a turn
@@ -45,6 +46,8 @@ pub(super) struct Bounds {
 
 pub(super) struct Crew<'a> {
     remote_tasks: std::sync::Arc<std::sync::Mutex<super::remote::Tasks>>,
+    team_tasks: bool,
+    direct_attachments: Vec<rook_proto::Attachment>,
     mailboxes: std::sync::Arc<super::messaging::Mailboxes>,
     model_call_budget: std::sync::Arc<crate::model_calls::Budget>,
     record_model_calls: Option<bool>,
@@ -240,6 +243,35 @@ fn requested_tasks(args: &serde_json::Value) -> std::result::Result<Vec<String>,
     Ok(tasks)
 }
 
+// Normalize the same task keys as requested_tasks before allocating any children.
+fn roles_for(args: &serde_json::Value, enabled: bool) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut roles = std::collections::BTreeMap::new();
+    for item in args["tasks"].as_array().into_iter().flatten() {
+        let Some(value) = item.get("role") else { continue };
+        if !enabled || args.get("executor").is_some() {
+            return Err(CoreError::Other(
+                "roles require native delegation by the lead of a named team".into(),
+            ));
+        }
+        let role = value
+            .as_str()
+            .filter(|v| super::team::valid_role(v))
+            .ok_or_else(|| CoreError::Other("invalid role name".into()))?;
+        let task = ["task", "goal", "prompt", "description"]
+            .iter()
+            .find_map(|k| item.get(k)?.as_str())
+            .unwrap_or_default()
+            .trim();
+        if task.is_empty()
+            || roles.values().any(|r| r == role)
+            || roles.insert(task.to_owned(), role.to_owned()).is_some()
+        {
+            return Err(CoreError::Other("use one distinct task per role".into()));
+        }
+    }
+    Ok(roles)
+}
+
 // Like recipe equipment, a per-task allowlist intersects inherited authority.
 // Validate every matching declaration before allocating sessions or worktrees.
 fn equipment_for(args: &serde_json::Value, task: &str) -> Result<Option<crate::recipes::Equipment>> {
@@ -303,8 +335,25 @@ impl Crew<'_> {
     ) -> Result<(String, TurnOutcome)> {
         let session = self.rook.fork_for_subtask(self.parent, task)?;
         let mut observation = super::observe::Child::start(self.observer.clone(), self.parent, session, task);
-        let result =
-            Box::pin(self.run_subtask_in(session, task, inherited, bounds, doing, index, said)).await;
+        let running = Box::pin(self.run_subtask_in(session, task, inherited, bounds, doing, index, said));
+        let result = if let Some(stop) = self.observer.as_ref().and_then(|o| o.child_cancellation(session)) {
+            tokio::select! {
+                biased;
+                Ok(()) = stop => {
+                    // Preserve an explicit user stop separately from a lost connection.
+                    if let Err(error) = self.rook.log(session, EventKind::Note, "delegation.cancelled", "Stopped by user") {
+                        tracing::warn!("could not save delegation stop: {error}");
+                    }
+                    observation.cancelled();
+                    return Err(CoreError::Other(
+                        "Delegation cancelled by user. Do not retry. Earlier actions may have taken effect.".into(),
+                    ));
+                }
+                result = running => result,
+            }
+        } else {
+            running.await
+        };
         observation.finish(&result);
         result
     }
@@ -345,6 +394,8 @@ impl Crew<'_> {
             // What the call asked for, or what the turn is using.
             let chosen = bounds.provider.clone().unwrap_or_else(|| self.provider.clone());
             let mut child = AgentLoop::new(rook, chosen, session);
+            child.team_tasks = self.team_tasks;
+            child.options.attachments.clone_from(&self.direct_attachments);
             child.mailboxes = self.mailboxes.clone();
             child.mailbox_parent = Some(self.parent);
             child.remote_tasks = self.remote_tasks.clone();
@@ -431,6 +482,12 @@ impl Crew<'_> {
             }
             child.composite_cost_unknown = self.cost_unknown.clone();
 
+            let assignment = bounds
+                .role
+                .as_deref()
+                .map(|role| self.mailboxes.assign(self.rook, role, session, &child.vault.redact(task)))
+                .transpose()?;
+            child.role_context = assignment.as_ref().map(|a| child.vault.redact(&a.context));
             // Boxed because this is `run` calling itself through a tool call. The
             // display channel coalesces hints; completed calls and results keep
             // their independent durable receipts.
@@ -480,6 +537,13 @@ impl Crew<'_> {
             }))?;
             if let Some(report) = report {
                 outcome.reply.push_str(&format!("\n\n{report}"));
+            }
+            if let Some(assignment) = assignment {
+                assignment.finish(
+                    self.rook,
+                    &child.vault.redact(&outcome.reply),
+                    finished(&outcome.stopped),
+                )?;
             }
             accounting.finish(crate::model_delegation::State::Completed)?;
             Ok((rook_store::format_session_id(session), outcome))
@@ -614,6 +678,8 @@ impl<'a> AgentLoop<'a> {
         'a: 'f,
     {
         let tasks = requested_tasks(args).map_err(CoreError::Other)?;
+        let roles =
+            roles_for(args, self.team_tasks && self.team_name.is_some() && self.mailbox_parent.is_none())?;
         if tasks.len() > self.rook.config.agent.max_subagents_per_turn {
             return Err(CoreError::Other("delegation task count exceeds the configured turn ceiling".into()));
         }
@@ -737,6 +803,7 @@ impl<'a> AgentLoop<'a> {
                         task,
                         inherited.clone(),
                         Bounds {
+                            role: roles.get(task).cloned(),
                             steps: max_steps,
                             by: crew.by,
                             tokens: 0,
@@ -790,9 +857,11 @@ impl<'a> AgentLoop<'a> {
                 let executor = executor.clone();
                 let result_schema = result_schemas.get(task).cloned().flatten();
                 let equipment = equipment.get(task).cloned().flatten();
+                let role = roles.get(task).cloned();
                 async move {
                     let _permit = limit.acquire().await;
                     let bounds = Bounds {
+                        role,
                         steps: max_steps,
                         by: self.by,
                         tokens: each,
@@ -857,6 +926,17 @@ impl<'a> AgentLoop<'a> {
             self.interjections.say(&text);
         }
 
+        if self.direct_role.is_some()
+            && let [Some(Ok((_, child)))] = results.as_slice()
+        {
+            outcome.reply.clone_from(&child.reply);
+            outcome.stopped.clone_from(&child.stopped);
+            outcome.steps = child.steps;
+            outcome.open_questions.clone_from(&child.open_questions);
+            if !finished(&child.stopped) {
+                outcome.reply = format!("Worker stopped ({}).\n\n{}", child.stopped, child.reply);
+            }
+        }
         let any_landed = results.iter().flatten().any(Result::is_ok);
         let report: Vec<String> = tasks
             .iter()
@@ -943,6 +1023,12 @@ impl<'a> AgentLoop<'a> {
     pub(super) fn crew(&self, left_to_spend: u64) -> Crew<'a> {
         Crew {
             remote_tasks: self.remote_tasks.clone(),
+            team_tasks: self.team_tasks,
+            direct_attachments: if self.direct_role.is_some() {
+                self.turn_options().attachments.clone()
+            } else {
+                Vec::new()
+            },
             mailboxes: self.mailboxes.clone(),
             model_call_budget: self.model_call_budget.clone(),
             record_model_calls: Some(
@@ -1079,6 +1165,19 @@ mod relay_tests {
     use super::{Interjections, relay};
     use std::sync::Arc;
 
+    #[test]
+    fn named_role_validation_precedes_dispatch() {
+        use serde_json::json;
+        let mut args = json!({"tasks":[{"role":"qa","task":"check"}]});
+        assert!(super::roles_for(&args, false).is_err());
+        assert_eq!(super::roles_for(&args, true).unwrap()["check"], "qa");
+        args["executor"] = json!("external");
+        assert!(super::roles_for(&args, true).is_err());
+        assert!(
+            super::roles_for(&json!({"tasks":[{"role":"qa","task":"a"},{"role":"qa","task":"b"}]}), true)
+                .is_err()
+        );
+    }
     #[test]
     fn task_tool_allowlists_validate_before_spawn_and_intersect_parent_authority() {
         use serde_json::json;

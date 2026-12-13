@@ -70,6 +70,7 @@ fn rook_session(session: u128) -> String {
 }
 
 struct Running {
+    redactions: Vec<String>,
     session: Option<u128>,
     pinned: bool,
     command: String,
@@ -96,6 +97,7 @@ struct Running {
 /// Every background command this front end started.
 pub struct Jobs {
     registry: u64,
+    retained: bool,
     scope: Option<u128>,
     secrets: Option<Arc<dyn crate::Secrets>>,
     running: Mutex<BTreeMap<String, Running>>,
@@ -110,6 +112,7 @@ impl Jobs {
         static NEXT_REGISTRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             registry: NEXT_REGISTRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            retained: false,
             scope: None,
             secrets: None,
             running: Mutex::new(BTreeMap::new()),
@@ -117,6 +120,14 @@ impl Jobs {
             most,
             max_output_bytes,
         }
+    }
+
+    /// Job identifiers in resumable sessions must not alias a command from
+    /// before a host restart or eviction of an inactive registry.
+    pub fn retained(most: usize, max_output_bytes: usize) -> Self {
+        let mut jobs = Self::new(most, max_output_bytes);
+        jobs.retained = true;
+        jobs
     }
 
     /// A private delegated registry uses opaque IDs distinct from the parent's
@@ -153,7 +164,7 @@ impl Jobs {
         isolation: Option<&crate::isolate::Isolation>,
         spill: Option<crate::exec::Spill>,
     ) -> Result<String> {
-        self.start_transport(command, cwd, isolation, spill, None, None)
+        self.start_transport(command, cwd, isolation, spill, None, (None, Vec::new()))
     }
     pub(crate) fn start_transport(
         &self,
@@ -162,7 +173,7 @@ impl Jobs {
         isolation: Option<&crate::isolate::Isolation>,
         spill: Option<crate::exec::Spill>,
         transport: Option<Arc<crate::environments::Transport>>,
-        session: Option<u128>,
+        owner: (Option<u128>, Vec<String>),
     ) -> Result<String> {
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         // A finished job is kept so its output can still be read, and a turn
@@ -198,6 +209,7 @@ impl Jobs {
         let index = self.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let id = match self.scope {
             Some(session) => format!("job-{session:032x}-{index:020}"),
+            None if self.retained => format!("job-{}", ulid::Ulid::generate()),
             None => format!("job{index:03}"),
         };
         let printed = Arc::new(Mutex::new(Printed::default()));
@@ -262,7 +274,8 @@ impl Jobs {
         running.insert(
             id.clone(),
             Running {
-                session: self.scope.or(session),
+                session: self.scope.or(owner.0),
+                redactions: owner.1,
                 pinned: self.scope.is_some(),
                 command: transport.as_ref().map(|t| t.display.clone()).unwrap_or_else(|| command.to_owned()),
                 started_at: now(),
@@ -279,9 +292,33 @@ impl Jobs {
         Ok(id)
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.most > 0
+    }
+
     /// Process-local identity; an execution receipt pairs it with its process owner.
     pub fn identity(&self) -> u64 {
         self.registry
+    }
+
+    /// Display only, without copying the output for every process.
+    pub fn command_label(&self, id: &str) -> Option<String> {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let job = running.get(id)?;
+        let mut label = job.command.clone();
+        for secret in job.redactions.iter().filter(|v| v.len() >= 6) {
+            label = label.replace(secret, "${secret}");
+        }
+        if let Some(secrets) = &self.secrets {
+            for secret in secrets.redactions().into_iter().filter(|v| v.len() >= 6) {
+                label = label.replace(&secret, "${secret}");
+            }
+        }
+        Some(label.chars().take(128).collect())
+    }
+
+    pub fn started_count(&self) -> u64 {
+        self.started.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn list(&self) -> Vec<Job> {
@@ -463,9 +500,15 @@ impl Running {
                 (Some(path), complete && exit_code.is_some_and(|code| code >= 0))
             })
             .unwrap_or((None, false));
+        let mut command = self.command.clone();
+        let mut output = output;
+        for value in self.redactions.iter().filter(|v| v.len() >= 6) {
+            command = command.replace(value, "${secret}");
+            output = output.replace(value, "${secret}");
+        }
         Job {
             id: id.to_string(),
-            command: self.command.clone(),
+            command,
             started_at: self.started_at,
             output,
             output_file,

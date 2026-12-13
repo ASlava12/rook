@@ -299,6 +299,7 @@ impl<'a> AgentLoop<'a> {
             "Complete the explicitly selected recipe stage",
             None,
             Bounds {
+                role: None,
                 isolated: false,
                 steps: Some(self.max_steps),
                 tokens,

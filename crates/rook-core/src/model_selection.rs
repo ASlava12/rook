@@ -160,6 +160,32 @@ impl Rook {
         Err(bad("model selection is busy; refresh and retry with the same request ID"))
     }
 
+    fn checked_provider(&self, state: &State, name: &str) -> Result<Box<dyn rook_llm::Provider>> {
+        let vault = crate::Vault::load().unwrap_or_else(|_| crate::Vault::empty());
+        if state.route.as_deref()
+            != Some(crate::models::selection_scope(&self.config, &vault, name)?.as_str())
+        {
+            return Err(bad(
+                "selected model route or credential source changed; explicitly select the model again",
+            ));
+        }
+        let provider = crate::models::provider_for(&self.config, &vault, name)?;
+        Ok(provider)
+    }
+
+    // A side question must not acknowledge the model as used by the root turn.
+    pub(crate) fn aside_provider(
+        &self,
+        session: u128,
+        fallback: Option<&str>,
+    ) -> Result<Box<dyn rook_llm::Provider>> {
+        let (_, state) = read(self, session)?;
+        match state.selected.as_deref() {
+            Some(name) => self.checked_provider(&state, name),
+            None => Ok(crate::models::chosen(&self.config, fallback)?),
+        }
+    }
+
     /// Called only at a new root turn boundary. Never mutates an in-flight provider.
     pub fn provider_for_turn(
         &self,
@@ -171,15 +197,7 @@ impl Rook {
             let Some(name) = &state.selected else {
                 return Ok(crate::models::chosen(&self.config, fallback)?);
             };
-            let vault = crate::Vault::load().unwrap_or_else(|_| crate::Vault::empty());
-            if state.route.as_deref()
-                != Some(crate::models::selection_scope(&self.config, &vault, name)?.as_str())
-            {
-                return Err(bad(
-                    "selected model route or credential source changed; explicitly select the model again",
-                ));
-            }
-            let provider = crate::models::provider_for(&self.config, &vault, name)?;
+            let provider = self.checked_provider(&state, name)?;
             state.applied_revision = state.revision;
             state.effective = state.selected.clone();
             state.effective_effort = state.selected_effort;

@@ -253,15 +253,17 @@ impl Tool for RunCommand {
                 return Ok(ToolOutcome::error("named secrets require a foreground command"));
             }
             let redactions = ctx.secrets.as_ref().map(|s| s.redactions()).unwrap_or_default();
-            let spill =
-                ctx.spill_dir.as_deref().and_then(|dir| Spill::open(dir, ctx.max_spill_bytes, redactions));
+            let spill = ctx
+                .spill_dir
+                .as_deref()
+                .and_then(|dir| Spill::open(dir, ctx.max_spill_bytes, redactions.clone()));
             let id = jobs.start_transport(
                 &command,
                 &cwd,
                 isolation,
                 spill,
                 ctx.command_transport.clone(),
-                ctx.session,
+                (ctx.session, redactions),
             )?;
             return Ok(ToolOutcome::ok(format!("started {id}; `job` reads what it prints"))
                 .with("job", id)

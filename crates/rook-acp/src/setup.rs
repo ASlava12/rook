@@ -98,6 +98,15 @@ pub(super) fn prepare(rook: &Rook, session: Option<u128>, params: &Value) -> Res
     let workspace = requested
         .canonicalize()
         .map_err(|_| Error::invalid_params("cwd is not an accessible existing directory"))?;
+    if rook.config.execution_environment.native_workspace
+        && workspace
+            != rook
+                .workspace
+                .canonicalize()
+                .map_err(|_| Error::invalid_params("SSH workspace unavailable"))?
+    {
+        return Err(Error::invalid_params("cannot switch an SSH workspace via cwd"));
+    }
     if !workspace.is_dir() {
         return Err(Error::invalid_params("cwd must name a directory"));
     }

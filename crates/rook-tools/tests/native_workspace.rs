@@ -41,6 +41,8 @@ async fn files_come_from_the_selected_remote_root_and_never_a_same_named_local_r
     let ctx = context(local.path(), remote.path());
     std::fs::write(local.path().join("a.txt"), "WRONG_LOCAL_SOURCE").unwrap();
     std::fs::write(remote.path().join("a.txt"), "REMOTE_SOURCE\nneedle\n").unwrap();
+    // Git review is for the host UI, never an implicit model tool.
+    assert!(NativeWorkspace.call(&ctx, &json!({"operation":"git_review"})).await.is_err());
     let read = NativeWorkspace.call(&ctx, &json!({"operation":"read","path":"a.txt"})).await.unwrap();
     assert!(!read.is_error, "{}", read.content);
     let value: Value = serde_json::from_str(&read.content).unwrap();
@@ -259,6 +261,15 @@ async fn actual_ssh_native_execution_retains_file_effects_and_undo_without_any_l
     let inspected = NativeWorkspace.call(&ctx, &json!({"operation":"checkpoint","id":id})).await.unwrap();
     assert!(!inspected.is_error);
     assert!(!inspected.content.contains("synthetic"));
+    let env = ctx.execution.as_ref().unwrap();
+    let preview = env
+        .pool
+        .request(&ctx, env, rook_tools::environments::Request::NativePreview { id: id.into() })
+        .await
+        .unwrap();
+    let paths = preview["observation"]["preview"].as_str().unwrap();
+    assert!(paths.contains("~ evidence.txt") && paths.contains("+ generated/new.txt"));
+    assert!(!preview.to_string().contains("synthetic"));
     assert!(!local.path().join("evidence.txt").exists());
     assert!(!local.path().join("generated").exists());
     let changed =
@@ -343,4 +354,95 @@ async fn disconnect_stops_only_the_owned_remote_command_and_never_replays_it_bef
     NativeWorkspace.call(&ctx, &json!({"operation":"undo","id":id})).await.unwrap();
     let files = NativeWorkspace.call(&ctx, &json!({"operation":"list"})).await.unwrap();
     assert!(!files.content.contains("owned.pid") && !files.content.contains("must-not-exist"));
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly configured trusted Linux SSH fixture"]
+async fn ssh_background_reconnect_stop_and_recover() {
+    let _one = one_at_a_time().await;
+    let host = std::env::var("ROOK_TEST_SSH_HOST")
+        .expect("set the existing trusted host alias; no passwords in test arguments");
+    let local = tempfile::tempdir().unwrap();
+    let session = ulid::Ulid::generate();
+    let mut live = Live::new(host.clone(), session.to_string());
+    let mut ctx = ToolContext::new(local.path().into());
+    ctx.session = Some(session.into());
+    ctx.secrets = Some(Arc::new(FixtureSecret));
+    let settings = Settings {
+        native_workspace: true,
+        selected: "native".into(),
+        profiles: std::collections::BTreeMap::from([(
+            "native".into(),
+            Profile::Ssh { host, program: "ssh".into(), remote_workspace: live.base.clone() },
+        )]),
+        ..Default::default()
+    };
+    ctx.execution = Some(Arc::new(Context {
+        settings,
+        pool: Default::default(),
+        state_root: local.path().join("state"),
+    }));
+    let read = NativeWorkspace.call(&ctx, &json!({"operation":"read","path":"evidence.txt"})).await.unwrap();
+    let read: Value = serde_json::from_str(&read.content).unwrap();
+    live.identity = Some(read["workspace"]["identity"].as_str().unwrap().into());
+
+    use rook_tools::environments::Request;
+    let env = ctx.execution.clone().unwrap();
+    let launch = json!({"operation":"run","background":true,"command":"printf ready; printf changed > evidence.txt; sleep 22; echo too-late"});
+    let run = NativeWorkspace.call(&ctx, &launch).await.unwrap();
+    let r: Value = serde_json::from_str(&run.content).unwrap();
+    assert_eq!(r["observation"]["status"], "running", "{r}");
+    let id = r["receipt"]["call"].as_str().unwrap().to_owned();
+    assert!(NativeWorkspace.call(&ctx, &launch).await.is_err());
+    let mut progress = Value::Null;
+    for _ in 0..10 {
+        progress = env.pool.request(&ctx, &env, Request::NativePreview { id: id.clone() }).await.unwrap();
+        if progress["observation"]["execution"]["stdout"] == "ready" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(progress["observation"]["execution"]["stdout"], "ready", "{progress}");
+    ctx.session = Some(ulid::Ulid::generate().into());
+    assert!(env.pool.request(&ctx, &env, Request::NativeStop { id: id.clone() }).await.is_err());
+    ctx.session = Some(session.into());
+    ctx.read_only = true;
+    assert!(env.pool.request(&ctx, &env, Request::NativeStop { id: id.clone() }).await.is_err());
+    ctx.read_only = false;
+    let done = env.pool.request(&ctx, &env, Request::NativeStop { id: id.clone() }).await.unwrap();
+    let e = &done["observation"]["execution"];
+    assert_eq!(e["quiet"], true, "{done}");
+    assert_eq!(e["interrupted"], true);
+    assert_eq!(e["stop_requested"], true);
+    assert!(e["code"].is_null());
+    assert_eq!(e["stdout"], "ready");
+    env.pool.request(&ctx, &env, Request::NativeUndo { id }).await.unwrap();
+    let args = json!({"operation":"run","background":true,"command":"printf '%s' \"$ROOK_SECRET_FIXTURE_KEY\"; sleep 2; exit 31","secrets":["fixture_key"]});
+    let launch = NativeWorkspace.call(&ctx, &args).await.unwrap();
+    let result: Value = serde_json::from_str(&launch.content).unwrap();
+    let id = result["receipt"]["call"].as_str().unwrap().to_owned();
+    let mut done = Value::Null;
+    for _ in 0..20 {
+        done = env.pool.request(&ctx, &env, Request::NativeInspect { id: Some(id.clone()) }).await.unwrap();
+        assert!(!done.to_string().contains("synthetic"));
+        if done["observation"]["execution"]["quiet"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(done["observation"]["execution"]["code"], 31, "{done}");
+    assert_eq!(done["observation"]["execution"]["stdout"], "[redacted]");
+    ctx.command_timeout = std::time::Duration::from_secs(1);
+    let expired = NativeWorkspace
+        .call(&ctx, &json!({"operation":"run","background":true,"command":"sleep 20"}))
+        .await
+        .unwrap();
+    let expired: Value = serde_json::from_str(&expired.content).unwrap();
+    let id = expired["receipt"]["call"].as_str().unwrap().to_owned();
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    ctx.command_timeout = std::time::Duration::from_secs(10);
+    let done = env.pool.request(&ctx, &env, Request::NativeStatus { id }).await.unwrap();
+    assert_eq!(done["receipt"]["timed_out"], true);
+    assert_eq!(done["observation"]["execution"]["quiet"], true);
+    assert!(done["observation"]["execution"]["code"].is_null());
 }

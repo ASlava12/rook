@@ -12,6 +12,17 @@ impl Drop for RetryStatus {
 
 pub trait Observer: Send + Sync {
     fn observe(&self, event: Event<'_>);
+
+    /// A message addressed to this session alone, consumed between model steps.
+    fn take_instruction(&self, _session: u128) -> Option<(u64, String)> {
+        None
+    }
+    fn instruction_received(&self, _session: u128, _id: u64) {}
+
+    /// Optional per-delegation stop signal. Closing the channel alone is not a request.
+    fn child_cancellation(&self, _session: u128) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        None
+    }
 }
 
 pub enum Event<'a> {
@@ -116,6 +127,12 @@ impl Child {
         }
         Self { observer, session }
     }
+    pub fn cancelled(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            observer.observe(Event::ChildEnded { child: self.session, result: Some(Ok("cancelled")) });
+        }
+    }
+
     pub fn finish(&mut self, result: &Result<(String, TurnOutcome)>) {
         if let Some(observer) = self.observer.take() {
             observer.observe(Event::ChildEnded {

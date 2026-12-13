@@ -6,6 +6,8 @@
 //! session — without a repository, without staging anything, and for files that
 //! were never under version control.
 
+pub(crate) mod review;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

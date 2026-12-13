@@ -845,3 +845,78 @@ mod tests {
         assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
+
+impl Editor {
+    /// Project only operator-facing metadata. Commands, arguments, URLs,
+    /// patterns and free-form parser errors can all contain secrets.
+    pub fn extensions(&mut self, set: Option<&str>, revision: Option<&str>) -> Result<Value, String> {
+        if let Some(change) = set {
+            if revision != Some(self.revision().as_str()) || self.dirty() {
+                return Err("configuration changed; review the list again".into());
+            }
+            let (path, value) = change.split_once('=').ok_or("expected field=value")?;
+            let parts: Vec<_> = path.split('.').collect();
+            let index = match parts.as_slice() {
+                ["mcp", index, "enabled"] if matches!(value, "true" | "false") => index,
+                ["hooks", index, "timeout_secs"]
+                    if value.parse::<u64>().is_ok_and(|v| (1..=3600).contains(&v)) =>
+                {
+                    index
+                }
+                _ => return Err("expected mcp.N.enabled=true|false or hooks.N.timeout_secs=1..3600".into()),
+            };
+            let n = index.parse::<usize>().map_err(|_| "invalid index")?;
+            let key = [parts[0].to_owned(), n.to_string(), parts[2].to_owned()];
+            self.set(&key, value).map_err(|_| "unknown extension or invalid setting")?;
+            self.save().map_err(|_| "could not save; check the configuration and refresh")?;
+        } else if revision.is_some() {
+            return Err("missing setting".into());
+        }
+        let config = self.config().map_err(|_| "invalid user config.toml")?;
+        let mcp: Vec<_> = config
+            .mcp
+            .iter()
+            .map(|s| {
+                json!({
+                    "name": s.name, "enabled": s.enabled,
+                    "transport": if s.url.as_ref().is_some_and(|url| !url.is_empty()) {"http"} else {"stdio"}
+                })
+            })
+            .collect();
+        let hooks: Vec<_> = config
+            .hooks
+            .iter()
+            .map(|h| {
+                json!({
+                    "event": h.event, "filtered": h.matches.is_some(), "timeout_secs": h.timeout_secs,
+                    "ui": h.ui, "ui_stream": h.ui_stream
+                })
+            })
+            .collect();
+        Ok(json!({"revision": self.revision(), "mcp": mcp, "hooks": hooks}))
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    #[test]
+    fn updates_only_reviewed_fields_without_exporting_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "# keep this\n[[mcp]]\nname='lab'\ncommand='private-command'\nargs=['private-arg']\n[[hooks]]\nevent='pre_tool'\nmatch='private-filter'\ncommand='private-hook'\n").unwrap();
+        let mut editor = Editor::open(file.clone()).unwrap();
+        let first = editor.extensions(None, None).unwrap();
+        assert!(!first.to_string().contains("private"));
+        let rev = first["revision"].as_str();
+        assert!(editor.extensions(Some("hooks.0.command=other"), rev).is_err());
+        assert!(editor.extensions(Some("mcp.0.enabled=false"), None).is_err());
+        let next = editor.extensions(Some("mcp.0.enabled=false"), rev).unwrap();
+        assert_eq!(next["mcp"][0]["enabled"], false);
+        assert!(editor.extensions(Some("hooks.0.timeout_secs=60"), rev).is_err());
+        let saved = editor.extensions(Some("hooks.0.timeout_secs=60"), next["revision"].as_str()).unwrap();
+        assert_eq!(saved["hooks"][0]["timeout_secs"], 60);
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains("# keep this") && text.contains("private-hook"));
+    }
+}

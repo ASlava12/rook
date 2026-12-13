@@ -7,6 +7,7 @@ use rook_store::EventKind;
 
 pub(super) enum Incoming {
     Live(String),
+    Directed(u64, String),
     Session { id: String },
     Durable { run: rook_proto::work::RunIdentity, id: String },
 }
@@ -70,6 +71,10 @@ impl AgentLoop<'_> {
             return Ok(Vec::new());
         }
         let mut messages: Vec<_> = self.interjections.take().into_iter().map(Incoming::Live).collect();
+        // Keep directed input separate from the queue relayed to all descendants.
+        if let Some((id, text)) = self.observer.as_ref().and_then(|o| o.take_instruction(self.session)) {
+            messages.push(Incoming::Directed(id, text));
+        }
         messages.extend(
             crate::message_queue::pending(self.rook, self.session)?
                 .into_iter()
@@ -92,7 +97,7 @@ impl AgentLoop<'_> {
         progress: &mut impl FnMut(Progress<'_>),
     ) -> Result<()> {
         let (text, receipt) = match incoming {
-            Incoming::Live(text) => {
+            Incoming::Live(text) | Incoming::Directed(_, text) => {
                 self.rook.log(self.session, EventKind::UserMessage, "while running", text)?;
                 (text.clone(), None)
             }
@@ -114,6 +119,11 @@ impl AgentLoop<'_> {
         self.reset_tool_cycles()?;
         progress(Progress::Heard { text: &text, receipt: receipt.as_ref() });
         messages.push(rook_llm::Message::user(text));
+        if let Incoming::Directed(id, _) = incoming
+            && let Some(observer) = &self.observer
+        {
+            observer.instruction_received(self.session, *id);
+        }
         Ok(())
     }
 

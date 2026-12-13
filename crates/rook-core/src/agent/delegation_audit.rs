@@ -137,6 +137,7 @@ async fn a_delayed_display_reader_keeps_exact_child_operations_without_fragment_
         let (doing, mut steps) =
             super::super::delegation_progress::channel(rook.config.agent.delegation_progress_entries);
         let bounds = Bounds {
+            role: None,
             isolated: false,
             steps: Some(3),
             by: None,
@@ -272,6 +273,7 @@ async fn an_actual_child_retry_reaches_the_bounded_parent_display_without_a_runt
     let crew = agent.crew(0);
     let (doing, mut steps) = super::super::delegation_progress::channel(1);
     let bounds = Bounds {
+        role: None,
         isolated: false,
         steps: Some(3),
         by: None,

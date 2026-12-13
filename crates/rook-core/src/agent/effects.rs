@@ -20,7 +20,8 @@ pub(super) enum Shown<'a> {
 
 /// What [`AgentLoop::checkpoint_before`] hands back: the claim to hold for the
 /// duration of the call, and whatever the model has to be told.
-type ClaimedResult<'a> = std::result::Result<(Option<crate::service::Writing<'a>>, Option<String>), String>;
+type ClaimedResult<'a> =
+    std::result::Result<(Option<crate::service::Writing<'a>>, Option<String>, Option<u64>), String>;
 
 pub(super) struct CommandWatch {
     before: Option<BTreeMap<String, String>>,
@@ -336,14 +337,14 @@ impl<'a> AgentLoop<'a> {
     pub(super) fn checkpoint_before(&self, call: &rook_llm::ToolCall) -> ClaimedResult<'_> {
         // Not a tool of the toolbox — the loop's own, which write through their
         // own paths and take their own checkpoints.
-        let Some(tool) = self.tools.get(&call.name) else { return Ok((None, None)) };
+        let Some(tool) = self.tools.get(&call.name) else { return Ok((None, None, None)) };
         let paths: Vec<std::path::PathBuf> = tool
             .touched_paths(&call.arguments)
             .iter()
             .filter_map(|p| self.tool_ctx.resolve(p).ok())
             .collect();
         if paths.is_empty() {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
         if tool.overwrites()
             && let Some(unseen) = self.rook.overwriting_unseen(self.session, &paths)
@@ -357,18 +358,20 @@ impl<'a> AgentLoop<'a> {
         // Writing it makes this turn the one that has seen it.
         self.rook.touched(self.session, &paths);
 
-        let Some(failure) = self
-            .rook
-            .checkpoint_paths(self.session, &call.name, &paths, &crate::CaptureLimits::for_skill())
-            .err()
-        else {
-            return Ok((Some(held), None));
+        let failure = match self.rook.checkpoint_record(
+            self.session,
+            &call.name,
+            &paths,
+            &crate::CaptureLimits::for_skill(),
+        ) {
+            Ok(seq) => return Ok((Some(held), None, Some(seq))),
+            Err(error) => error,
         };
         let note = format!(
             "no checkpoint was taken first ({failure}), so `rook session rewind` cannot undo this one."
         );
         tracing::warn!("checkpoint before {}: {failure}", call.name);
         self.rook.log(self.session, EventKind::Error, "checkpoint", &note).ok();
-        Ok((Some(held), Some(note)))
+        Ok((Some(held), Some(note), None))
     }
 }

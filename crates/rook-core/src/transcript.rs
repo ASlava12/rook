@@ -487,6 +487,14 @@ impl Rook {
     pub fn transcript_entry(&self, session: u128, seq: u64, offset: u64) -> Result<EntryPage> {
         self.entry_page(session, seq, offset, self.config.transcript.bounded().body_bytes)
     }
+    /// Bounded companion lookup for observers that already hold a saved result.
+    /// No result body, command arguments or current workspace files are read.
+    pub fn tool_annotations(&self, result: &Event) -> Result<(Option<Event>, Option<ToolDetails>)> {
+        Ok((
+            crate::tool_changes::companion_bounded(self, result, EVENT_METADATA_BYTES)?,
+            crate::tool_details::load_bounded(self, result, EVENT_METADATA_BYTES)?,
+        ))
+    }
     /// Read one retained tool image explicitly, from this session/result only.
     pub fn transcript_image(&self, session: u128, seq: u64, index: usize) -> Result<SavedToolImage> {
         crate::tool_images::read(self, &event(self, session, seq)?, index)

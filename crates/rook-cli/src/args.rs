@@ -30,6 +30,25 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// Evaluate a command from stdin against the local policy without running it.
+    #[command(name = "check-command")]
+    CheckShell {
+        /// Select the stance for this check. A read-only configuration remains read-only.
+        #[arg(long)]
+        stance: Option<String>,
+    },
+    /// Ask the configured model without session storage. Tools are off by default.
+    Ask {
+        /// Use the parent as an MCP server over paired pipes. Read the prompt
+        /// as the first JSON line and emit a final JSON answer.
+        #[arg(long)]
+        mcp_stdio: bool,
+        /// System instruction for this request.
+        #[arg(long)]
+        instruction: Option<String>,
+        /// Question (reads stdin when omitted).
+        prompt: Vec<String>,
+    },
     /// Inspect optional MCP Apps; interactive views are available in the browser.
     McpApps {
         session: String,
@@ -187,7 +206,23 @@ pub(crate) enum Command {
         metadata: bool,
     },
     /// Speak the Agent Client Protocol on stdio, for editors.
-    Acp,
+    Acp {
+        /// List trusted SSH workspaces as JSON without connecting.
+        #[arg(long, conflicts_with_all = ["ssh_profile", "local_workspace"])]
+        ssh_profiles: bool,
+        /// Run this server against one trusted native SSH workspace.
+        #[arg(long, requires = "profile_id", conflicts_with = "local_workspace")]
+        ssh_profile: Option<String>,
+        /// Expected identity from --ssh-profiles.
+        #[arg(long, requires = "ssh_profile")]
+        profile_id: Option<String>,
+        /// Refuse a globally configured native SSH workspace.
+        #[arg(long)]
+        local_workspace: bool,
+        /// Share one local rookd store across independent editor connections.
+        #[arg(long, conflicts_with = "ssh_profiles")]
+        shared: bool,
+    },
     /// Start the HTTP, WebSocket and MCP backend. Run web/serve.mjs for the UI.
     Serve {
         #[arg(long)]
@@ -371,6 +406,15 @@ pub(crate) enum DocsCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum ConfigCmd {
+    /// Inspect user MCP and hook settings without exposing commands or credentials.
+    Extensions {
+        /// Update one field, e.g. mcp.0.enabled=false or hooks.1.timeout_secs=30.
+        #[arg(long, requires = "revision")]
+        set: Option<String>,
+        /// Revision returned by the listing. Reject stale index-based changes.
+        #[arg(long, requires = "set")]
+        revision: Option<String>,
+    },
     /// Edit settings interactively, with descriptions, defaults and add/remove forms.
     Edit,
     /// Every setting in force, with the ones the file does not name filled in

@@ -1,5 +1,5 @@
 //! Constant-space accounting over a fixed saved prefix, without replaying text.
-use crate::model_route::{CostCoverage, SavedReceipt};
+use crate::model_route::{CostCoverage, Purpose, Receipt, SavedReceipt};
 use crate::{CoreError, Result};
 use rook_store::{Event, EventKind, Store};
 
@@ -8,21 +8,60 @@ pub(crate) struct Fold {
     pub coverage: CostCoverage,
     pub last_response: Option<SavedReceipt>,
     usage_events: u64,
+    breakdown: Option<Vec<ByPurpose>>,
+}
+
+fn accounting_event(event: &Event) -> bool {
+    event.record.kind == EventKind::Note
+        && matches!(
+            event.record.label.as_str(),
+            crate::model_route::LABEL
+                | crate::model_route::AUX_LABEL
+                | crate::model_attempt::LABEL
+                | crate::model_delegation::LABEL
+        )
 }
 
 impl Fold {
+    fn response(&mut self, purpose: Purpose, receipt: &Receipt, auxiliary: bool) {
+        self.coverage.include(receipt, auxiliary);
+        let Some(rows) = self.breakdown.as_mut() else { return };
+        let row = match rows.iter_mut().find(|r| r.purpose == purpose) {
+            Some(row) => row,
+            None => {
+                rows.push(ByPurpose {
+                    purpose,
+                    calls: 0,
+                    reported: 0,
+                    input: 0,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                    priced: 0,
+                    known_usd: None,
+                });
+                rows.last_mut().unwrap()
+            }
+        };
+        row.calls += 1;
+        if receipt.usage_reported {
+            row.reported += 1;
+            let u = &receipt.usage;
+            row.input = row.input.saturating_add(u.input_tokens.into());
+            row.output = row.output.saturating_add(u.output_tokens.into());
+            row.cache_read = row.cache_read.saturating_add(u.cache_read_tokens.into());
+            row.cache_write = row.cache_write.saturating_add(u.cache_write_tokens.into());
+        }
+        if let Some(cost) = &receipt.cost {
+            row.priced += 1;
+            row.known_usd = add(row.known_usd, Some(cost.estimated_usd));
+        }
+    }
+
     pub fn include(&mut self, store: &Store, event: &Event, bytes: u64) -> Result<()> {
         let kind = event.record.kind;
         let label = event.record.label.as_str();
-        if kind == EventKind::Note
-            && matches!(
-                label,
-                crate::model_route::LABEL
-                    | crate::model_route::AUX_LABEL
-                    | crate::model_attempt::LABEL
-                    | crate::model_delegation::LABEL
-            )
-        {
+        if accounting_event(event) {
             if bytes > crate::model_route::MAX_BYTES as u64 {
                 return Err(CoreError::Other(format!(
                     "saved model accounting record {label} exceeds 4096 bytes; preserve the store and inspect it"
@@ -32,11 +71,12 @@ impl Fold {
             match label {
                 crate::model_route::LABEL => {
                     let receipt = crate::model_route::Receipt::read(&body)?;
-                    self.coverage.include(&receipt, false);
+                    self.response(Purpose::Main, &receipt, false);
                     self.last_response = Some(SavedReceipt { event_seq: event.seq, receipt });
                 }
                 crate::model_route::AUX_LABEL => {
-                    self.coverage.include(&crate::model_route::Auxiliary::read(&body)?.receipt, true)
+                    let aux = crate::model_route::Auxiliary::read(&body)?;
+                    self.response(aux.purpose, &aux.receipt, true)
                 }
                 crate::model_attempt::LABEL => {
                     let attempt = crate::model_attempt::Record::read(&body)?;
@@ -105,16 +145,80 @@ pub(crate) fn add(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 }
 
 pub(crate) fn saved(store: &Store, session: u128, through: u64) -> Result<Option<CostCoverage>> {
-    let mut fold = Fold::default();
+    Ok(scan(store, session, through, false)?.finish().0)
+}
+
+fn scan(store: &Store, session: u128, through: u64, detail: bool) -> Result<Fold> {
+    let mut fold = Fold { breakdown: detail.then(Vec::new), ..Default::default() };
     let mut next = 0;
     while next < through {
-        let page = store.events(session, next, 256)?;
+        let page = store.events_range_bounded(
+            session,
+            next,
+            through,
+            256,
+            if detail { 65536 } else { usize::MAX },
+        )?;
         let Some(last) = page.last() else { break };
         next = last.seq.saturating_add(1);
-        for event in page.into_iter().take_while(|event| event.seq < through) {
-            let bytes = store.stat_object(&event.record.body)?.map(|m| m.size_raw).unwrap_or(0);
+        for event in page {
+            let bytes = if accounting_event(&event) {
+                store.stat_object(&event.record.body)?.map(|m| m.size_raw).unwrap_or(0)
+            } else {
+                0
+            };
             fold.include(store, &event, bytes)?;
         }
     }
-    Ok(fold.finish().0)
+    Ok(fold)
+}
+
+/// Only numeric accounting and bounded purpose enums leave the store.
+#[derive(serde::Serialize)]
+pub struct ByPurpose {
+    pub purpose: Purpose,
+    pub calls: u64,
+    pub reported: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub priced: u64,
+    pub known_usd: Option<f64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct SessionCosts {
+    pub before: u64,
+    pub branch: bool,
+    pub input: u64,
+    pub output: u64,
+    pub breakdown: Vec<ByPurpose>,
+    pub coverage: Option<CostCoverage>,
+    pub known_response_usd: Option<f64>,
+}
+
+impl crate::Rook {
+    /// Snapshot one saved prefix. Delegated amounts come only from the snapshots
+    /// frozen at return. Physical attempts overlap response costs.
+    pub fn session_costs(&self, session: u128) -> Result<SessionCosts> {
+        let meta = self
+            .store
+            .get_session_limited(session, 65536)?
+            .ok_or_else(|| CoreError::NoSession(rook_store::format_session_id(session)))?;
+        let mut fold = scan(&self.store, session, meta.next_seq, true)?;
+        let breakdown = fold.breakdown.take().unwrap_or_default();
+        let coverage = fold.finish().0;
+        let known_response_usd =
+            coverage.as_ref().and_then(|c| add(c.known_subtotal_usd, c.delegated.known_receipt_subtotal_usd));
+        Ok(SessionCosts {
+            before: meta.next_seq,
+            branch: meta.parent.is_some(),
+            input: meta.tokens_in,
+            output: meta.tokens_out,
+            breakdown,
+            coverage,
+            known_response_usd,
+        })
+    }
 }

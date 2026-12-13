@@ -82,6 +82,35 @@ def listing(root,args):
     entries.sort(key=lambda e:e['name']);selected=entries[:8]
     return dict(path=path or '.',entries=selected,after=selected[-1]['name'] if len(entries)>len(selected) else None)
 
+def project_paths(root):
+    # Return names only. Walk relative to directory descriptors, never links.
+    paths=[];visited=0;remaining=limits['output_bytes']-256
+    def visit(fd,prefix,depth):
+        nonlocal visited,remaining
+        if depth>MAX_DEPTH:return False
+        with os.scandir(fd) as stream:
+            for entry in stream:
+                visited+=1
+                if visited>limits['max_entries'] or len(paths)>=limits['max_files']:return False
+                if entry.name.startswith('.') or entry.name in limits['exclude']:continue
+                try:candidate=valid(prefix+entry.name)
+                except (RuntimeError,UnicodeError):continue
+                info=entry.stat(follow_symlinks=False)
+                folder=stat.S_ISDIR(info.st_mode)
+                if not folder and not stat.S_ISREG(info.st_mode):continue
+                if folder:candidate+='/'
+                remaining-=len(json.dumps(candidate,ensure_ascii=True))+1
+                if remaining<0:return False
+                paths.append(candidate)
+                if folder:
+                    child=os.open(entry.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+                    try:
+                        if not visit(child,candidate,depth+1):return False
+                    finally:os.close(child)
+        return True
+    complete=visit(root,'',0)
+    return dict(kind='paths',paths=paths,complete=complete)
+
 def search(root,args):
     path=valid(args.get('path','.'),True);pattern=args.get('pattern')
     if not isinstance(pattern,str) or not 0<len(pattern.encode())<=512:raise RuntimeError('search requires a bounded literal pattern')
@@ -117,6 +146,72 @@ def search(root,args):
 
 
 MAX_PROCESSES=32768
+def git_review(root,args):
+    # Only the management channel can request this view. Never pass an
+    # arbitrary argument vector, revision, or repository path from the peer.
+    try:repo=directory(root,'.git')
+    except OSError:raise RuntimeError('open the root of a Git checkout with a .git directory')
+    os.close(repo)
+    env=dict(PATH='/usr/bin:/bin',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',
+             GIT_TERMINAL_PROMPT='0',GIT_ALLOW_PROTOCOL='',GIT_NO_LAZY_FETCH='1',LC_ALL='C')
+    deadline=time.monotonic()+min(15,request['timeout_secs'])
+    def git(*argv):
+        cmd=['git','--no-pager','--no-optional-locks','--literal-pathspecs',
+             '-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null',
+             '-c','color.ui=false','-c','diff.ignoreSubmodules=all',*argv]
+        try:
+            proc=subprocess.Popen(cmd,cwd='/proc/self/fd/'+str(root),pass_fds=(root,),env=env,
+                                  stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        except FileNotFoundError:raise RuntimeError('Git is unavailable on the SSH host')
+        data=bytearray()
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout,selectors.EVENT_READ)
+                while True:
+                    if time.monotonic()>=deadline or not selector.select(max(0,deadline-time.monotonic())):
+                        raise RuntimeError('Git review timed out')
+                    part=os.read(proc.stdout.fileno(),8192)
+                    if not part:break
+                    data.extend(part)
+                    if len(data)>limits['output_bytes']:raise RuntimeError('Git output exceeds the SSH response limit')
+            if proc.wait(timeout=max(0,deadline-time.monotonic())):raise RuntimeError('Git inspection failed in the selected workspace')
+        except subprocess.TimeoutExpired:raise RuntimeError('Git review timed out')
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                try:os.killpg(proc.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                proc.wait()
+        try:return data.decode('utf-8')
+        except UnicodeError:raise RuntimeError('Git output must be UTF-8')
+    config=git('config','--local','--no-includes','--name-only','--list','-z')
+    if any(key.lower().startswith(('include.','includeif.','filter.','core.worktree','extensions.worktreeconfig','core.alternaterefscommand')) for key in config.split('\0')):
+        raise RuntimeError('Git review does not support external filters, config includes or redirected worktrees')
+    rows=git('status','--porcelain=v1','--branch','--no-renames','--ignore-submodules=all','--untracked-files=all','-z','--','.').split('\0')
+    if not rows[0].startswith('## '):raise RuntimeError('missing Git branch')
+    files=[dict(code=row[:2],path=row[3:]) for row in rows[1:] if row]
+    if len(files)>limits['max_entries']:raise RuntimeError('too many Git changes')
+    result=dict(kind='git_review',branch=rows[0][3:],files=files)
+    path=args.get('path')
+    if path is None:return result
+    valid(path)
+    entry=next((f for f in files if f['path']==path and f['code']==args.get('code')),None)
+    if entry is None:return result
+    result['selected']=entry
+    if entry['code']=='??':
+        try:
+            data=read(root,path)
+            if b'\x00' in data or len(data)>256*1024:raise ValueError()
+            result['preview']=data.decode('utf-8')
+        except (OSError,ValueError,RuntimeError):result['unavailable']=True
+    else:
+        for i,key in enumerate(('staged','unstaged')):
+            if entry['code'][i]!=' ':
+                extra=['--cached'] if i==0 else []
+                result[key]=git('diff','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=all','--no-color',*extra,'--',path)
+    return result
+
 def process(pid):
     try:
         with open('/proc/' + str(pid) + '/stat', 'rb') as source: data = source.read(4097)
@@ -237,7 +332,33 @@ def restore_root(root,current,before):
         finally:os.close(fd)
     if snapshot_hash(snapshot_root(root))!=snapshot_hash(before):raise RuntimeError('native undo verification differs; preserve checkpoint and inspect partial recovery')
 
-def run_owned(root,args,record,save):
+def detached(root,args,record,save,owner):
+    # The supervisor inherits the workspace flock. A successful handshake
+    # follows durable admission, so a client can always re-open the receipt.
+    reader,writer=os.pipe()
+    pid=os.fork()
+    if pid:
+        os.close(writer)
+        try:
+            if os.read(reader,1)!=b'1':raise RuntimeError('background admission uncertain; inspect this receipt')
+        finally:os.close(reader)
+        record['status']='running'
+        record['execution']=dict(background=True,started=True,quiet=False,code=None)
+        return checkpoint_meta(record)
+    try:
+        os.close(reader)
+        os.setsid()
+        null=os.open(os.devnull,os.O_RDWR)
+        for fd in (0,1,2):os.dup2(null,fd)
+        os.close(null)
+        run_owned(root,args,record,save,owner,writer)
+    finally:
+        for suffix in ('.live','.stop'):
+            try:os.unlink(record['call']+suffix,dir_fd=owner)
+            except OSError:pass
+        os._exit(0)
+
+def run_owned(root,args,record,save,owner=None,writer=None):
     if sys.platform!='linux' or not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal'):raise RuntimeError('native execution requires Linux with pidfd and Python 3.9+')
     if ctypes.CDLL(None).prctl(36,1,0,0,0)!=0:raise RuntimeError('cannot own adopted remote descendants')
     cwd=valid(args.get('path','.'),True);fd=directory(root,cwd);os.close(fd)
@@ -251,26 +372,51 @@ def run_owned(root,args,record,save):
         if not isinstance(key,str) or not key.startswith('ROOK_SECRET_') or not key.replace('_','').isalnum() or not isinstance(value,str) or '\0' in value:raise RuntimeError('invalid named-secret environment')
         env[key]=value
     record['status']='running';record['proxy']=process(os.getpid());record['execution']=dict(started=False,quiet=False,code=None);save(record)
+    background=owner is not None
+    if background:record['execution']['background']=True
     child=None;quiet=False;started=time.monotonic();maximum=limits['output_bytes']//24
     out=bytearray();err=bytearray();received=0;truncated=False;last_pulse=0
     try:
         if interrupted[0]:raise RuntimeError('native launch cancelled before spawn')
         child=subprocess.Popen(['/bin/sh','-c',command],cwd=base+('/'+cwd if cwd else ''),env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
         record['execution']['started']=True;record['child']=process(child.pid);save(record)
+        if background:
+            initial=checkpoint_meta(record)
+            initial.update(live=True,supervisor=record['proxy'])
+            save(initial,name=record['call']+'.live')
+            os.write(writer,b'1');os.close(writer)
         streams=selectors.DefaultSelector()
         for pipe,target in ((child.stdout,out),(child.stderr,err)):
             os.set_blocking(pipe.fileno(),False);streams.register(pipe,selectors.EVENT_READ,target)
         try:
             while streams.get_map() or child.poll() is None:
                 if child.poll() is not None:cleanup()
-                if interrupted[0] or time.monotonic()-started>request.get('timeout_secs',120):interrupted[0]=True;break
+                if background:
+                    try:
+                        os.stat(record['call']+'.stop',dir_fd=owner,follow_symlinks=False)
+                        record['execution']['stop_requested']=True
+                        interrupted[0]=True
+                    except FileNotFoundError:pass
+                if not interrupted[0] and time.monotonic()-started>request.get('timeout_secs',120):
+                    record['execution']['timed_out']=True
+                    interrupted[0]=True
+                if interrupted[0]:break
                 for key,_ in streams.select(0.1):
                     chunk=os.read(key.fileobj.fileno(),4096)
                     if not chunk:streams.unregister(key.fileobj);continue
                     received+=len(chunk);target=key.data;take=min(len(chunk),max(0,maximum-len(target)));target.extend(chunk[:take]);truncated=truncated or take<len(chunk)
                 if time.monotonic()-last_pulse>=0.5:
-                    try:print(json.dumps(dict(progress=dict(call=control['call'],output_bytes=received))),flush=True)
-                    except (BrokenPipeError,OSError):interrupted[0]=True;break
+                    if background:
+                        # Keep the large before snapshot immutable. Named secrets
+                        # can straddle pipe reads, so publish no partial text then.
+                        live=checkpoint_meta(record);live['live']=True;live['supervisor']=record['proxy']
+                        live['execution'].update(output_bytes=received,truncated=truncated,elapsed=int(time.monotonic()-started))
+                        if not request.get('environment'):
+                            live['execution'].update(stdout=out.decode(errors='replace'),stderr=err.decode(errors='replace'))
+                        save(live,name=record['call']+'.live')
+                    else:
+                        try:print(json.dumps(dict(progress=dict(call=control['call'],output_bytes=received))),flush=True)
+                        except (BrokenPipeError,OSError):interrupted[0]=True;break
                     last_pulse=time.monotonic()
         finally:streams.close()
     finally:
@@ -284,7 +430,7 @@ def run_owned(root,args,record,save):
         if values and truncated:stdout=stderr='[output withheld: named secrets were used and capture was truncated]'
         else:
             for value in values:stdout=stdout.replace(value,'[redacted]');stderr=stderr.replace(value,'[redacted]')
-        record['execution'].update(quiet=quiet,code=None if interrupted[0] or child is None else child.returncode,interrupted=interrupted[0],stdout=stdout,stderr=stderr,truncated=truncated,output_bytes=received)
+        record['execution'].update(elapsed=int(time.monotonic()-started),quiet=quiet,code=None if interrupted[0] or child is None else child.returncode,interrupted=interrupted[0],stdout=stdout,stderr=stderr,truncated=truncated,output_bytes=received)
         save(record)
         if quiet:
             record['after']=snapshot_root(root);record['after_sha256']=snapshot_hash(record['after']);record['status']='applied'
@@ -332,6 +478,35 @@ def checkpoint_meta(record,current=None):
     if current is not None:result['current_sha256']=current[0];result['matches_before']=current[0]==record['before_sha256'];result['matches_after']=current[0]==record['after_sha256']
     return result
 
+def preview(record, current, before, after):
+    meta=checkpoint_meta(record,current)
+    if operation!='preview':return meta
+    # Limit work and transmitted bytes independently. Keep the receipt inspectable
+    # even when the file is binary, large or not representable in the frame.
+    if record['kind']=='run':
+        if after is None:return meta
+        paths=[]
+        for key in ('files','dirs'):
+            old=before[key];new=after[key]
+            for name in sorted(set(old)|set(new)):
+                if old.get(name)!=new.get(name):
+                    paths.append(('+ ' if name not in old else '- ' if name not in new else '~ ')+name)
+        delta='\n'.join(paths[:100])
+        if len(paths)>100:delta+='\n…'
+    else:
+        import difflib
+        old=before or b''
+        if len(old)+len(after)>131072 or b'\0' in old or b'\0' in after:return meta
+        try:
+            a=old.decode('utf-8').splitlines(keepends=True)
+            b=after.decode('utf-8').splitlines(keepends=True)
+        except UnicodeDecodeError:return meta
+        if len(a)+len(b)>3000:return meta
+        lines=difflib.unified_diff(a,b,'before' if before is not None else '/dev/null','after')
+        delta=''.join(line if line.endswith('\n') else line+'\n\\ No newline at end of file\n' for line in lines)
+    if len(json.dumps(delta))<limits['output_bytes']//2:meta['preview']=delta
+    return meta
+
 def checkpoint(root,args):
     global control
     control=request.get('control',{})
@@ -356,23 +531,53 @@ def checkpoint(root,args):
         lockroot=os.open(top+'/'+physical,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         try:lock=os.open('lock',os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600,dir_fd=lockroot)
         finally:os.close(lockroot)
+        # Only the supervisor reads its own stop flag. A stale PID can
+        # never be mistaken for an owned process.
+        def live_status():
+            try:stream=os.open(control['call']+'.live',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=owner)
+            except FileNotFoundError:return None
+            with os.fdopen(stream,'rb') as src:
+                if not stat.S_ISREG(os.fstat(stream).st_mode):raise RuntimeError('invalid live status')
+                data=src.read(limits['output_bytes']+1)
+                if len(data)>limits['output_bytes']:raise RuntimeError('oversized live status')
+                status=json.loads(data)
+            if any(status.get(k)!=control[k] for k in ('call','owner','identity')) or status.get('status')!='running':raise RuntimeError('unexpected live receipt')
+            supervisor=status.pop('supervisor')
+            current=process(supervisor['pid'])
+            if not current or current['birth']!=supervisor['birth'] or current['state']=='Z':return None
+            return status
+        # Status reads only the atomically published record. It does not
+        # inspect the current tree or claim that undo is safe.
+        if operation=='status':
+            running=live_status()
+            if running is not None:return running
         deadline=time.monotonic()+10
-        while True:
+        stopping=False
+        while operation!='status':
             try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);break
             except BlockingIOError:
+                if operation in ('preview','checkpoint','stop') and not stopping:
+                    running=live_status()
+                    if running is not None:
+                        if operation!='stop':return running
+                        try:
+                            token=os.open(control['call']+'.stop',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=owner)
+                            os.close(token)
+                        except FileExistsError:pass
+                        stopping=True
                 if time.monotonic()>deadline:raise RuntimeError('native workspace is busy; inspect its active owner')
                 time.sleep(0.02)
         filename=control['call']+'.json';maximum=limits['total_bytes']*3+limits['max_entries']*2560+16384
-        def save(record,create=False):
+        def save(record,create=False,name=filename):
             encoded=json.dumps(record,ensure_ascii=True,separators=(',',':')).encode()
             if len(encoded)>maximum:raise RuntimeError('checkpoint byte budget exceeded before workspace mutation')
-            temporary='.'+filename+'.'+str(os.getpid())
+            temporary='.'+name+'.'+str(os.getpid())
             out=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=owner)
             try:
                 with os.fdopen(out,'wb',closefd=False) as stream:stream.write(encoded);stream.flush();os.fsync(out)
                 if create:
-                    os.link(temporary,filename,src_dir_fd=owner,dst_dir_fd=owner,follow_symlinks=False);os.unlink(temporary,dir_fd=owner)
-                else:os.replace(temporary,filename,src_dir_fd=owner,dst_dir_fd=owner)
+                    os.link(temporary,name,src_dir_fd=owner,dst_dir_fd=owner,follow_symlinks=False);os.unlink(temporary,dir_fd=owner)
+                else:os.replace(temporary,name,src_dir_fd=owner,dst_dir_fd=owner)
                 os.fsync(owner)
             finally:
                 os.close(out)
@@ -422,11 +627,20 @@ def checkpoint(root,args):
         if record['kind']=='run':
             before=record['before'];after=record['after']
             if snapshot_hash(before)!=record['before_sha256'] or (after is not None and snapshot_hash(after)!=record['after_sha256']):raise RuntimeError('native run checkpoint changed')
+            if operation=='status':
+                if record['status']=='running':
+                    running=live_status()
+                    if running is not None:return running
+                return checkpoint_meta(record)
             current=snapshot_root(root);digest=snapshot_hash(current)
-            if operation=='checkpoint':return checkpoint_meta(record,(digest,None))
+            if operation=='stop':
+                if not record.get('execution',{}).get('background') or record['status']!='applied' or not record['execution'].get('quiet'):raise RuntimeError('no confirmed background result; inspect the receipt')
+                return checkpoint_meta(record,(digest,None))
+            if operation in ('checkpoint','preview'):return preview(record,(digest,None),before,after)
             if operation=='apply':
                 if record['status']!='prepared' or record['arguments_sha256']!=hashlib.sha256(json.dumps(args,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest():raise RuntimeError('native command was already admitted; never replay it')
                 if digest!=record['before_sha256']:raise RuntimeError('native workspace changed after preparation')
+                if args.get('background') is True:return detached(root,args,record,save,owner)
                 run_owned(root,args,record,save);return checkpoint_meta(record)
             if operation=='undo':
                 if record['status'] in ('running','applying') or (record.get('execution',{}).get('started') and not record['execution'].get('quiet')):raise RuntimeError('native command quiescence is unconfirmed; do not restore over a possible live owner')
@@ -438,7 +652,7 @@ def checkpoint(root,args):
         path=valid(record['path']);before=base64.b64decode(record['before'],validate=True) if record['before'] is not None else None;after=base64.b64decode(record['after'],validate=True)
         if hash_bytes(before)!=record['before_sha256'] or hash_bytes(after)!=record['after_sha256']:raise RuntimeError('checkpoint content changed')
         current,attrs=source(root,path);digest=hash_bytes(current)
-        if operation=='checkpoint':return checkpoint_meta(record,(digest,attrs))
+        if operation in ('checkpoint','preview'):return preview(record,(digest,attrs),before,after)
         if operation=='apply':
             if record['status']!='prepared' or record['arguments_sha256']!=hashlib.sha256(json.dumps(args,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest():raise RuntimeError('mutation is not prepared or was already admitted; never replay it')
             if digest!=record['before_sha256'] or (current is not None and attrs!=record['attrs']):raise RuntimeError('remote source changed after preparation; mutation refused')
@@ -462,10 +676,12 @@ try:
     if not isinstance(limits,dict) or not 1024<=limits['file_bytes']<=8*1024*1024 or not 4096<=limits['output_bytes']<=1024*1024 or not 1<=limits['max_files']<=8192 or not 1<=limits['max_entries']<=32768 or not 1024<=limits['total_bytes']<=64*1024*1024:raise RuntimeError('invalid native workspace limits')
     root=root_open()
     try:
-        if operation=='read':result=read_text(root,request['arguments'])
+        if operation=='git_review':result=git_review(root,request['arguments'])
+        elif operation=='project_paths':result=project_paths(root)
+        elif operation=='read':result=read_text(root,request['arguments'])
         elif operation=='list':result=listing(root,request['arguments'])
         elif operation=='search':result=search(root,request['arguments'])
-        elif operation in ('prepare','apply','checkpoint','undo'):result=checkpoint(root,request['arguments'])
+        elif operation in ('prepare','apply','checkpoint','undo','preview','stop','status'):result=checkpoint(root,request['arguments'])
         else:raise RuntimeError('unsupported native operation')
     finally:os.close(root)
     reply=json.dumps(dict(result=result),ensure_ascii=True,separators=(',',':'))

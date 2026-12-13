@@ -341,9 +341,11 @@ impl Pool {
     ) -> Result<serde_json::Value> {
         if env.settings.native_workspace {
             return match request {
-                request @ (Request::NativeInspect { .. } | Request::NativeUndo { .. }) => {
-                    native::manage(ctx, request).await
-                }
+                request @ (Request::NativeInspect { .. }
+                | Request::NativePreview { .. }
+                | Request::NativeStop { .. }
+                | Request::NativeStatus { .. }
+                | Request::NativeUndo { .. }) => native::manage(ctx, request).await,
                 Request::Inspect => {
                     let Some(Profile::Ssh { host, remote_workspace, .. }) =
                         env.settings.profiles.get(&env.settings.selected)
@@ -359,7 +361,14 @@ impl Pool {
                 )),
             };
         }
-        if matches!(request, Request::NativeInspect { .. } | Request::NativeUndo { .. }) {
+        if matches!(
+            request,
+            Request::NativeInspect { .. }
+                | Request::NativePreview { .. }
+                | Request::NativeStop { .. }
+                | Request::NativeStatus { .. }
+                | Request::NativeUndo { .. }
+        ) {
             return Err(invalid("native receipt controls require the original selected SSH-native profile"));
         }
         if env.settings.local() {

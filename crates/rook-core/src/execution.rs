@@ -1084,6 +1084,35 @@ fn witness_hash(workspace: &std::path::Path, card: &crate::evaluation::Scorecard
 }
 
 impl Rook {
+    /// A long-lived host can observe a job exit between turns. Commit its
+    /// receipt under the same lock as turn admission so restarting the host
+    /// won't turn a known result into a lost-owner recovery prompt.
+    pub fn reconcile_background_jobs(&self, session: u128, jobs: &rook_tools::jobs::Jobs) -> Result<bool> {
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains_key(&(self.store.root().to_path_buf(), session)) {
+            return Ok(false);
+        }
+        let Some(mut state) = load(&self.store, session)? else { return Ok(true) };
+        if state.owner != *OWNER || state.background.is_empty() {
+            return Ok(true);
+        }
+        if state.background.iter().any(|op| {
+            op.registry != Some(jobs.identity())
+                && !op.job.as_deref().is_some_and(|id| id.starts_with("harness:"))
+        }) {
+            return Ok(true);
+        }
+        let before = state.background.len();
+        refresh(&self.store, &self.output_dir, session, &mut state, Some(jobs))?;
+        if state.background.len() != before {
+            if !state.unknown.is_empty() {
+                state.status = "needs_review".into();
+            }
+            save(&self.store, session, &mut state)?;
+        }
+        Ok(true)
+    }
+
     /// Work's evaluator uses the same durable boundary as an agent tool call.
     pub fn evaluate_recorded(
         &self,

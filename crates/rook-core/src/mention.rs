@@ -34,6 +34,48 @@ pub fn here(workspace: &Path, most_files: usize) -> Vec<String> {
     found
 }
 
+/// A bounded editor index of regular files and directories. A trailing slash
+/// distinguishes a directory. No file contents or absolute paths are exported.
+pub fn project_paths(root: &Path) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
+    let mut remaining = 512 * 1024usize;
+    let mut complete = true;
+    for (i, entry) in ignore::WalkBuilder::new(root)
+        .follow_links(false)
+        .require_git(false)
+        .max_depth(Some(64))
+        .build()
+        .enumerate()
+    {
+        if i >= 32768 || paths.len() >= 8192 {
+            return (paths, false);
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Some(kind) = entry.file_type() else { continue };
+        if entry.depth() == 0 || !(kind.is_dir() || kind.is_file()) {
+            continue;
+        }
+        let Some(name) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else { continue };
+        if name.len() > 1024 || name.chars().any(char::is_control) {
+            continue;
+        }
+        let mut name = name.replace(std::path::MAIN_SEPARATOR, "/");
+        if kind.is_dir() {
+            if entry.depth() == 64 {
+                complete = false;
+            }
+            name.push('/');
+        }
+        let Some(left) = remaining.checked_sub(name.len() + 3) else { return (paths, false) };
+        remaining = left;
+        paths.push(name);
+    }
+    (paths, complete)
+}
+
 /// Which of them a fragment names, best first.
 ///
 /// Ranked by where the fragment matched, because that is what a person meant:

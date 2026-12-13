@@ -16,11 +16,20 @@
 //! approval modes are offered as session modes, so an editor's menu and
 //! `sandbox.stance` are the same knob.
 
+mod background;
+pub mod bridge;
+mod detached;
+pub use background::JobPool;
 mod history;
+mod models;
 mod preview;
+mod project;
 pub mod protocol;
+mod questions;
 mod sessions;
 mod setup;
+pub mod ssh_project;
+mod tool_output;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -74,7 +83,29 @@ pub async fn serve_stdio(rook: Rook) -> std::io::Result<()> {
 
 /// The server over any pair of streams, so it can be driven by a test as well as
 /// by an editor.
-pub async fn serve<R, W>(rook: Rook, mut reader: R, mut sink: W) -> std::io::Result<()>
+pub async fn serve<R, W>(rook: Rook, reader: R, sink: W) -> std::io::Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_with_admission(rook, reader, sink, None).await
+}
+
+/// A host can reserve a session until the prompt ends or is cancelled.
+#[async_trait]
+pub trait Admission: Send + Sync {
+    fn job_pool(&self) -> Option<&JobPool> {
+        None
+    }
+    async fn reserve(&self, session: u128) -> Result<Box<dyn Send>, String>;
+}
+
+pub async fn serve_with_admission<R, W>(
+    rook: Rook,
+    mut reader: R,
+    mut sink: W,
+    admission: Option<Arc<dyn Admission>>,
+) -> std::io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -112,6 +143,7 @@ where
     let mut turn: Option<Turn> = None;
     let mut opening: Option<Opening> = None;
     let mut next_opening = 0u64;
+    let mut asides = tokio::task::JoinSet::new();
 
     let read_result = loop {
         let next = tokio::select! {
@@ -147,6 +179,186 @@ where
         let params = message.params.unwrap_or(serde_json::Value::Null);
 
         match (method.as_str(), message.id) {
+            ("_rook/steer", request) => {
+                let accepted = turn.as_ref().is_some_and(|active| {
+                    !active.handle.is_finished()
+                        && params["sessionId"].as_str() == Some(active.session.as_str())
+                        && active.display.steer(&params)
+                });
+                if let Some(id) = request {
+                    peer.respond(&id, Ok(serde_json::json!({"accepted":accepted})));
+                }
+            }
+            ("_rook/message_child", request) => {
+                let accepted = turn.as_ref().is_some_and(|active| {
+                    params["sessionId"].as_str() == Some(active.session.as_str())
+                        && active.display.message_child(&params)
+                });
+                if let Some(id) = request {
+                    peer.respond(&id, Ok(serde_json::json!({"accepted":accepted})));
+                }
+            }
+            ("_rook/cancel_child", request) => {
+                let accepted = turn.as_ref().is_some_and(|active| {
+                    params["sessionId"].as_str() == Some(active.session.as_str())
+                        && params["childId"].as_str().is_some_and(|id| active.display.cancel_child(id))
+                });
+                if let Some(id) = request {
+                    peer.respond(&id, Ok(serde_json::json!({"accepted":accepted})));
+                }
+            }
+            ("_rook/jobs", Some(id)) => {
+                if rook.config.execution_environment.native_workspace {
+                    peer.respond(&id, background::remote(&rook, &params).await);
+                    continue;
+                }
+                let report = match admission.as_ref().and_then(|h| h.job_pool()) {
+                    Some(pool) => pool.report(&rook, &params),
+                    None => Err(Error::invalid_params("background jobs require a shared host")),
+                };
+                peer.respond(&id, report);
+            }
+            ("_rook/project", Some(id)) => {
+                if params["action"] == "turn_continue" {
+                    let result = match admission.as_deref() {
+                        Some(host) => detached::resume(host, &rook, &settings, &params).await,
+                        None => Err(Error::invalid_params("shared host required")),
+                    };
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if matches!(params["action"].as_str(), Some("turn_status" | "turn_stop")) {
+                    let result = admission
+                        .as_ref()
+                        .and_then(|h| h.job_pool())
+                        .ok_or_else(|| Error::invalid_params("shared host required"))
+                        .and_then(|pool| pool.1.report(&rook, &params));
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if params["action"] == "aside" {
+                    while asides.try_join_next().is_some() {}
+                    if !asides.is_empty() {
+                        peer.respond(&id, Err(Error::invalid_params("another side question is pending")));
+                        continue;
+                    }
+                    let host = rook.clone();
+                    let connection = peer.clone();
+                    asides.spawn(async move {
+                        let result = project::aside(&host, &params).await;
+                        connection.respond(&id, result);
+                    });
+                    continue;
+                }
+                if params["action"] == "tool_output" {
+                    let result = tool_output::stream(rook.clone(), &peer, params).await;
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if params["action"] == "paths" && rook.config.execution_environment.native_workspace {
+                    let result =
+                        rook.remote_project_paths().await.map_err(|e| Error::internal(e.to_string()));
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if params["action"] == "native_git" {
+                    let result = project::remote_git(&rook, &params).await;
+                    peer.respond(&id, result);
+                    continue;
+                }
+                let review =
+                    matches!(params["action"].as_str(), Some("diff" | "accept" | "reject" | "branch_before"));
+                let remote = matches!(
+                    params["action"].as_str(),
+                    Some(
+                        "native_inspect"
+                            | "native_undo"
+                            | "native_stop"
+                            | "native_rewind_preview"
+                            | "native_rewind"
+                    )
+                );
+                if !remote && !review && params["action"] != "compact" && params["action"] != "set_model" {
+                    let host = rook.clone();
+                    let result = tokio::task::spawn_blocking(move || project::report(&host, &params))
+                        .await
+                        .unwrap_or_else(|_| Err(Error::internal("project operation failed")));
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if turn.as_ref().is_some_and(|t| !t.handle.is_finished())
+                    || opening
+                        .as_ref()
+                        .is_some_and(|o| !o.handle.is_finished() && !o.replied.load(Ordering::Acquire))
+                {
+                    peer.respond(&id, Err(Error::invalid_params("active turn")));
+                    continue;
+                }
+                let session = match project::session(&rook, &params) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        peer.respond(&id, Err(error));
+                        continue;
+                    }
+                };
+                let guard = if let Some(host) = &admission {
+                    match host.reserve(session).await {
+                        Ok(guard) => Some(guard),
+                        Err(reason) => {
+                            peer.respond(&id, Err(Error::invalid_params(reason)));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if params["action"] == "set_model" {
+                    let host = rook.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        models::select(&host, session, &params)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(Error::internal("model selection failed")));
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if remote {
+                    let result = project::remote_review(&rook, session, &params).await;
+                    drop(guard);
+                    peer.respond(&id, result);
+                    continue;
+                }
+                if review {
+                    let host = rook.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        project::review(&host, session, &params)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(Error::internal("file review failed")));
+                    peer.respond(&id, result);
+                    continue;
+                }
+                let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let display =
+                    Arc::new(preview::Preview::new(rook.clone(), peer.clone(), session, false, true));
+                let host = rook.clone();
+                let channel = peer.clone();
+                turn = Some(Turn {
+                    session: rook_store::format_session_id(session),
+                    id: id.clone(),
+                    replied: replied.clone(),
+                    display: display.clone(),
+                    handle: tokio::spawn(async move {
+                        let result = project::compact(&host, session, display).await;
+                        drop(guard);
+                        if !replied.swap(true, Ordering::SeqCst) {
+                            channel.respond(&id, result);
+                        }
+                    }),
+                });
+            }
             ("session/cancel", request_id) => {
                 let target = params["sessionId"].as_str();
                 let restricted = match target.map(|session| preview::restricted(&rook, session)).transpose() {
@@ -182,6 +394,43 @@ where
                 }
             }
             ("session/prompt", Some(id)) => {
+                let detached = params["_meta"]["rook"]["detached"] == true;
+                let team = params["_meta"]["rook"]["teamTasks"] == true;
+                let team_name = match params["_meta"]["rook"].get("teamName") {
+                    None => None,
+                    Some(serde_json::Value::String(name))
+                        if team
+                            && !name.is_empty()
+                            && name.len() <= 48
+                            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => {
+                        peer.respond(&id, Err(Error::invalid_params("invalid teamName")));
+                        continue;
+                    }
+                };
+                let checklist = params["_meta"]["rook"]["turnChecklist"] == true;
+                let direct_role = match params["_meta"]["rook"].get("teamRole") {
+                    None => None,
+                    Some(serde_json::Value::String(role))
+                        if team_name.is_some()
+                            && !checklist
+                            && !role.is_empty()
+                            && role.len() <= 32
+                            && role.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) =>
+                    {
+                        Some(role.clone())
+                    }
+                    _ => {
+                        peer.respond(
+                            &id,
+                            Err(Error::invalid_params("invalid teamRole or missing named team")),
+                        );
+                        continue;
+                    }
+                };
                 let request = match serde_json::from_value::<protocol::Prompt>(params) {
                     Ok(request) => request,
                     _ => {
@@ -243,7 +492,7 @@ where
                 }
                 let existing =
                     runtimes.lock().unwrap_or_else(|error| error.into_inner()).get(&session).cloned();
-                let shared = match existing {
+                let mut shared = match existing {
                     Some(shared) => {
                         if !shared.ready.load(Ordering::Acquire) {
                             peer.respond(
@@ -289,18 +538,71 @@ where
                         shared
                     }
                 };
+                let reservation = if let Some(host) = &admission {
+                    match host.reserve(session).await {
+                        Ok(guard) => Some(guard),
+                        Err(reason) => {
+                            peer.respond(&id, Err(Error::invalid_params(reason)));
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 // Read out of the lock before the spawn: a guard living to the
                 // end of the statement would travel into the task with it.
                 shared.policy.set_stance(selected_mode);
                 let client = *client_files.lock().await;
-                let display = Arc::new(preview::Preview::new(
+                if client.retain_jobs
+                    && !shared.rook.config.execution_environment.native_workspace
+                    && let Some(pool) = admission.as_ref().and_then(|h| h.job_pool())
+                {
+                    if let Err(error) = project::session(&rook, &serde_json::json!({"sessionId":session_id}))
+                    {
+                        peer.respond(&id, Err(error));
+                        continue;
+                    }
+                    match pool.acquire(&shared.rook, session) {
+                        Ok(jobs) => shared.jobs = jobs,
+                        Err(error) => {
+                            peer.respond(&id, Err(error));
+                            continue;
+                        }
+                    }
+                }
+                if detached {
+                    let (Some(pool), Some(guard)) =
+                        (admission.as_ref().and_then(|h| h.job_pool()), reservation)
+                    else {
+                        peer.respond(&id, Err(Error::invalid_params("shared host required")));
+                        continue;
+                    };
+                    let mut runtime = Shared::new(shared.rook.clone(), selected_mode).await;
+                    runtime.jobs = shared.jobs.clone();
+                    let prepared = PreparedPrompt { session, session_id, text, attachments };
+                    if team && team_name.is_none() {
+                        peer.respond(&id, Err(Error::invalid_params("detached teams require a name")));
+                        continue;
+                    }
+                    let result = pool.1.start(runtime, prepared, effort, guard, team_name, direct_role);
+                    peer.respond(&id,result.map(|report| serde_json::json!({"stopReason":"end_turn","_meta":{"rook":{"detached":report}}})));
+                    continue;
+                }
+                let mut display = preview::Preview::new(
                     rook.clone(),
                     peer.clone(),
                     session,
                     client.subagents,
                     client.compaction,
-                ));
+                );
+                if client.steering {
+                    display.enable_steering();
+                }
+                display.tool_previews = client.tool_previews;
+                display.allow_child_input = client.subagents && client.child_input;
+                display.allow_child_stop = client.subagents && client.child_stop;
+                let display = Arc::new(display);
                 turn = Some(Turn {
                     session: session_id.clone(),
                     id: id.clone(),
@@ -310,7 +612,16 @@ where
                         shared.rook.clone(),
                         peer.clone(),
                         shared,
-                        TurnSetup { client, effort, display },
+                        TurnSetup {
+                            client,
+                            effort,
+                            display,
+                            checklist,
+                            team,
+                            team_name,
+                            direct_role,
+                            _reservation: reservation,
+                        },
                         id,
                         PreparedPrompt { session, session_id, text, attachments },
                         replied,
@@ -352,6 +663,9 @@ where
                 } else {
                     None
                 };
+                let detached_runs =
+                    admission.as_ref().and_then(|host| host.job_pool()).map(|pool| pool.1.clone());
+                let report_model = params["_meta"]["rook"]["sessionModel"] == true;
                 let prepared = match setup::prepare(&rook, session, &params) {
                     Ok(prepared) => prepared,
                     Err(error) => {
@@ -457,6 +771,17 @@ where
                             if built.config.telemetry.propagate_trace && let Some(trace) = built.session_trace(session).map_err(|error| protocol::Error::internal(error.to_string()))? {
                                 result["_meta"] = serde_json::json!({"traceparent":trace.traceparent()});
                             }
+                            if report_model {
+                                result["_meta"]["rook"]["model"] = models::describe(&built, Some(session), false)?;
+                            }
+                            if method=="session/load" && report_model
+                                && let Some(runs)=&detached_runs
+                                && runs.badge(&built,session).is_some()
+                                && let Ok(report)=runs.report(&built,&serde_json::json!({"action":"turn_status","sessionId":rook_store::format_session_id(session)}))
+                                && report["superseded"]!=true
+                            {
+                                result["_meta"]["rook"]["detached"]=report;
+                            }
                             Ok((result, built, session))
                         }.await;
                         match outcome {
@@ -465,13 +790,14 @@ where
                                 // history producer rather than detaching another task.
                                 let mut result = Ok(result);
                                 if client.subagents || client.compaction {
-                                    let recovery = preview::Preview::new(
+                                    let mut recovery = preview::Preview::new(
                                         project.clone(),
                                         connection.clone(),
                                         session,
                                         client.subagents,
                                         client.compaction,
                                     );
+                                    recovery.child_results = client.child_results;
                                     result = recovery.recover().map_err(|_| Error::internal("historical preview recovery failed"))
                                         .map(|truncated| {
                                             let mut result = result.unwrap_or_else(|_| serde_json::json!({}));
@@ -480,9 +806,16 @@ where
                                         });
                                 }
                                 if result.is_ok() {
-                                    result = history::replay(&project, &connection, session).await.and_then(|through| result.map(|mut result| {
-                                        result["_meta"]["rook"]["history"] = serde_json::json!({"through":through,"rootComplete":true}); result
-                                    }));
+                                    let replay =
+                                        history::replay(&project, &connection, session, client.tool_previews)
+                                            .await;
+                                    result = replay.and_then(|through| {
+                                        result.map(|mut result| {
+                                            result["_meta"]["rook"]["history"] =
+                                                serde_json::json!({"through":through,"rootComplete":true});
+                                            result
+                                        })
+                                    });
                                 }
                                 let succeeded = result.is_ok();
                                 if connection.respond_wait(&request_id, result).await.is_ok() {
@@ -561,6 +894,20 @@ where
                 }
                 let selected_session = params["sessionId"].as_str().and_then(rook_store::parse_session_id);
                 let mut outcome = dispatch(&rook, &settings, &method, params);
+                if method == "session/list"
+                    && let Ok(page) = &mut outcome
+                    && page["_meta"]["rook"]["browse"] == true
+                    && let Some(pool) = admission.as_ref().and_then(|host| host.job_pool())
+                    && let Some(rows) = page["sessions"].as_array_mut()
+                {
+                    for row in rows {
+                        if let Some(id) = row["sessionId"].as_str().and_then(rook_store::parse_session_id)
+                            && let Some(badge) = pool.1.badge(&rook, id)
+                        {
+                            row["_meta"]["rook"]["detached"] = badge.into();
+                        }
+                    }
+                }
                 let succeeded = outcome.is_ok();
                 if succeeded && method == "session/set_stance" {
                     for (&session, runtime) in
@@ -592,6 +939,7 @@ where
         }
     };
 
+    asides.shutdown().await;
     if let Some(turn) = turn {
         turn.handle.abort();
         let _ = turn.handle.await;
@@ -739,6 +1087,7 @@ fn dispatch(
             "agentInfo": { "name": "rook", "version": rook_core::AGENT_VERSION },
             "agentCapabilities": {
                 "loadSession": true,
+                "_meta": {"rook":{"turnChecklist":true,"teamTasks":true,"savedTeams":true,"directRoles":true,"detachedTurns":true,"detachedTeams":true}},
                 "mcpCapabilities": { "http": true, "sse": false },
                 "sessionCapabilities": { "list": {}, "resume": {}, "close": {} },
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
@@ -881,12 +1230,17 @@ async fn prompt(
     let display = setup.display;
     agent.observer = Some(display.clone());
     agent.options.attachments = attachments;
+    agent.turn_checklist = setup.checklist;
+    agent.team_tasks = setup.team;
+    agent.team_name = setup.team_name;
+    agent.direct_role = setup.direct_role;
     agent.policy = shared.policy.clone();
     // Connection initialization belongs to the owned turn: the input reader
     // must remain available to cancel/close a server that never handshakes.
     let mcp = shared.mcp.get_or_init(|| async { Arc::new(rook.connect_mcp().await) }).await;
     rook_core::agent::equip(&mut agent, shared.servers.clone(), mcp, shared.jobs.clone());
     let editor = Arc::new(EditorApprover {
+        questions: setup.client.questions,
         peer: peer.clone(),
         session: session_id.clone(),
         patience: rook.config.agent.answer_timeout(),
@@ -897,7 +1251,7 @@ async fn prompt(
     agent.approver = editor.clone();
     agent.ask_via(editor);
     agent.effort = setup.effort;
-    if setup.client.read || setup.client.write {
+    if !rook.config.execution_environment.native_workspace && (setup.client.read || setup.client.write) {
         agent.tool_ctx.files = Some(Arc::new(EditorFiles {
             peer: peer.clone(),
             session: session_id.clone(),
@@ -907,7 +1261,7 @@ async fn prompt(
             children: setup.client.subagents,
         }));
     }
-    if setup.client.terminal {
+    if !rook.config.execution_environment.native_workspace && setup.client.terminal {
         agent.tool_ctx.terminals = Some(Arc::new(EditorTerminals {
             peer: peer.clone(),
             session: session_id.clone(),
@@ -923,6 +1277,7 @@ async fn prompt(
     // Ids are handed out in call order and consumed in the same order, which is
     // how a completion is matched to the call it finishes: the loop dispatches
     // a step's calls in the order the model asked for them.
+    let job_count = AtomicU64::new(0);
     let started = AtomicU64::new(0);
     let finished = AtomicU64::new(0);
     // Which message the chunks being streamed belong to. A turn says several
@@ -942,6 +1297,23 @@ async fn prompt(
     };
     let result = agent
         .run_with(&text, |progress| {
+            // Only structured operational counters are suitable for progress UI.
+            if setup.client.tool_previews {
+                let info = match &progress {
+                    Progress::Step { at, of } => Some(serde_json::json!({"phase":"step","at":at,"of":of})),
+                    Progress::Waiting { secs, .. } => {
+                        Some(serde_json::json!({"phase":"waiting","seconds":secs}))
+                    }
+                    Progress::ProviderWait { wait: Some(_) } => Some(serde_json::json!({"phase":"provider"})),
+                    Progress::Delegated { done, total, .. } => {
+                        Some(serde_json::json!({"phase":"delegation","at":done,"of":total}))
+                    }
+                    _ => None,
+                };
+                if let Some(info) = info {
+                    peer.notify("_rook/progress", serde_json::json!({"sessionId":session_id,"info":info}));
+                }
+            }
             let update = match progress {
                 Progress::ExtensionUi(rook_proto::ChatEvent::Agent { text, .. }) if !text.is_empty() => {
                     protocol::agent_thought_chunk(&session_id, &format!("{text}\n"), &part(1))
@@ -1019,11 +1391,22 @@ async fn prompt(
                     ),
                     &part(1),
                 ),
-                Progress::ToolDone { failed, .. } => protocol::tool_call_done(
-                    &session_id,
-                    &format!("call_{}", finished.fetch_add(1, Ordering::Relaxed)),
-                    failed,
-                ),
+                Progress::ToolDone { name, failed, result_seq } => {
+                    let mut update = display.tool_done(
+                        session,
+                        name,
+                        result_seq,
+                        &format!("call_{}", finished.fetch_add(1, Ordering::Relaxed)),
+                        failed,
+                    );
+                    let count = shared.jobs.started_count();
+                    if setup.client.retain_jobs
+                        && (name == "ssh_workspace" || count != job_count.swap(count, Ordering::Relaxed))
+                    {
+                        update["update"]["_meta"]["rook"]["jobsChanged"] = serde_json::json!(true);
+                    }
+                    update
+                }
                 Progress::Context { used, size } => protocol::usage_update(&session_id, used, size),
                 // Cumulative token spend is not context usage or a monetary
                 // cost. Only the dedicated context event maps to ACP usage.
@@ -1064,7 +1447,12 @@ async fn prompt(
         if !said.is_empty() {
             // Its own message: what a turn adds at the end is not a
             // continuation of the last thing it streamed.
-            peer.notify("session/update", protocol::agent_message_chunk(&session_id, &said, &part(2)));
+            let mut summary = protocol::agent_message_chunk(&session_id, &said, &part(2));
+            summary["update"]["_meta"]["rook"] = serde_json::json!({
+                "turnSummary": true,
+                "openQuestions": outcome.open_questions.len()
+            });
+            peer.notify("session/update", summary);
         }
     }
     answer(match result {
@@ -1167,7 +1555,11 @@ impl Peer {
             }
             waiting.insert(id, tx);
         }
-        let _pending = Pending { peer: self, id };
+        let _pending = Pending {
+            peer: self,
+            id,
+            form: params["sessionId"].as_str().filter(|_| method == "_rook/ask").map(str::to_owned),
+        };
         self.send(&protocol::Request { jsonrpc: "2.0", id, method, params });
         let answer = match limit {
             None => rx.await.ok(),
@@ -1200,17 +1592,23 @@ impl Peer {
 }
 
 struct Pending<'a> {
+    form: Option<String>,
     peer: &'a Peer,
     id: u64,
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         self.peer.waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        if let Some(session) = &self.form {
+            self.peer
+                .notify("_rook/ask_closed", serde_json::json!({"sessionId":session,"requestId":self.id}));
+        }
     }
 }
 
 /// Turns the permission policy's question into the editor's approval dialog.
 struct EditorApprover {
+    questions: bool,
     children: bool,
     display: Arc<preview::Preview>,
     peer: Arc<Peer>,
@@ -1230,6 +1628,7 @@ impl Approver for EditorApprover {
                 session: session.into(),
                 patience: self.patience,
                 deciding: self.deciding,
+                questions: self.questions,
                 children: true,
                 display: self.display.clone(),
             }) as Arc<dyn Approver>
@@ -1313,15 +1712,17 @@ impl Approver for EditorApprover {
     }
 }
 
-/// Puts the agent's questions to the editor as its approval dialog, which is
-/// the only thing ACP offers that a person answers.
-///
-/// It renders options and nothing else, so a free-text question comes back
-/// skipped rather than pretending: the model is then told to decide for itself,
-/// which is the honest outcome of asking somewhere no one can type.
+/// Clients without form support can only choose one permission option.
 #[async_trait]
 impl rook_tools::ask::Asker for EditorApprover {
     async fn ask(&self, questions: &[Question]) -> Vec<Answer> {
+        if self.questions {
+            let params = serde_json::json!({
+                "sessionId":self.session, "questions":questions, "timeoutSeconds":self.deciding.as_secs()
+            });
+            let reply = self.peer.request_within("_rook/ask", params, Some(self.deciding)).await;
+            return questions::answers(questions, reply.as_ref());
+        }
         let mut answers = Vec::with_capacity(questions.len());
         for (i, q) in questions.iter().enumerate() {
             answers.push(match q.choices.is_empty() {
@@ -1442,6 +1843,11 @@ impl rook_tools::Files for EditorFiles {
 /// What this turn takes from the connection: what the client can do for it, and
 /// what the user has set.
 struct TurnSetup {
+    checklist: bool,
+    team: bool,
+    team_name: Option<String>,
+    direct_role: Option<String>,
+    _reservation: Option<Box<dyn Send>>,
     display: Arc<preview::Preview>,
     client: ClientFiles,
     effort: rook_llm::Effort,
@@ -1457,10 +1863,17 @@ struct PreparedPrompt {
 /// What the client said it can do, from the `initialize` request.
 #[derive(Clone, Copy, Default)]
 struct ClientFiles {
+    retain_jobs: bool,
     read: bool,
     write: bool,
     terminal: bool,
     subagents: bool,
+    child_stop: bool,
+    child_input: bool,
+    tool_previews: bool,
+    questions: bool,
+    steering: bool,
+    child_results: bool,
     compaction: bool,
 }
 
@@ -1469,9 +1882,16 @@ impl ClientFiles {
         let capabilities = &params["clientCapabilities"];
         let fs = &capabilities["fs"];
         Self {
+            retain_jobs: capabilities["_meta"]["rook"]["retainJobs"] == true,
             read: fs["readTextFile"] == true,
             write: fs["writeTextFile"] == true,
             terminal: capabilities["terminal"] == true,
+            child_results: capabilities["_meta"]["rook"]["childResults"] == true,
+            steering: capabilities["_meta"]["rook"]["steering"] == true,
+            questions: params["protocolVersion"] == 1 && capabilities["_meta"]["rook"]["questions"] == true,
+            tool_previews: capabilities["_meta"]["rook"]["toolPreviews"] == true,
+            child_input: capabilities["_meta"]["rook"]["messageChild"] == true,
+            child_stop: capabilities["_meta"]["rook"]["cancelChild"] == true,
             subagents: params["protocolVersion"] == 1 && capabilities["subagents"].is_object(),
             compaction: params["protocolVersion"] == 1 && capabilities["session"]["compaction"].is_object(),
         }

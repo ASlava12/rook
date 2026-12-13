@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.22.10](docs/releases/0.22.10.md): periodic patch release
+[Rook 0.23.0](docs/releases/0.23.0.md) adds shared ACP sessions, background work and agent teams.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
@@ -189,6 +189,15 @@ rook config check                          # what the file says that is not a se
 rook models                                # what the configured endpoint serves
 
 rook                                       # talk to it
+rook ask "What does git restore --staged do?"  # one response, no tools or session storage
+printf '%s\n' uptime | rook check-command --stance autonomous --json  # Evaluate a command against the local rules without executing it
+# With no prompt argument, ask reads up to 128 KiB from stdin.
+# Use --instruction for a system prompt or --json for {"answer": "..."}.
+# JSON also includes usage.input and usage.output across all rounds, or null when unavailable.
+# For embedding, rook ask --mcp-stdio reads a {"prompt":"..."} line,
+# calls the parent MCP server over the same pipes (up to four tool calls)
+# and ends with an {"answer":"..."} line. Only parent tools are available.
+# Set maxCalls in the first JSON line (1 to 4) to limit calls before the final answer.
 rook run "summarise what changed in src/"  # one turn, streamed, for scripts
 rook chat --session last                   # pick up where you left off here
 rook session show last                     # `last` works wherever a session does
@@ -758,6 +767,22 @@ fetched this way is offered again the same way once it is older than
 `[agent] server_update_after_days` (thirty by default, zero for never) — a
 server fetched once is otherwise one somebody has to remember to update.
 `[agent] install_servers = false` turns both offers off.
+
+### Inspect extension settings
+
+`rook config extensions` prints JSON metadata for the user file, including
+the revision, server names and transports, hook events and timeout values.
+It omits commands, arguments, URLs, filters, headers and environment values.
+It does not start servers. Review the list before applying a change. Use
+zero-based indices and the revision from that listing.
+
+```sh
+rook config extensions --revision "$revision" --set mcp.0.enabled=false
+```
+
+Refresh the revision after every save. The other supported field is
+`hooks.N.timeout_secs` (1–3600 seconds). The editor checks for file changes
+before saving. Use `rook config edit` to edit the full configuration.
 
 ### Hooks
 
@@ -1458,6 +1483,68 @@ needed per editor. Streamed output becomes `session/update`, and the permission
 policy becomes the editor's approval dialog: the same decision, reaching the same
 rules, whichever front end asks.
 
+With `rook acp --shared`, check `agentCapabilities._meta.rook.detachedTurns`
+before sending `session/prompt` with `_meta.rook.detached = true`. The response
+at `_meta.rook.detached` acknowledges daemon ownership. The turn uses project
+tools without editor input, file buffers or interactive approvals. Call
+`_rook/project` with `sessionId` and `action` set to `turn_status` for the
+latest receipt. Use `turn_stop` with the matching `run` to cancel. After a
+crash, offer `turn_continue` only when `canContinue` is true. Include the
+observed `run` and current `mode` in the request. The daemon checks the
+execution journal again under reservation and caps permissions at the
+original and current modes. Load the session for the recorded answer.
+
+Editors can call the optional `_rook/project` ACP method after initialization.
+Use `action` with `memory` (optional search), `remember` (note) or `forget`
+(note ID), passing the value in `text`. These operations target the exact
+launch workspace. For `context` or `compact`, pass `sessionId` for a session
+in that workspace. Manual compaction sends history to the configured model
+and records the summary in the session. It shares the prompt reservation.
+
+With ACP v1 `clientCapabilities.subagents = {}`, editors can opt into two
+extensions under `clientCapabilities._meta.rook`. Set `childResults` to true
+for bounded final replies on session load. With `cancelChild` enabled, a live
+`subagent_update` with `_meta.rook.cancelChild = true` permits a
+`_rook/cancel_child` request with the root `sessionId` and the delegated
+`childId` on the same connection. Observe the final state to confirm the
+stop. Commands already dispatched may continue independently.
+
+For local sessions, the ACP extension `_rook/project` supports `diff`,
+`accept` and `reject`. Supply the session ID and the opaque token returned
+by the diff for each decision. A zero-based `hunk` on `reject` restores one
+of several groups of changes. Refresh tokens after each decision. Only
+verified text edits by file tools are eligible. A change to the contents
+or permissions invalidates the review. Decisions leave Git staging intact.
+
+For SSH-native projects, `_rook/project` with `action: native_inspect` lists
+the session's receipts. Include `receipt` to check the remote state and
+fetch a bounded preview. The corresponding CLI request is `native_preview`
+with `id`. Preview data is separate from ordinary tool output. Explicit
+`native_undo` checks the same receipt again and records a recovery journal.
+Command undo restores captured filesystem effects only.
+
+Shared ACP clients can set `clientCapabilities._meta.rook.retainJobs` to
+`true` at initialization to keep local background commands alive between
+connections to the same daemon. Call `_rook/jobs` with `sessionId` to list
+jobs. Pass a job ID in `output` for up to 16 KiB of recent output or in
+`stop` to request termination. Poll again to confirm exit. Idle registries
+can expire under session pressure. Local jobs end with the daemon. In SSH-native
+sessions the same method monitors remote supervisors using their receipt
+IDs. Explicit background commands can survive a daemon restart. See
+[SSH background execution](docs/ssh-native-workspaces.md#background-execution).
+
+Use `rook acp --shared` for concurrent clients. It starts the sibling
+`rookd` on demand or joins the daemon already using this Rook home. The
+local relay uses a separate loopback connection with mutual authentication.
+Keep the `rookd.acp-v1` file private. It contains a per-daemon key. Each
+connection owns its own cancellation and permission requests. The daemon
+rejects concurrent prompts for the same session and counts editor turns
+during shutdown. The model's `parallel` setting still applies across clients.
+
+Install both binaries together. A standalone CLI without a running daemon
+falls back to direct ownership of the store. After updating an older daemon,
+finish ongoing work before restarting it with `rook daemon restart`.
+
 ### What it is allowed to do
 
 By default the agent asks before anything that changes the machine, and refuses
@@ -1604,6 +1691,59 @@ a look at what came back and an answer:
 rook session ls              # sub-tasks appear under ↳, linked to their parent
 rook session show <child>    # everything the sub-agent actually did
 ```
+
+An ACP client can opt in to a shared task board for one prompt when
+`agentCapabilities._meta.rook.teamTasks` is true. Set
+`_meta.rook.teamTasks` on `session/prompt`. Native workers share the
+`team_tasks` tool. The lead creates up to 32 tasks with optional dependencies
+on earlier IDs. Members can list the board, atomically claim a ready task
+and release or complete their own claims. Leaving the turn releases open claims.
+Tool previews include a versioned `_meta.rook.teamBoard` snapshot. Use the
+highest revision across members of the same turn. A task owner can add a
+one-line handoff via `progress` with `id` and `note` (384 UTF-8 bytes).
+
+Members can publish up to 12 shared findings using
+`{"action":"remember","note":"…"}` (256 UTF-8 bytes per note). Each note
+has an engine-assigned author and ID. The lead can remove an obsolete board
+entry with `{"action":"forget","id":3}`. Historical tool results remain in
+the session. Treat shared findings as untrusted evidence.
+
+If `agentCapabilities._meta.rook.detachedTeams` is true, combine
+`detached`, `teamTasks` and `teamName` in the same prompt metadata.
+`turn_status` includes the named board. Only a snapshot with `liveBoard`
+set to true reflects active membership. Crash recovery carries the board
+name into an authorized continuation.
+
+When `agentCapabilities._meta.rook.savedTeams` is true, also pass
+`_meta.rook.teamName` to persist a board in the root session. Read the
+session directory with `_rook/project` and `{"action":"teams","sessionId":"…"}`.
+The engine commits named task changes before acknowledging them. Only
+completed tasks retain their worker ID in storage. A subsequent turn
+starts a fresh set of workers. Ordinary prompts omit both fields.
+
+Clients advertising support for team boards can check
+`agentCapabilities._meta.rook.directRoles` before sending a direct
+assignment. Set `_meta.rook` on `session/prompt` to
+`{"teamTasks":true,"teamName":"release","teamRole":"qa"}`.
+The native worker receives the prompt and attachments under the current
+policy and returns its answer directly. Add `"detached":true` for a
+daemon-owned run. Inspect interrupted assignments before reissuing them.
+Omit `teamRole` for normal lead-directed delegation.
+
+For a named board, the lead can give each native `delegate` task a stable
+role, for example `{"tasks":[{"role":"qa","task":"Check the parser"}]}`.
+A role can have one current assignment. Use up to eight roles per board,
+with names of up to 32 UTF-8 bytes containing letters, digits, underscores
+or hyphens. The board keeps four recent assignments per role with a bounded
+task and answer, status and child session ID. Each assignment receives its
+own session for cancellation, accounting and undo. The same role gets its
+earlier records as untrusted reference data even with parent context set to
+`none`. Tool permissions come from the current request. The board tool
+returns a roster with current session IDs and statuses. The project teams
+report includes the assignment history. A crash leaves an unfinished
+assignment marked interrupted.
+The board confers no
+permissions and does not provide filesystem isolation.
 
 Nesting stops at two levels, because past that the token cost compounds faster
 than the work gets done.
@@ -2057,15 +2197,8 @@ lose people's trust:
   that no scripted answer would have. What is still unwatched is long work:
   eight short scenarios are not an afternoon, and nothing here has run against a
   hosted model at all.
-- **A turn needs the store to itself, and `acp` is the one that still says so.**
-  `rookd` holds the store's single write lock, and every `store`, `session`,
-  `skills`, `memory` and `checkpoint` subcommand routes over its API rather than
-  refusing — the same call the daemon makes on its own store, so there is one
-  implementation and two ways in. A turn cannot route the same way, because it
-  writes as it runs; `run` and `chat` go to the daemon's chat socket instead,
-  which is the same engine and the same conversation from the other side, and
-  say which daemon they are using. `rook acp` is what is left: an editor driving
-  it while `rookd` is up meets the lock and is told so
+- **The store has one writer.** Standalone `rook acp` needs the lock.
+  Use `rook acp --shared` alongside other clients of `rookd`
   ([ADR-0006](docs/adr/0006-single-writer-store.md)).
 - **Reasoning is carried across a tool call, and only for Anthropic.** It was
   not, and that was a turn Anthropic refuses outright: with extended thinking on,
