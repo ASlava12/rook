@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.23.1](docs/releases/0.23.1.md) fixes empty edit requests, reduces repeated file context and adds model selection to `rook ask`.
+[Rook 0.23.2](docs/releases/0.23.2.md) keeps leading thinking blocks out of reports saved with `--output`.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
