@@ -6,6 +6,7 @@
 
 mod native;
 pub mod responses;
+mod visible;
 
 use std::time::Duration;
 
@@ -228,7 +229,9 @@ impl Provider for OpenAiCompatible {
             response: Response {
                 message: Message {
                     role: Role::Assistant,
-                    content: choice.message.content.map(Text::into_string).unwrap_or_default(),
+                    content: visible::answer(
+                        choice.message.content.map(Text::into_string).unwrap_or_default(),
+                    )?,
                     tool_calls,
                     tool_call_id: None,
                     cache: false,
@@ -359,6 +362,7 @@ impl Provider for OpenAiCompatible {
             let mut received = 0usize;
             let mut patience = StreamPatience::new(idle, prompt_bytes);
             let mut tools = ToolCallBuffer::default();
+            let mut visible = visible::Visible::default();
             let mut usage = Usage::default();
             let mut usage_reported = false;
             let mut completion_confirmed = false;
@@ -411,7 +415,10 @@ impl Provider for OpenAiCompatible {
                     }
                     for choice in parsed.choices {
                         if let Some(text) = choice.delta.content.map(Text::into_string).filter(|t| !t.is_empty()) {
-                            yield Delta::Text(text);
+                            let text = visible.push(text);
+                            if !text.is_empty() {
+                                yield Delta::Text(text);
+                            }
                             patience.progress();
                         }
                         if let Some(text) = choice.delta.reasoning_content.map(Text::into_string).filter(|t| !t.is_empty()) {
@@ -450,6 +457,10 @@ impl Provider for OpenAiCompatible {
                     let (event, data) = crate::sse_event(frame);
                     chat_stream_done(event, &data)
                 });
+            }
+            let tail = visible.finish()?;
+            if !tail.is_empty() {
+                yield Delta::Text(tail);
             }
             let completion_confirmed = completion_confirmed || stop.is_some();
             let stop_reason = stop.unwrap_or(StopReason::EndTurn)

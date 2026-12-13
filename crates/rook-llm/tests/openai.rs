@@ -70,6 +70,15 @@ async fn serve_with(reply: &'static str) -> (String, Arc<Mutex<Option<serde_json
 }
 
 #[tokio::test]
+async fn buffered_answer_excludes_the_replayed_thinking_prefix() {
+    let reply = r#"{"choices":[{"message":{"reasoning_content":"separate","content":[{"text":"[thinking]\nprivate\n[/thi"},{"text":"nking]\n\n  answer"}]},"finish_reason":"stop"}]}"#;
+    let (url, _) = serve_with(reply).await;
+    let model = OpenAiCompatible::new("test/model", "model", Config::new(url, None, 8192)).unwrap();
+    let result = model.complete(Request::new(vec![Message::user("hello")])).await.unwrap();
+    assert_eq!(result.message.content, "  answer");
+}
+
+#[tokio::test]
 async fn a_buffered_call_cannot_override_a_content_filter() {
     let reply = r#"{"choices":[{"message":{"tool_calls":[{"id":"call","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
     let (url, _) = serve_with(reply).await;

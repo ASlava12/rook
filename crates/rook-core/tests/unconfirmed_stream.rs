@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone, Copy)]
 enum Mode {
+    TaggedAnswer,
     UnconfirmedTool,
     PartialDoneAtEof,
     ConfirmedTool,
@@ -74,7 +75,15 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
             let index = counted.fetch_add(1, Ordering::SeqCst);
             assert!(index < 4, "an unconfirmed response must not start another model request");
             let streaming = body["stream"].as_bool().unwrap_or(false);
-            let (mime, data) = if index == 0 {
+            let (mime, data) = if index == 0 && matches!(mode, Mode::TaggedAnswer) {
+                assert!(streaming);
+                ("text/event-stream", concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"separate\",\"content\":\"[thi\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"nking]\\r\\nprivate\\n[/think\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ing]\\n\\nReview complete.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ).to_string())
+            } else if index == 0 {
                 let mut choice = serde_json::json!({"index":0,"delta":{"content":"Partial assistant text."}});
                 if matches!(mode, Mode::UnconfirmedFinal) {
                     choice["delta"]["content"] = serde_json::json!("");
@@ -184,6 +193,26 @@ fn engine(home: &std::path::Path, workspace: &std::path::Path) -> Rook {
         Default::default(),
         workspace.to_path_buf(),
     )
+}
+
+#[tokio::test]
+async fn tagged_stream_writes_only_the_answer_to_the_requested_artifact() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = engine(home.path(), workspace.path());
+    let session = rook.start_session("review").unwrap();
+    let (url, _) = endpoint(Mode::TaggedAnswer).await;
+    let provider = rook_llm::openai::OpenAiCompatible::new(
+        "fixture",
+        "fixture",
+        rook_llm::openai::Config::new(url, None, 32768),
+    )
+    .unwrap();
+    let mut agent = AgentLoop::new(&rook, Arc::new(provider), session);
+    agent.options.output = Some("review341.txt".into());
+    let outcome = agent.run("Review").await.unwrap();
+    assert_eq!(outcome.reply, "Review complete.");
+    assert_eq!(std::fs::read_to_string(workspace.path().join("review341.txt")).unwrap(), outcome.reply);
 }
 
 #[tokio::test]
