@@ -562,7 +562,7 @@ impl Tool for EditFile {
         if lazy {
             // The batch form also covers a single file. Advertise the
             // nested edit schema once while accepting both forms.
-            spec.description = "Atomic literal replacements.".into();
+            spec.description = "files[{path,edits[{old,new}]}]".into();
             spec.parameters = json!({
                 "type":"object", "required":["files"],
                 "properties":{"files":spec.parameters["properties"]["files"].take()}
