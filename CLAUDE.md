@@ -49,8 +49,8 @@ rook-store  rook-skills  rook-llm  rook-lsp  rook-proto   ──►  contain
 rook-mcp                                                 ──►  llm, contain
 rook-tools                                               ──►  llm, mcp, proto, contain
 rook-core                                                ──►  everything below it
-rookd  rook-acp                                          ──►  core and below
-rook-cli                                                 ──►  acp, core and below
+rook-acp                                                 ──►  core and below
+rookd  rook-cli                                           ──►  acp, core and below
 ```
 
 `crates/rook-core/tests/layering.rs` holds this, so an edge that reverses it

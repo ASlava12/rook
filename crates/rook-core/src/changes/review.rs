@@ -104,7 +104,7 @@ fn revert_hunk(before: &[u8], after: &[u8], index: usize) -> Result<Vec<u8>> {
     let groups = diff.grouped_ops(3);
     let group = groups.get(index).filter(|_| groups.len() > 1).ok_or_else(|| bad("Unknown diff hunk"))?;
     let first = group.first().ok_or_else(|| bad("Empty diff hunk"))?;
-    let last = group.last().unwrap();
+    let last = group.last().unwrap_or(first);
     let mut result = String::new();
     result.extend(diff.iter_new_slices().take(first.new_range().start));
     result.extend(diff.iter_old_slices().take(last.old_range().end).skip(first.old_range().start));
@@ -255,7 +255,7 @@ impl Rook {
                 if status != "pending" {
                     return Err(bad("File changed or already reviewed. Refresh /diff."));
                 }
-                let receipt = entry.receipt.as_ref().unwrap();
+                let receipt = entry.receipt.as_ref().ok_or_else(|| bad("Missing review receipt"))?;
                 if let Some(index) = hunk {
                     let (Some(old), Some(new), Some((_, mode))) = (&was, &now, &state) else {
                         return Err(bad("Not a text edit"));

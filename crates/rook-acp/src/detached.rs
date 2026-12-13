@@ -220,7 +220,9 @@ impl Runs {
             };
             {
                 let mut runs = registry.lock();
-                let active = runs.get_mut(&id).unwrap();
+                let active = runs
+                    .get_mut(&id)
+                    .expect("the active task lease keeps this session registered until shutdown");
                 active.stop = None;
                 active.report["status"] = json!(status);
                 if active.persist(&runtime.rook, id).is_err() {
@@ -257,7 +259,9 @@ impl Runs {
             .run_with(&req.text, |progress| match progress {
                 Progress::Turn { id: turn } => {
                     let mut runs = self.lock();
-                    let active = runs.get_mut(&id).unwrap();
+                    let active = runs
+                        .get_mut(&id)
+                        .expect("the active task lease keeps this session registered until shutdown");
                     active.report["turn"] = json!(turn);
                     if active.persist(rook, id).is_err() {
                         active.report["checkpointFailed"] = json!(true);
@@ -265,7 +269,9 @@ impl Runs {
                 }
                 Progress::Step { at, .. } => {
                     let mut runs = self.lock();
-                    let active = runs.get_mut(&id).unwrap();
+                    let active = runs
+                        .get_mut(&id)
+                        .expect("the active task lease keeps this session registered until shutdown");
                     active.report["step"] = json!(at);
                     if active.persist(rook, id).is_err() {
                         active.report["checkpointFailed"] = json!(true);
@@ -273,7 +279,10 @@ impl Runs {
                 }
                 Progress::Delta(Delta::ToolCall(call)) => {
                     let mut runs = self.lock();
-                    let report = &mut runs.get_mut(&id).unwrap().report;
+                    let report = &mut runs
+                        .get_mut(&id)
+                        .expect("the active task lease keeps this session registered until shutdown")
+                        .report;
                     report["tools"] = json!(report["tools"].as_u64().unwrap_or_default() + 1);
                     report["tool"] = json!(super::preview::prefix(&call.name, 128));
                 }

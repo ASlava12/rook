@@ -40,7 +40,7 @@ impl Fold {
                     priced: 0,
                     known_usd: None,
                 });
-                rows.last_mut().unwrap()
+                rows.last_mut().expect("a new accounting row was just pushed")
             }
         };
         row.calls += 1;

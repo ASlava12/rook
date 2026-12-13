@@ -79,7 +79,7 @@ impl Endpoint {
         Ok(serde_json::from_reader(file)?)
     }
     fn proof(&self, role: u8, client: &[u8; 32], server: &[u8; 32], data: &[u8]) -> Hmac<Sha256> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC accepts a 32-byte key");
         mac.update(&[role]);
         mac.update(client);
         mac.update(server);

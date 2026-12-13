@@ -137,6 +137,7 @@ pub(super) async fn run(rook: &Rook, owner: u128, p: &Value) -> Result<Value, Er
         return Err(Error::invalid_params("SSH history changed. Reopen /events."));
     }
     let mut plan = Vec::new();
+    let mut calls = Vec::new();
     let mut paths = BTreeMap::new();
     let mut tree = false;
     let mut blocked = false;
@@ -150,6 +151,7 @@ pub(super) async fn run(rook: &Rook, owner: u128, p: &Value) -> Result<Value, Er
             return Err(Error::invalid_params("SSH operation does not match history. Use /diff."));
         }
         let id = row["call"].as_str().ok_or_else(|| Error::internal("invalid SSH receipt"))?.to_owned();
+        calls.push(id.clone());
         let data = rook.environment_request(owner, Request::NativePreview { id }).await.map_err(internal)?;
         let obs = &data["observation"];
         if data["receipt"] != *row || obs["status"] != "applied" {
@@ -182,19 +184,13 @@ pub(super) async fn run(rook: &Rook, owner: u128, p: &Value) -> Result<Value, Er
         return Err(Error::invalid_params("SSH files changed. No files restored. Refresh /events."));
     }
     if previous.is_none() {
-        let saved = Pending {
-            seq,
-            next,
-            branch,
-            calls: plan.iter().map(|step| step["call"].as_str().unwrap().to_owned()).collect(),
-        };
+        let saved = Pending { seq, next, branch, calls: calls.clone() };
         rook.store
             .kv_update_session_values(owner, &[(&key(owner), &serde_json::to_vec(&saved).map_err(internal)?)])
             .map_err(internal)?;
     }
     let mut done = Vec::new();
-    for step in &plan {
-        let id = step["call"].as_str().unwrap().to_owned();
+    for (step, id) in plan.iter().zip(calls) {
         let outcome = rook.environment_request(owner, Request::NativeUndo { id }).await;
         match outcome {
             Ok(data) if data["observation"]["status"] == "undone" => done.push(data["session"].clone()),

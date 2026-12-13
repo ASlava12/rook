@@ -31,7 +31,8 @@ fn layers() -> BTreeMap<&'static str, u8> {
         // The engine. Everything above it is a way of driving it.
         ("rook-core", 4),
         ("rook-acp", 5),
-        ("rookd", 5),
+        // Both binaries host the shared ACP implementation. Neither imports the other.
+        ("rookd", 6),
         ("rook-cli", 6),
     ])
 }
