@@ -1192,7 +1192,7 @@ mod tests {
         app.chat.session = Some(42);
         app.command("retry");
         assert_eq!(
-            serde_json::to_value(&rx.try_recv().unwrap()).unwrap(),
+            serde_json::to_value(rx.try_recv().unwrap()).unwrap(),
             serde_json::to_value(&frame).unwrap()
         );
     }

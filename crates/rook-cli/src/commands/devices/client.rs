@@ -216,12 +216,10 @@ pub(super) fn control(
             }
         };
         let connect = || async {
-            Ok::<_, anyhow::Error>(
-                identity
-                    .connect_registered(socket(addr).await?, &paired, host)
-                    .await
-                    .context("Check controller address, pairing and route permissions")?,
-            )
+            identity
+                .connect_registered(socket(addr).await?, &paired, host)
+                .await
+                .context("Check controller address, pairing and route permissions")
         };
         let mut channel = connect().await?;
         if let Some(task) = task {

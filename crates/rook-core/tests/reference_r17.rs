@@ -788,7 +788,7 @@ fn r17_invalid_compactions_never_displace_valid_one() {
         .unwrap();
     assert_eq!(valid, 1);
 
-    let mut next = valid + 1;
+    let next = valid + 1;
     let bad = [
         // malformed JSON
         "{not json".to_string(),
@@ -802,10 +802,9 @@ fn r17_invalid_compactions_never_displace_valid_one() {
         serde_json::json!({ "through_seq": next + 4, "summary": "self" }).to_string(),
     ];
 
-    for payload in bad {
+    for (next, payload) in (next..).zip(bad) {
         let event = rook.log(session, EventKind::Compaction, "", &payload).unwrap();
         assert_eq!(event, next);
-        next += 1;
 
         assert_eq!(rook.last_compaction(session).unwrap(), (1, Some("valid".into())));
         assert_eq!(rook.last_answer(session, true).unwrap().seq, valid);

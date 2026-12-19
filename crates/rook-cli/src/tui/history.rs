@@ -330,7 +330,7 @@ impl History {
             return false;
         }
         let reading_entry = matches!(command, Command::Entry(..));
-        match self.send.as_ref().map(|s| s.try_send((self.epoch, command))) {
+        match if let Some(s) = &self.send { Some(s.try_send((self.epoch, command))) } else { None } {
             Some(Ok(())) => {}
             Some(Err(std::sync::mpsc::TrySendError::Full((_, command)))) if command.navigation() => {
                 self.replacement = Some(command);

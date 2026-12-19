@@ -13422,39 +13422,40 @@ async fn continue_rechecks_prior_work_after_compaction_without_requiring_a_repea
         agent.allow_everything_not_denied();
         let outcome = agent.run("/continue").await.unwrap();
         assert!(outcome.tools_called.is_empty());
-        let requests = seen.lock().unwrap();
         let hint = format!("\"result_id\":{result},\"limit\":1024");
-        assert!(requests[0].messages.iter().any(|message| message.content.contains(&hint)));
-        let review = requests
-            .iter()
-            .filter_map(|r| r.messages.last())
-            .find(|m| m.content.contains("\"kind\":\"user_goal\""))
-            .expect("continued work must be checked");
-        let body = &review.content;
-        assert!(body.contains(task) && body.contains("continued task"));
-        assert!(!body.contains("ancient-xyz"));
-        assert!(body.contains(&format!("\"around\":{result}}}")), "{body}");
-        assert_eq!(body.contains("marker-937"), !long, "bounded prior result");
-        let coverage = body
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|r| r["rook_source"]["kind"] == "history_coverage")
-            .unwrap();
-        let info: serde_json::Value =
-            serde_json::from_str(coverage["rook_source"]["content"].as_str().unwrap()).unwrap();
-        assert_eq!(info["from"], first);
-        assert_eq!(info["unread_before_exclusive"].is_number(), long);
-        assert!(info["retained_entries"].as_u64().unwrap() <= 128);
-        let recalled = requests
-            .last()
-            .unwrap()
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Tool)
-            .expect("checker reads the original tool result");
-        assert!(recalled.content.contains("marker-937"), "{}", recalled.content);
-        drop(requests);
+        {
+            let requests = seen.lock().unwrap();
+            assert!(requests[0].messages.iter().any(|message| message.content.contains(&hint)));
+            let review = requests
+                .iter()
+                .filter_map(|r| r.messages.last())
+                .find(|m| m.content.contains("\"kind\":\"user_goal\""))
+                .expect("continued work must be checked");
+            let body = &review.content;
+            assert!(body.contains(task) && body.contains("continued task"));
+            assert!(!body.contains("ancient-xyz"));
+            assert!(body.contains(&format!("\"around\":{result}}}")), "{body}");
+            assert_eq!(body.contains("marker-937"), !long, "bounded prior result");
+            let coverage = body
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|r| r["rook_source"]["kind"] == "history_coverage")
+                .unwrap();
+            let info: serde_json::Value =
+                serde_json::from_str(coverage["rook_source"]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(info["from"], first);
+            assert_eq!(info["unread_before_exclusive"].is_number(), long);
+            assert!(info["retained_entries"].as_u64().unwrap() <= 128);
+            let recalled = requests
+                .last()
+                .unwrap()
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .expect("checker reads the original tool result");
+            assert!(recalled.content.contains("marker-937"), "{}", recalled.content);
+        }
         let fresh = Arc::new(ScriptedProvider::new(vec![reply("Another answer.")]));
         let fresh_requests = fresh.share();
         AgentLoop::new(&f.rook, fresh, session).run("A separate request").await.unwrap();

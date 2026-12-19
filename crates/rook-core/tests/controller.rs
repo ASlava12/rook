@@ -137,7 +137,7 @@ task="Review the attached text without modifying files."
         let raw = engine.store.get_range(&event.record.body, 0, 65536).unwrap();
         let source = String::from_utf8(raw).unwrap();
         assert!(source.contains("example") && !source.contains(secret));
-        assert_eq!(engine.pending_events().unwrap(), [id.clone()]);
+        assert_eq!(engine.pending_events().unwrap(), std::slice::from_ref(&id));
         id
     };
     let engine = open();
@@ -195,7 +195,7 @@ task="Review the attached text without modifying files."
     };
     denied(0).await;
     denied(1).await;
-    assert_eq!(engine.pending_events().unwrap(), [other.clone()]);
+    assert_eq!(engine.pending_events().unwrap(), std::slice::from_ref(&other));
     let reply = format!("{}{}{}", "x".repeat(4090), secret, "ёж🦀".repeat(1300));
     managed::update(&engine, run_id, |saved| {
         saved.run.status = Status::Completed;

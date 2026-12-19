@@ -33,17 +33,16 @@ impl Drop for Screen {
 }
 
 fn key(wait: Duration) -> Result<Option<KeyCode>> {
-    if event::poll(wait)? {
-        if let Event::Key(k) = event::read()? {
-            if k.kind == KeyEventKind::Press {
-                match k.code {
-                    KeyCode::Esc => bail!("Pairing cancelled"),
-                    KeyCode::Char('c' | 'C') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        bail!("Pairing cancelled")
-                    }
-                    code => return Ok(Some(code)),
-                }
+    if event::poll(wait)?
+        && let Event::Key(k) = event::read()?
+        && k.kind == KeyEventKind::Press
+    {
+        match k.code {
+            KeyCode::Esc => bail!("Pairing cancelled"),
+            KeyCode::Char('c' | 'C') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                bail!("Pairing cancelled")
             }
+            code => return Ok(Some(code)),
         }
     }
     Ok(None)
