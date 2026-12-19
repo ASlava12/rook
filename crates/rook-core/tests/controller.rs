@@ -45,9 +45,11 @@ fn authenticated_submission_survives_restart() {
 
 async fn run() {
     let home = std::env::current_dir().unwrap().join("operator");
-    assert_eq!(rook_core::paths::home(), home);
-    assert_eq!(rook_core::paths::config_dir(), home);
     std::fs::create_dir(&home).unwrap();
+    // macOS may expose the same temporary directory through /var and /private/var.
+    let expected = home.canonicalize().unwrap();
+    assert_eq!(rook_core::paths::home().canonicalize().unwrap(), expected);
+    assert_eq!(rook_core::paths::config_dir().canonicalize().unwrap(), expected);
     let workspace = home.join("project");
     std::fs::create_dir(&workspace).unwrap();
     let path = serde_json::to_string(&workspace).unwrap();
