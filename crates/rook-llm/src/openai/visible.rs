@@ -84,7 +84,7 @@ impl Visible {
             return Ok(String::new());
         }
         if self.depth > 0 || self.buf.trim() == OPEN {
-            return Err(crate::LlmError::Decode("unterminated [thinking] block in model content".into()));
+            return Err(crate::LlmError::Decode(super::UNCLOSED.into()));
         }
         Ok(self.buf)
     }

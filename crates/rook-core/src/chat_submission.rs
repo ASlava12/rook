@@ -6,9 +6,9 @@
 //! Goal creation and continuation instead bind the same owner slot to their
 //! generation in the transaction that saves the managed run.
 
-use crate::{AGENT_VERSION, CoreError, Result, Rook};
+use crate::{CoreError, Result, Rook};
 use rook_proto::TurnOptions;
-use rook_store::{SessionMeta, Store};
+use rook_store::Store;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
@@ -106,6 +106,28 @@ pub fn claim(
     text: &str,
     options: &TurnOptions,
 ) -> Result<Claim> {
+    claim_inner(rook, session, id, text, options, None)
+}
+
+/// Commit the socket's explicit choice with its first identified prompt.
+pub fn claim_new(
+    rook: &Rook,
+    id: &str,
+    text: &str,
+    options: &TurnOptions,
+    choice: Option<(&str, rook_llm::Effort)>,
+) -> Result<Claim> {
+    claim_inner(rook, None, id, text, options, choice)
+}
+
+fn claim_inner(
+    rook: &Rook,
+    session: Option<u128>,
+    id: &str,
+    text: &str,
+    options: &TurnOptions,
+    choice: Option<(&str, rook_llm::Effort)>,
+) -> Result<Claim> {
     if id.is_empty()
         || id.len() > 64
         || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
@@ -118,13 +140,27 @@ pub fn claim(
         None => {
             let key = format!("chat-prompt/new/{id}");
             let hash = fingerprint(&rook.workspace.to_string_lossy(), text, options)?;
-            let session = rook_store::new_session_id();
-            let mut meta =
-                SessionMeta::new(session, "", rook.workspace.display().to_string(), rook_store::now_unix());
-            meta.model = rook.config.agent.model.clone();
-            meta.agent = format!("rook {AGENT_VERSION}");
-            let value = record(session, &hash);
-            let existing = rook.store.create_session_with_value_once(&meta, &key, &value, RECORD)?;
+            let mut meta = rook.new_session_meta("");
+            let value = record(meta.id, &hash);
+            // Recover an existing receipt even if today's routes have changed.
+            // The transaction below also checks for competing first claims.
+            let existing = match rook.store.kv_get_limited(&key, RECORD)? {
+                Some(saved) => Some(saved),
+                None => {
+                    let selection = choice
+                        .map(|(alias, level)| rook.initial_selection(&mut meta, alias, Some(level)))
+                        .transpose()?;
+                    rook.store.create_session_with_companion_once(
+                        &meta,
+                        &key,
+                        &value,
+                        RECORD,
+                        selection
+                            .as_ref()
+                            .map(|(name, data, limit)| (name.as_str(), data.as_slice(), *limit)),
+                    )?
+                }
+            };
             rook.store.flush()?;
             let claim = decode(key, existing.as_deref().unwrap_or(&value), &hash, existing.is_none())?;
             if rook.store.get_session(claim.session)?.is_none() {

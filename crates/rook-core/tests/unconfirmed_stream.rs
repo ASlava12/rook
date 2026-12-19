@@ -5,9 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Mode {
+    InvisibleSummary,
+    ToolStopOnly,
     TaggedAnswer,
+    BrokenOnce,
+    BrokenTwice,
+    BrokenLength,
+    BrokenWithTool,
+    BrokenBudget,
+    BrokenUnknownUsage,
     UnconfirmedTool,
     PartialDoneAtEof,
     ConfirmedTool,
@@ -83,6 +91,29 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                     "data: {\"choices\":[{\"delta\":{\"content\":\"ing]\\n\\nReview complete.\"},\"finish_reason\":\"stop\"}]}\n\n",
                     "data: [DONE]\n\n"
                 ).to_string())
+            } else if (index == 0
+                && matches!(
+                    mode,
+                    Mode::BrokenOnce
+                        | Mode::BrokenLength
+                        | Mode::BrokenWithTool
+                        | Mode::BrokenBudget
+                        | Mode::BrokenUnknownUsage
+                ))
+                || matches!(mode, Mode::BrokenTwice)
+            {
+                assert!(streaming);
+                let mut chunk = serde_json::json!({"choices":[{"delta":{"reasoning_content":"separate","content":"[thinking]\nprivate"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7}});
+                if matches!(mode, Mode::BrokenLength) {
+                    chunk["choices"][0]["finish_reason"] = "length".into();
+                }
+                if matches!(mode, Mode::BrokenWithTool) {
+                    chunk["choices"][0]["delta"]["tool_calls"] = serde_json::json!([{"index":0,"id":"bad","type":"function","function":{"name":"write_file","arguments":r#"{"path":"must-not-exist.txt","content":"bad"}"#}}]);
+                }
+                if matches!(mode, Mode::BrokenUnknownUsage) {
+                    chunk["usage"] = serde_json::Value::Null;
+                }
+                ("text/event-stream", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
             } else if index == 0 {
                 let mut choice = serde_json::json!({"index":0,"delta":{"content":"Partial assistant text."}});
                 if matches!(mode, Mode::UnconfirmedFinal) {
@@ -128,6 +159,13 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                         } else {
                             "stop"
                         });
+                }
+                if matches!(mode, Mode::ToolStopOnly) {
+                    choice["finish_reason"] = "tool_calls".into();
+                }
+                if matches!(mode, Mode::InvisibleSummary) {
+                    choice["delta"]["content"] = "\u{200b}\u{feff}".into();
+                    choice["finish_reason"] = "stop".into();
                 }
                 let chunk = serde_json::json!({"model":"fixture","choices":[choice],"usage":{"prompt_tokens":11,"completion_tokens":7}});
                 // Keep the tool arguments identical across the confirmation
@@ -421,6 +459,9 @@ async fn unconfirmed_compaction_text_cannot_become_a_trusted_summary() {
     for (mode, expected_failure) in [
         (Mode::UnconfirmedText, Some("without confirmed completion")),
         (Mode::UnconfirmedClassifier, None),
+        (Mode::InvisibleSummary, Some("empty summary")),
+        (Mode::ConfirmedTool, Some("tried to call a tool")),
+        (Mode::ToolStopOnly, Some("tool_use")),
         (Mode::OutputLimitTool, Some("max_tokens")),
         (Mode::FilteredPromptedTool, Some("refusal")),
     ] {
@@ -594,5 +635,49 @@ async fn unconfirmed_textual_or_reasoning_calls_are_never_promoted_to_effects() 
         assert!(!workspace.path().join("must-not-exist.txt").exists());
         assert!(result.is_err());
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+}
+
+async fn broken(mode: Mode, success: bool, count: usize) {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let rook = engine(home.path(), workspace.path());
+    let session = rook.start_session("review").unwrap();
+    let artifact = workspace.path().join("review.txt");
+    let sentinel = "pre-existing review";
+    std::fs::write(&artifact, sentinel).unwrap();
+    let (url, requests) = endpoint(mode).await;
+    let provider = rook_llm::openai::OpenAiCompatible::new(
+        "fixture",
+        "fixture",
+        rook_llm::openai::Config::new(url, None, 32768),
+    )
+    .unwrap();
+    let mut agent = AgentLoop::new(&rook, Arc::new(provider), session);
+    agent.options.output = Some("review.txt".into());
+    if matches!(mode, Mode::BrokenBudget) {
+        agent.max_turn_tokens = 18;
+    }
+    if success {
+        let outcome = agent.run("Review").await.unwrap();
+        assert_eq!(outcome.reply, "done");
+        assert_eq!(outcome.steps, 2);
+        assert!(outcome.input_tokens >= 12 && outcome.output_tokens >= 8);
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), outcome.reply);
+    } else {
+        let error = agent.run("Review").await.unwrap_err().to_string();
+        assert!(error.contains("unterminated"), "unexpected error for {mode:?}: {error}");
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), sentinel);
+        assert_eq!(requests.load(Ordering::SeqCst), count);
+    }
+    assert!(!workspace.path().join("must-not-exist.txt").exists());
+}
+
+#[tokio::test]
+async fn retry_only_a_clean_tool_free_stop_with_accounted_usage() {
+    broken(Mode::BrokenOnce, true, 2).await;
+    broken(Mode::BrokenTwice, false, 2).await;
+    for mode in [Mode::BrokenLength, Mode::BrokenWithTool, Mode::BrokenBudget, Mode::BrokenUnknownUsage] {
+        broken(mode, false, 1).await;
     }
 }

@@ -15,6 +15,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
 dependencies = [
  "cfg-if",
+ "const-random",
  "getrandom 0.3.4",
  "once_cell",
  "serde",
@@ -583,6 +584,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc14f565cf027a105f7a44ccf9e5b424348421a1d8952a8fc9d499d313107789"
 
 [[package]]
+name = "const-random"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d38d4bb3e79c716fd0330d8da84171b0135e59e01076e99f22b75a64c56e952c"
+dependencies = [
+ "const-random-macro",
+]
+
+[[package]]
+name = "const-random-macro"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
+dependencies = [
+ "getrandom 0.4.3",
+ "tiny-keccak",
+]
+
+[[package]]
 name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -697,6 +717,12 @@ checksum = "acdd7c62a3665c7f6830a51635d9ac9b23ed385797f70a83bb8bafe9c572ab2b"
 dependencies = [
  "winapi",
 ]
+
+[[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-common"
@@ -2086,6 +2112,9 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "once_cell_polyfill"
@@ -2570,6 +2599,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "redb"
 version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2696,6 +2737,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhai"
+version = "1.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3925b784c0bee6542637e425ed7511a63257bf11b7ecf51ffd845e2d24d9163"
+dependencies = [
+ "ahash",
+ "bitflags 2.13.1",
+ "compact_str",
+ "num-traits",
+ "once_cell",
+ "rhai_codegen",
+ "smallvec",
+ "smartstring",
+ "thin-vec",
+ "web-time",
+]
+
+[[package]]
+name = "rhai_codegen"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d9661edb4a4b8145b017582d634c5eb88ff1a5284a5aa701f83a28f0657a826"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2711,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "rook-acp"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2737,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "rook-cli"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2749,6 +2819,7 @@ dependencies = [
  "libc",
  "ratatui",
  "reqwest",
+ "rhai",
  "rook-acp",
  "rook-contain",
  "rook-core",
@@ -2774,18 +2845,19 @@ dependencies = [
 
 [[package]]
 name = "rook-contain"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
  "libc",
  "tempfile",
  "windows-sys 0.59.0",
+ "zeroize",
 ]
 
 [[package]]
 name = "rook-core"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -2800,8 +2872,10 @@ dependencies = [
  "ignore",
  "image",
  "jsonschema",
+ "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rook-contain",
  "rook-llm",
  "rook-lsp",
@@ -2815,21 +2889,24 @@ dependencies = [
  "serde_json",
  "sha2",
  "similar",
+ "subtle",
  "tar",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
  "toml",
  "toml_edit",
  "tracing",
  "tracing-subscriber",
  "ulid",
+ "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "rook-llm"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2852,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "rook-lsp"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "async-trait",
  "rook-contain",
@@ -2866,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "rook-mcp"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2883,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "rook-proto"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2892,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "rook-skills"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "rook-contain",
  "semver",
@@ -2907,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "rook-store"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "blake3",
  "hex",
@@ -2924,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "rook-tools"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -2953,13 +3030,14 @@ dependencies = [
 
 [[package]]
 name = "rookd"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "axum",
  "clap",
  "futures-util",
+ "rcgen",
  "rook-acp",
  "rook-contain",
  "rook-core",
@@ -2972,6 +3050,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http 0.7.0",
  "tracing",
@@ -3375,6 +3454,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "smartstring"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
+dependencies = [
+ "autocfg",
+ "static_assertions",
+ "version_check",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3582,6 +3672,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "thin-vec"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3650,6 +3746,15 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "tiny-keccak"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
+dependencies = [
+ "crunchy",
+]
 
 [[package]]
 name = "tinystr"
@@ -4486,7 +4591,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.23.2"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4496,6 +4601,15 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
 ]
 
 [[package]]

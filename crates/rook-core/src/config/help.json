@@ -4,6 +4,10 @@
   "project_graph.embedding_model": {"kind":"string","help":"Embedding model name at the configured backend. Default bge-m3."},
   "project_graph.embedding_secret": {"kind":"string","help":"Optional name of a bearer token in the local Rook vault."},
   "remote_agents": {"kind":"section","help":"Opt-in authenticated Rook-to-Rook HTTP(S). Incoming tasks reuse operator-defined inbound routes and durable work; peers are operator-only configuration."},
+  "remote_agents.discovery": {"kind":"section","help":"Operator-only Mainline bootstrap diagnostics. Preview with rook discovery. Only --probe sends pings. No device pairing or remote control."},
+  "remote_agents.discovery.mode": {"kind":"string","help":"Default off. Use custom for only your bootstrap list or public to include the built-in public hosts. Probing exposes your IP to the selected hosts."},
+  "remote_agents.discovery.allowed_peers": {"kind":"array","help":"Up to 32 literal IP:port destinations allowed for find_node referrals. Custom mode follows only these addresses."},
+  "remote_agents.discovery.bootstrap": {"kind":"array","help":"Up to eight host:port or [IPv6]:port addresses. Custom mode requires at least one entry and never adds public hosts."},
   "remote_agents.enabled": {"kind":"boolean","help":"Default false. Enable the remote_agent model tool for configured peers and /api/a2a/{route} ingress for existing enabled inbound routes."},
   "remote_agents.routes": {"kind":"array","help":"Explicit inbound route names that accept A2A task/status/message/result/cancel requests. Default empty; enabling outbound peers never exposes ordinary webhook routes."},
   "remote_agents.api_routes": {"kind":"array","help":"Additional explicit opt-in for bearer HTTP API and Streamable HTTP MCP. Must be a subset of remote_agents.routes. Each route uses its inbound vault credential and finite worker policy; default empty."},
@@ -196,6 +200,14 @@
   "agent.todo_tool": {
     "kind": "boolean",
     "help": "Give the model a plan tool and ask it to keep the list current, in place of the line plan_first adds."
+  },
+  "agent.allow_task_edits": {
+    "kind": "boolean",
+    "help": "Allow API clients to edit checkmarks on idle incomplete executions. Requires turn_checklist. Disabled by default."
+  },
+  "agent.turn_checklist": {
+    "kind": "boolean",
+    "help": "Track a checklist per request and its explicit continuations. Takes precedence over todo_tool."
   },
   "agent.one_script": {
     "kind": "boolean",

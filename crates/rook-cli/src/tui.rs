@@ -32,6 +32,8 @@ use tokio::sync::mpsc;
 use crate::fmt;
 
 mod asides;
+mod attention;
+mod checklist;
 mod context;
 mod diff;
 mod draft;
@@ -40,8 +42,11 @@ mod history;
 mod keys;
 mod mcp;
 mod mcp_auth;
+mod picker;
 mod queue;
+mod recall;
 mod refresh;
+mod scrollback;
 mod stop_retry;
 mod tasks;
 mod wrapping;
@@ -63,6 +68,7 @@ enum Overlay {
     /// back. `^o`, from the conversation, for the call you are looking at.
     Calls,
     Context,
+    Checklist,
     Tasks,
     Sessions,
     History,
@@ -80,9 +86,10 @@ enum Overlay {
 
 impl Overlay {
     /// The panes the palette offers, in the order somebody reaches for them.
-    const PANES: [Overlay; 15] = [
+    const PANES: [Overlay; 16] = [
         Overlay::Calls,
         Overlay::Context,
+        Overlay::Checklist,
         Overlay::Tasks,
         Overlay::Sessions,
         Overlay::History,
@@ -103,6 +110,7 @@ impl Overlay {
             Overlay::Palette => "commands",
             Overlay::Calls => "calls",
             Overlay::Context => "context",
+            Overlay::Checklist => "checklist",
             Overlay::Tasks => "tasks",
             Overlay::Sessions => "sessions",
             Overlay::History => "history",
@@ -125,6 +133,7 @@ impl Overlay {
             Overlay::Palette => "everything reachable from here",
             Overlay::Calls => "what each call was given and what came back",
             Overlay::Context => "current context cost and the last request's recorded sources and tools",
+            Overlay::Checklist => "latest turn plan and remaining steps",
             Overlay::Tasks => "scheduled tasks and their session history",
             Overlay::Sessions => "past conversations — enter continues one here",
             Overlay::History => "find, jump and quote messages in this conversation",
@@ -156,6 +165,9 @@ impl Overlay {
             Overlay::Context => {
                 &[("j/k ", "scroll  "), ("PgUp/PgDn ", "page  "), ("r ", "refresh  "), ("Esc ", "close")]
             }
+            Overlay::Checklist => {
+                &[("j/k ", "scroll  "), ("o ", "open/all  "), ("r ", "refresh  "), ("Esc ", "close")]
+            }
             Overlay::Tasks => &[
                 ("n ", "new  "),
                 ("Enter ", "session  "),
@@ -169,6 +181,8 @@ impl Overlay {
                 ("⏎ ", "continue  "),
                 ("f ", "history  "),
                 ("b ", "branches  "),
+                ("x ", "compact/tree  "),
+                ("w ", "next waiting  "),
                 ("r ", "reload  "),
             ],
             Overlay::Queue => &[
@@ -209,10 +223,40 @@ impl Overlay {
             Overlay::Store => &[("r ", "reload  ")],
             Overlay::Checkpoints => &[("j/k ", "move  "), ("c ", "take one  "), ("R ", "restore  ")],
             Overlay::Docs => &[("j/k ", "move  "), ("d ", "drop  "), ("r ", "reload  ")],
-            Overlay::Models => &[("j/k ", "move  "), ("⏎ ", "run on it  "), ("r ", "ask them  ")],
+            Overlay::Models => &[
+                ("j/k ", "move  "),
+                ("⏎ ", "run on it  "),
+                ("r ", "refresh  "),
+                ("o ", "offline  "),
+                ("Tab ", "catalog  "),
+                ("/ ", "search  "),
+                ("←/→ ", "page  "),
+                ("e ", "effort  "),
+            ],
             Overlay::Help => &[("esc ", "close  ")],
         }
     }
+}
+
+// Preserve the exact selection when a refresh or a toggle lands on a child.
+fn compact_rows(
+    rows: &[rook_core::session_list::Row],
+    selected: Option<usize>,
+    waiting: impl Fn(usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut visible = Vec::new();
+    let mut root = 0;
+    for (i, row) in rows.iter().enumerate() {
+        if row.depth == 0 || visible.is_empty() {
+            root = visible.len();
+            visible.push((i, 0));
+        } else if selected == Some(i) || waiting(i) {
+            visible.push((i, 0));
+        } else {
+            visible[root].1 += 1;
+        }
+    }
+    visible
 }
 
 /// What an endpoint that answered is serving, in the width a list has for it.
@@ -457,9 +501,25 @@ fn this_window_decides(opening: &ClientMessage) -> bool {
     matches!(opening, ClientMessage::Prompt { .. })
 }
 
+fn start_local_chat(
+    rook: &rook_core::Rook,
+    title: &str,
+    choice: Option<&(String, Option<rook_llm::Effort>)>,
+) -> rook_core::Result<u128> {
+    match choice {
+        Some((alias, effort)) => rook.start_session_with_selection(title, alias, *effort),
+        None => rook.start_session(title),
+    }
+}
+
 /// What a running turn reports back to the drawing loop.
 enum TurnEvent {
     Started(u128),
+    NotSubmitted {
+        message: String,
+        prompt: String,
+        attachments: Vec<rook_proto::Attachment>,
+    },
     Effort(String),
     Text(String),
     FinalReply(String),
@@ -716,6 +776,15 @@ impl Typing {
         self.replace(self.at, self.at, &text, false);
     }
 
+    /// Queue restore appends even if the user moved the cursor during the
+    /// request. Undo restores the original cursor and removes the separator.
+    fn append_withdrawn(&mut self, text: &str) {
+        let end = self.text.len();
+        let separator = if end == 0 { "" } else { "\n\n" };
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.replace(end, end, &format!("{separator}{text}"), false);
+    }
+
     /// The file being named at the cursor: what follows the last `@` of the
     /// word the cursor is in, or nothing.
     ///
@@ -791,8 +860,16 @@ impl StopAttempt {
     }
 }
 
+struct UnsentDraft {
+    session: Option<u128>,
+    prompt: String,
+    attachments: Vec<rook_proto::Attachment>,
+}
+
 #[derive(Default)]
 struct Chat {
+    reads: recall::Reads,
+    unsent: Option<UnsentDraft>,
     extensions: rook_core::extension_ui::State,
     extension_prefix: Option<(u128, u64)>,
     last_effort: Option<String>,
@@ -810,6 +887,7 @@ struct Chat {
     /// offering an alternative to.
     draft: String,
     log: Vec<(&'static str, String)>,
+    layout: scrollback::LayoutCache,
     saw_model_text: bool,
     /// Metadata lives exactly as long as its scrollback row, never in an
     /// independent growing receipt history.
@@ -836,10 +914,7 @@ struct Chat {
     asking: Option<Asking>,
     private: std::collections::VecDeque<crate::private_input::Draft>,
     /// Lines back from the newest, so zero is pinned to the bottom.
-    scroll: u16,
-    /// Lines the pane held when it was last drawn, so a reader who has scrolled
-    /// up keeps their place as the turn writes below them.
-    drawn: u16,
+    scroll: usize,
     /// Input, output and cached tokens so far in this turn.
     spent: Option<(u32, u32, u32)>,
     /// Current main conversation, from the engine's context estimator. The
@@ -867,6 +942,7 @@ struct Chat {
     /// failure. Only an observed start and completion, duplicate ack, or an
     /// explicit discard resolves it.
     prompt_retry: crate::remote::PromptRetry,
+    retry_settings: Option<(Option<String>, rook_llm::Effort)>,
     /// What the call in flight last said about itself, while it is in flight.
     /// Cleared when it ends, because a finished call says nothing.
     working: Option<String>,
@@ -1342,7 +1418,9 @@ impl Chat {
     }
 
     fn clear_log(&mut self) {
+        self.reads.cancel();
         self.log.clear();
+        self.layout = scrollback::LayoutCache::default();
         self.receipt_lines.clear();
         self.tool_results.clear();
         self.tool_selected = None;
@@ -1435,6 +1513,7 @@ impl Chat {
         }
         if removed > 0 {
             self.log.drain(..removed);
+            self.layout.remove_prefix(removed);
             self.receipt_lines = std::mem::take(&mut self.receipt_lines)
                 .into_iter()
                 .filter_map(|(line, notice)| line.checked_sub(removed).map(|line| (line, notice)))
@@ -1562,9 +1641,13 @@ struct App {
     /// deadline beside it, the same line says the wait is bounded and when.
     patience: std::time::Duration,
     sessions: Vec<SessionSummary>,
+    switch_read: recall::SwitchRead,
     refresh: refresh::Refresh,
     session_rows: Vec<rook_core::session_list::Row>,
     session_state: ListState,
+    expanded_sessions: bool,
+    waiting: attention::Waiting,
+    compact_state: ListState,
     /// The newest bounded calls, with what they were given and what came back.
     /// Read from the log so a window attached mid-turn sees earlier calls too.
     calls: Vec<Call>,
@@ -1576,7 +1659,7 @@ struct App {
     /// What the selected session was for and what it did, which is usually why
     /// its transcript is being read at all.
     selected: Option<Selected>,
-    transcript_scroll: u16,
+    transcript_scroll: PanelScroll,
     facts: Vec<rook_core::Fact>,
     fact_state: ListState,
     adding: Option<Adding>,
@@ -1616,6 +1699,8 @@ struct App {
     /// holds the store, and from what the daemon says it has where it does not.
     endpoints: Vec<String>,
     endpoint_state: ListState,
+    checklist: checklist::Pane,
+    picker: picker::Picker,
     /// What each said when it was last asked, by name. Empty until somebody
     /// asks: asking is a request per endpoint, and the panes are redrawn on a
     /// sixty-millisecond tick — a list that probed four machines every time it
@@ -1786,11 +1871,15 @@ impl App {
             overlay: None,
             palette: Typing::default(),
             palette_at: 0,
-            model: rook_core::Config::load().map(|c| c.agent.model).unwrap_or_default(),
+            model: config.agent.model.clone(),
             sessions: Vec::new(),
+            switch_read: Default::default(),
             refresh,
             session_rows: Vec::new(),
             session_state: ListState::default(),
+            expanded_sessions: false,
+            waiting: Default::default(),
+            compact_state: ListState::default(),
             calls: Vec::new(),
             calls_session: None,
             calls_older: false,
@@ -1798,7 +1887,7 @@ impl App {
             call_state: ListState::default(),
             transcript: Vec::new(),
             selected: None,
-            transcript_scroll: 0,
+            transcript_scroll: PanelScroll::default(),
             facts: Vec::new(),
             fact_state: ListState::default(),
             adding: None,
@@ -1812,6 +1901,8 @@ impl App {
             docs: Vec::new(),
             endpoints: Vec::new(),
             endpoint_state: ListState::default(),
+            checklist: checklist::Pane::default(),
+            picker: picker::Picker::default(),
             endpoint_says: std::collections::HashMap::new(),
             endpoint_note: String::new(),
             asked_which: false,
@@ -1887,7 +1978,6 @@ impl App {
         let mut errors = Vec::new();
         let fact_id = self.fact_state.selected().and_then(|i| self.facts.get(i)).map(|f| f.id.clone());
         let checkpoint = self.checkpoint_state.selected().and_then(|i| self.checkpoints.get(i)).cloned();
-        let endpoint = self.endpoint_state.selected().and_then(|i| self.endpoints.get(i)).cloned();
         let call = self.call_state.selected().and_then(|i| self.calls.get(i)).map(|c| c.seq);
         macro_rules! apply {
             ($value:expr, $name:literal, $field:expr) => {
@@ -1923,9 +2013,11 @@ impl App {
             Err(error) => errors.push(format!("objects: {error}")),
         }
         if let Some(endpoints) = snapshot.endpoints {
-            apply!(endpoints, "models", self.endpoints);
+            match endpoints {
+                Ok(names) => self.replace_aliases(names),
+                Err(error) => errors.push(format!("models: {error}")),
+            }
         }
-        self.endpoint_state.select(endpoint.and_then(|key| self.endpoints.iter().position(|e| *e == key)));
         if !self.asked_which && self.shared.model.borrow().is_none() {
             self.asked_which = true;
             if let Ok(Some(named)) = &snapshot.unchosen {
@@ -1946,7 +2038,7 @@ impl App {
         if selected_id != snapshot.scope.session {
             self.transcript.clear();
             self.selected = None;
-            self.transcript_scroll = 0;
+            self.transcript_scroll = PanelScroll::default();
         }
         if let Some(transcript) = snapshot.transcript {
             apply!(transcript, "transcript", self.transcript);
@@ -2049,7 +2141,7 @@ impl App {
     fn load_transcript(&mut self) {
         self.transcript.clear();
         self.selected = None;
-        self.transcript_scroll = 0;
+        self.transcript_scroll = PanelScroll::default();
         self.reload();
     }
 
@@ -2069,6 +2161,14 @@ impl App {
                 !self.chat.private.is_empty(),
             );
             self.tasks.poll();
+            self.poll_models();
+            self.poll_attention();
+            if self.overlay == Some(Overlay::Context) {
+                self.context.poll(&self.source, self.connection_epoch, self.chat.session);
+            }
+            if self.overlay == Some(Overlay::Checklist) {
+                self.checklist.poll(&self.source, self.connection_epoch, self.chat.session);
+            }
             self.history.poll();
             if let Some(result) = self.history.take_recall() {
                 self.chat.push("stat", &result);
@@ -2118,10 +2218,7 @@ impl App {
                 self.chat.push("stat", &notice);
             }
             if let Some(text) = self.queue.poll(self.chat.session) {
-                if !self.chat.input.text.is_empty() {
-                    self.chat.input.paste("\n\n");
-                }
-                self.chat.input.paste(&text);
+                self.chat.input.append_withdrawn(&text);
                 if self.overlay == Some(Overlay::Queue) {
                     self.overlay = None;
                 }
@@ -2134,42 +2231,7 @@ impl App {
                 self.queue.invalidate_preview();
                 self.chat.receipt_notice(receipt, &text);
             }
-            if let Some(quote) = self.history.take_quote()
-                && self.overlay == Some(Overlay::History)
-            {
-                self.chat.input.paste(&format!("\n\n{quote}"));
-                self.overlay = None;
-                self.status = "Quote inserted in draft; Enter sends".into();
-                self.chat.push("stat", "Quote inserted in draft; Enter sends");
-            }
-            if let Some(branch) = self.history.take_session()
-                && self.overlay == Some(Overlay::History)
-                && let Some(id) = rook_store::parse_session_id(&branch.id)
-            {
-                self.continue_known(id, branch.title, branch.next_seq);
-            }
-            if let Some(forked) = self.history.take_forked() {
-                if self.overlay != Some(Overlay::History) || !self.can_load_branch() {
-                    self.chat.push(
-                        "stat",
-                        &format!(
-                            "Created branch {}; open it from /tree. Current draft retained.",
-                            forked.node.id
-                        ),
-                    );
-                } else if let Some(id) = rook_store::parse_session_id(&forked.node.id) {
-                    self.continue_known(id, forked.node.title, forked.node.next_seq);
-                    if let Some(draft) = forked.draft {
-                        self.chat.input.set(&draft.text);
-                        let count = draft.attachments.len();
-                        self.shared.output.borrow_mut().attachments = draft.attachments;
-                        self.chat.push("stat", &format!("Historical message loaded with {count} attachments; Enter submits in the new branch. Workspace files unchanged."));
-                        if let Some(notice) = draft.notice {
-                            self.chat.push("stat", &notice);
-                        }
-                    }
-                }
-            }
+            self.apply_history_actions();
             if let Some(renamed) = self.history.take_renamed()
                 && let Some(id) = rook_store::parse_session_id(&renamed.id)
                 && let Some(saved) = self.sessions.iter_mut().find(|saved| saved.meta.id == id)
@@ -2181,9 +2243,7 @@ impl App {
                 .sync_preview(self.chat.session, self.chat.busy && self.overlay != Some(Overlay::Queue));
             // Poll rather than block: a streaming turn has to keep redrawing
             // even while nobody is typing.
-            if event::poll(TICK)? {
-                self.on_event(event::read()?)?;
-            }
+            self.drain_input(&mut crate::paste::Terminal)?;
             if self.editor.as_ref().is_some_and(|picker| picker.launch) {
                 self.edit_draft(terminal)?;
             }
@@ -2239,6 +2299,28 @@ impl App {
     /// because on Windows a paste arrives as keystrokes and only the run of
     /// them says so — `paste` has the reasoning. Typing comes back as the keys
     /// it was, in order.
+    // Amortize rendering over queued events without waiting to fill a batch.
+    fn drain_input(&mut self, input: &mut impl crate::paste::Keys) -> Result<()> {
+        // Keep polling input between stream batches without paying a full
+        // idle tick for each batch while model output is already waiting.
+        let wait = if self.events.is_empty() { TICK } else { Duration::ZERO };
+        let Some(mut event) = input.next(wait)? else { return Ok(()) };
+        let start = input.now();
+        for index in 0..128 {
+            self.on_event(event)?;
+            if self.quit
+                || self.editor.as_ref().is_some_and(|p| p.launch)
+                || index == 127
+                || input.now().duration_since(start) >= Duration::from_millis(8)
+            {
+                break;
+            }
+            let Some(next) = input.next(Duration::ZERO)? else { break };
+            event = next;
+        }
+        Ok(())
+    }
+
     fn on_event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -2347,10 +2429,17 @@ impl App {
         }) {
             self.refresh_extension_ui();
         }
-        while let Ok(event) = self.events.try_recv() {
+        self.poll_chat_reads();
+        let start = std::time::Instant::now();
+        for index in 0..128 {
+            if index > 0 && start.elapsed() >= Duration::from_millis(8) {
+                break;
+            }
+            let Ok(event) = self.events.try_recv() else { break };
             self.chat.heard = Some(std::time::Instant::now());
             match event {
                 TurnEvent::Started(id) => {
+                    self.picker.initial = None;
                     self.chat.session = Some(id);
                     self.refresh_extension_ui();
                 }
@@ -2416,6 +2505,16 @@ impl App {
                     self.chat.push("stat", &note);
                     self.finished();
                 }
+                TurnEvent::NotSubmitted { message, prompt, attachments } => {
+                    crate::notify::status(crate::notify::Status::Error);
+                    self.chat.push("err", &format!("Prompt not sent: {message}"));
+                    for text in self.shared.interjections.take() {
+                        self.chat.push("err", &format!("Correction not sent: {text}"));
+                    }
+                    self.chat.unsent = Some(UnsentDraft { session: self.chat.session, prompt, attachments });
+                    self.restore_unsent();
+                    self.finished();
+                }
                 TurnEvent::Error(message) => {
                     crate::notify::status(crate::notify::Status::Error);
                     self.chat.push("err", &message);
@@ -2473,7 +2572,6 @@ impl App {
                 self.chat.clear_log();
                 self.chat.running_calls = Default::default();
                 self.chat.scroll = 0;
-                self.chat.drawn = 0;
                 self.chat.spent = None;
                 self.chat.carried = 0;
                 self.chat.last_effort = None;
@@ -2494,6 +2592,7 @@ impl App {
             ChatEvent::Started { session } => {
                 self.chat.goal_generation = None;
                 self.chat.turn_id = None;
+                self.picker.initial = None;
                 self.chat.prompt_retry.started(&session);
                 self.chat.session = rook_store::parse_session_id(&session);
                 self.flush_interjections();
@@ -2502,6 +2601,7 @@ impl App {
             // that opens onto a session and finds it already working looks,
             // for a second, like a window answering something you did not ask.
             ChatEvent::Attached { session, running } => {
+                self.chat.prompt_retry.bind_owner(&session);
                 self.chat.goal_generation = None;
                 self.chat.turn_id = None;
                 self.chat.session = rook_store::parse_session_id(&session);
@@ -2660,15 +2760,19 @@ impl App {
                 // are the ones the engine says it has, which is the same rule
                 // the stance and effort lists already follow.
                 if !models.is_empty() {
-                    self.endpoints = models;
+                    self.replace_aliases(models);
                 }
-                let selection =
-                    self.chat.session.and_then(|session| self.source.model_selection(session).ok());
+                let selection = self.settings_selection();
                 let effort = selection
                     .as_ref()
                     .and_then(|view| view.selected_effort)
                     .map(|value| value.as_str().to_owned())
                     .unwrap_or(effort);
+                // The socket announces defaults before processing queued settings.
+                // Keep the explicit selection visible until the prompt starts.
+                if self.chat.session.is_none() && self.picker.initial.is_some() {
+                    return;
+                }
                 let selected = selection.and_then(|view| view.selected);
                 if let Some(selected) = selected {
                     *self.shared.model.borrow_mut() = Some(selected);
@@ -2759,15 +2863,6 @@ impl App {
         self.reload();
     }
 
-    fn refresh_extension_ui(&mut self) {
-        let Some(session) = self.chat.session else { return };
-        if let Ok(ChatEvent::Agent { extension_ui: Some(ui), .. }) =
-            self.source.extension_ui_snapshot(session, self.source.workspace())
-        {
-            self.chat.extension_ui(ui);
-        }
-    }
-
     fn flush_interjections(&mut self) {
         if self.source.here().is_some() || self.chat.session.is_none() {
             return;
@@ -2814,6 +2909,27 @@ impl App {
             }
             return;
         }
+        if key.code == KeyCode::Esc
+            && self.overlay.is_none()
+            && self.chat.pending.is_none()
+            && self.chat.asking.is_none()
+            && self.switching()
+        {
+            self.switch_read.cancel();
+            self.chat.push("stat", "Session switch cancelled.");
+            return;
+        }
+        if self.overlay == Some(Overlay::Models)
+            && (self.picker.editing() || self.picker.filtering())
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            if self.picker.editing() {
+                self.alias_key(key.code);
+            } else {
+                self.catalog_key(key.code);
+            }
+            return;
+        }
         if self.overlay == Some(Overlay::History) && self.history.captures_review_key(key) {
             self.on_overlay_key(Overlay::History, key);
             return;
@@ -2853,6 +2969,7 @@ impl App {
             return;
         }
         match self.overlay {
+            Some(Overlay::Models) if !text.is_empty() => self.filter_text(text),
             Some(Overlay::Palette) => self.palette.paste(text),
             Some(Overlay::Tasks) => self.tasks.paste(text),
             Some(Overlay::History) => self.history.paste(text),
@@ -2952,7 +3069,7 @@ impl App {
             }
             if self.history.wants_branch(key) && !self.can_load_branch() {
                 self.overlay = None;
-                self.chat.push("stat", "Before branching, save or clear the draft and attachments. In --alone mode, finish or stop the running turn first.");
+                self.chat.push("stat", "Before branching, save or clear the draft and attachments. Resolve unsent prompts and clear recipe and output settings. In --alone mode, finish or stop the running turn first.");
                 return;
             }
             if self.history.key(key) {
@@ -2960,10 +3077,29 @@ impl App {
             }
             return;
         }
-        if overlay == Overlay::Context {
-            if self.context.key(key, &self.source) {
+        if overlay == Overlay::Checklist {
+            if self.checklist.key(key.code) {
                 self.overlay = None;
             }
+            return;
+        }
+        if overlay == Overlay::Context {
+            if key.code == KeyCode::Char('s')
+                && let Some(seq) = self.context.summary(self.connection_epoch, self.chat.session)
+            {
+                self.history.open_entry(self.chat.session, seq, self.chat.session);
+                self.overlay = Some(Overlay::History);
+            } else if self.context.key(key) {
+                self.overlay = None;
+            }
+            return;
+        }
+        if overlay == Overlay::Sessions && key.code == KeyCode::Char('w') {
+            self.next_waiting();
+            return;
+        }
+        if overlay == Overlay::Sessions && key.code == KeyCode::Char('x') {
+            self.expanded_sessions = !self.expanded_sessions;
             return;
         }
         if overlay == Overlay::Sessions && key.code == KeyCode::Char('f') {
@@ -2987,19 +3123,21 @@ impl App {
             }
             return;
         }
+        if overlay == Overlay::Models && self.saving_model() && key.code != KeyCode::Esc {
+            return;
+        }
+        if overlay == Overlay::Models && self.catalog_key(key.code) {
+            return;
+        }
         if key.code == KeyCode::Esc {
             self.overlay = None;
             return;
         }
         if overlay == Overlay::Help {
             match key.code {
-                KeyCode::PageDown | KeyCode::Down => {
-                    self.transcript_scroll = self.transcript_scroll.saturating_add(10)
-                }
-                KeyCode::PageUp | KeyCode::Up => {
-                    self.transcript_scroll = self.transcript_scroll.saturating_sub(10)
-                }
-                KeyCode::Home => self.transcript_scroll = 0,
+                KeyCode::PageDown | KeyCode::Down => self.transcript_scroll.shift(10),
+                KeyCode::PageUp | KeyCode::Up => self.transcript_scroll.shift(-10),
+                KeyCode::Home => self.transcript_scroll = PanelScroll::default(),
                 _ => {}
             }
             return;
@@ -3043,15 +3181,27 @@ impl App {
             match key.code {
                 // Asked here rather than on opening, because asking reaches
                 // every endpoint and the pane is redrawn on a tick.
-                KeyCode::Char('r') => {
-                    self.ask_the_endpoints();
+                KeyCode::Char('r' | 'o') => {
+                    self.load_catalog(key.code == KeyCode::Char('o'));
+                    return;
+                }
+                KeyCode::Left | KeyCode::Right => {
+                    self.picker.page = if key.code == KeyCode::Left {
+                        self.picker.page.saturating_sub(1)
+                    } else {
+                        self.picker.page.saturating_add(1)
+                    };
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    self.preview_effort();
                     return;
                 }
                 KeyCode::Enter => {
                     if let Some(name) =
                         self.endpoint_state.selected().and_then(|at| self.endpoints.get(at)).cloned()
                     {
-                        self.run_on(&name);
+                        self.choose_model(&name);
                     }
                     return;
                 }
@@ -3070,10 +3220,8 @@ impl App {
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-            KeyCode::PageDown | KeyCode::Char(' ') => {
-                self.transcript_scroll = self.transcript_scroll.saturating_add(20)
-            }
-            KeyCode::PageUp => self.transcript_scroll = self.transcript_scroll.saturating_sub(20),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.transcript_scroll.shift(20),
+            KeyCode::PageUp => self.transcript_scroll.shift(-20),
             _ => {}
         }
     }
@@ -3162,16 +3310,20 @@ impl App {
                         self.overlay = Overlay::PANES.iter().copied().find(|pane| pane.name() == name);
                         if self.overlay == Some(Overlay::History) {
                             self.history.open(self.chat.session, self.chat.session);
+                        } else if self.overlay == Some(Overlay::Checklist) {
+                            self.open_checklist();
                         } else if self.overlay == Some(Overlay::Context) {
-                            self.context.open(&self.source, self.chat.session, None);
+                            self.context.open(&self.source, self.connection_epoch, self.chat.session, None);
                         } else if self.overlay == Some(Overlay::Queue) {
                             self.queue.open(self.chat.session);
+                        } else if self.overlay == Some(Overlay::Models) {
+                            self.open_models();
                         } else if self.overlay == Some(Overlay::Presets) {
                             self.open_presets();
                         } else if self.overlay == Some(Overlay::Mcp) {
                             self.mcp.request(None);
                         } else if self.overlay == Some(Overlay::Help) {
-                            self.transcript_scroll = 0;
+                            self.transcript_scroll = PanelScroll::default();
                         } else {
                             self.reload();
                         }
@@ -3300,6 +3452,7 @@ impl App {
             Action::Mouse => self.take_or_yield_the_mouse(),
             Action::Stance => self.cycle_stance(),
             Action::Effort => self.cycle_effort(),
+            Action::Models => self.open_models(),
             Action::Tasks => self.overlay = Some(Overlay::Tasks),
             Action::Presets => self.open_presets(),
             Action::Home => self.chat.input.home(),
@@ -3325,7 +3478,7 @@ impl App {
             Action::KillEnd => self.chat.input.kill_to_end(),
             Action::Calls => {
                 self.load_calls();
-                self.transcript_scroll = 0;
+                self.transcript_scroll = PanelScroll::default();
                 self.overlay = Some(Overlay::Calls);
             }
             Action::Complete => self.complete(),
@@ -3349,8 +3502,8 @@ impl App {
             Action::Submit => self.send(),
             Action::FollowUp => self.follow_up(),
             Action::Backspace => self.chat.input.backspace(),
-            Action::PageUp => self.chat.scroll = self.chat.scroll.saturating_sub(10),
-            Action::PageDown => self.chat.scroll = self.chat.scroll.saturating_add(10),
+            Action::PageUp => self.chat.scroll = self.chat.layout.scroll_up(self.chat.scroll, 10),
+            Action::PageDown => self.chat.scroll = self.chat.scroll.saturating_sub(10),
             Action::Undo => self.chat.input.undo(),
             Action::Redo => self.chat.input.redo(),
         }
@@ -3431,6 +3584,7 @@ impl App {
             self.chat.ended();
             return;
         }
+        self.chat.retry_settings = None;
         if let Some(frame) = self.chat.prompt_retry.frame() {
             self.send_saved_prompt(frame);
         }
@@ -3450,6 +3604,24 @@ impl App {
             self.chat.busy = false;
             self.chat.prompt_retry.disconnected();
             self.chat.push("err", "Prompt retained; use /retry when the daemon is available.");
+        }
+    }
+
+    fn send_opening_settings(&self, say: &mpsc::UnboundedSender<ClientMessage>, opening: &ClientMessage) {
+        if this_window_decides(opening) {
+            if matches!(opening, ClientMessage::Prompt { session: None, .. })
+                && let Some((alias, _)) = &self.picker.initial
+            {
+                let _ = say.send(ClientMessage::Setting { name: "model".into(), value: alias.clone() });
+            }
+            let _ = say.send(ClientMessage::Setting {
+                name: "mode".into(),
+                value: self.shared.policy.stance().as_str().to_string(),
+            });
+            let _ = say.send(ClientMessage::Setting {
+                name: "effort".into(),
+                value: self.shared.effort.get().as_str().to_string(),
+            });
         }
     }
 
@@ -3483,16 +3655,7 @@ impl App {
         // instead. That is what happened: a turn made `autonomous`, left alone,
         // rejoined from a new window — and dragged back to `assist` by the
         // window's own opening line, silently, while it was running.
-        if this_window_decides(&opening) {
-            let _ = say.send(ClientMessage::Setting {
-                name: "mode".into(),
-                value: self.shared.policy.stance().as_str().to_string(),
-            });
-            let _ = say.send(ClientMessage::Setting {
-                name: "effort".into(),
-                value: self.shared.effort.get().as_str().to_string(),
-            });
-        }
+        self.send_opening_settings(&say, &opening);
         let _ = say.send(opening);
         self.chat.remote = Some(say);
 
@@ -3577,13 +3740,20 @@ impl App {
     fn on_scroll(&mut self, wheel: MouseEventKind) {
         const BY: u16 = 3;
         match (self.overlay, wheel) {
-            (None, MouseEventKind::ScrollUp) => self.chat.scroll = self.chat.scroll.saturating_add(BY),
-            (None, MouseEventKind::ScrollDown) => self.chat.scroll = self.chat.scroll.saturating_sub(BY),
-            (Some(Overlay::Sessions), MouseEventKind::ScrollUp) => {
-                self.transcript_scroll = self.transcript_scroll.saturating_sub(BY)
+            (None, MouseEventKind::ScrollUp) => {
+                self.chat.scroll = self.chat.layout.scroll_up(self.chat.scroll, usize::from(BY))
             }
-            (Some(Overlay::Sessions), MouseEventKind::ScrollDown) => {
-                self.transcript_scroll = self.transcript_scroll.saturating_add(BY)
+            (None, MouseEventKind::ScrollDown) => {
+                self.chat.scroll = self.chat.scroll.saturating_sub(usize::from(BY))
+            }
+            (Some(Overlay::Sessions), MouseEventKind::ScrollUp) => self.transcript_scroll.shift(-(BY as i16)),
+            (Some(Overlay::Sessions), MouseEventKind::ScrollDown) => self.transcript_scroll.shift(BY as i16),
+            (Some(Overlay::Context), MouseEventKind::ScrollUp) => self.context.scroll(-3),
+            (Some(Overlay::Context), MouseEventKind::ScrollDown) => self.context.scroll(3),
+            (Some(Overlay::Checklist), MouseEventKind::ScrollUp) => self.checklist.scroll(-3),
+            (Some(Overlay::Checklist), MouseEventKind::ScrollDown) => self.checklist.scroll(3),
+            (Some(Overlay::History), MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
+                self.history.wheel(wheel);
             }
             (Some(Overlay::Queue), MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
                 self.queue.scroll(wheel)
@@ -3695,8 +3865,42 @@ impl App {
         );
     }
 
+    fn restore_unsent(&mut self) {
+        if let Some(owner) = self.chat.unsent.as_ref().and_then(|draft| draft.session)
+            && self.chat.session != Some(owner)
+        {
+            self.chat.push(
+                "err",
+                &format!(
+                    "Draft retained. Use /session {}, then /retry.",
+                    rook_store::format_session_id(owner)
+                ),
+            );
+            return;
+        }
+        if !self.chat.input.as_str().is_empty() || !self.shared.output.borrow().attachments.is_empty() {
+            self.chat.push("stat", "New draft kept. Clear the composer and attachments, then /retry to restore the unsent draft or /discard to drop it.");
+            return;
+        }
+        if let Some(UnsentDraft { prompt, attachments, .. }) = self.chat.unsent.take() {
+            self.chat.input.set(&prompt);
+            self.shared.output.borrow_mut().attachments = attachments;
+            self.chat.push("stat", "Unsent draft restored. Check the model before sending again.");
+        }
+    }
+
     fn command(&mut self, command: &str) {
         let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+        if self.chat.unsent.is_some() && rest.trim().is_empty() {
+            match name {
+                "retry" => return self.restore_unsent(),
+                "discard" => {
+                    self.chat.unsent = None;
+                    return self.chat.push("stat", "Unsent draft discarded.");
+                }
+                _ => {}
+            }
+        }
         if self.source.daemon_base().is_none()
             && matches!(name, "retry" | "discard" | "retry-stop" | "discard-stop")
         {
@@ -3723,10 +3927,30 @@ impl App {
             return;
         }
         if self.source.daemon_base().is_some() && name == "retry" {
+            if self.unconfirmed_model() {
+                self.chat.push("stat", "Confirm the model with F10 before retrying the saved prompt.");
+                return;
+            }
             if !rest.trim().is_empty() {
                 self.chat.push("err", "use /retry without arguments");
             } else if self.chat.busy {
                 self.chat.push("err", "Wait for the current turn to finish before retrying a saved prompt.");
+            } else if self.chat.joining.is_some() {
+                self.chat.push("err", "Wait for the session to attach before retrying.");
+            } else if self.chat.prompt_retry.pending()
+                && self.chat.prompt_retry.owner()
+                    != self.chat.session.map(rook_store::format_session_id).as_deref()
+            {
+                let destination = self
+                    .chat
+                    .prompt_retry
+                    .owner()
+                    .map(|id| format!("/session {id}"))
+                    .unwrap_or_else(|| "/new".into());
+                self.chat.push(
+                    "err",
+                    &format!("Prompt retained for another conversation. Use {destination}, then /retry."),
+                );
             } else if let Some(frame) = self.chat.prompt_retry.retry() {
                 self.chat.push("stat", "Retrying the saved prompt with its original ID and options.");
                 self.chat.began();
@@ -3741,6 +3965,7 @@ impl App {
                 self.chat.push("err", "use /discard without arguments");
             } else {
                 self.chat.prompt_retry.discard();
+                self.chat.retry_settings = None;
                 self.chat.push("stat", "Saved prompt discarded; it may already have reached the daemon.");
             }
             return;
@@ -3749,6 +3974,16 @@ impl App {
             self.detach_daemon_observer();
             self.chat.busy = false;
             self.chat.session = None;
+            self.picker.initial = None;
+            *self.shared.model.borrow_mut() = None;
+            if self.chat.prompt_retry.pending()
+                && self.chat.prompt_retry.owner().is_none()
+                && let Some((alias, effort)) = self.chat.retry_settings.take()
+            {
+                self.picker.initial = alias.clone().map(|name| (name, Some(effort)));
+                *self.shared.model.borrow_mut() = alias;
+                self.shared.effort.set(effort);
+            }
             self.chat.stop_attempt = None;
             self.chat.joining = None;
             self.chat.pending = None;
@@ -3760,18 +3995,26 @@ impl App {
             self.chat.push("stat", "New conversation. Other sessions keep working.");
             return;
         }
-        if self.source.daemon_base().is_some() && name == "session" && !rest.trim().is_empty() {
-            match self
-                .source
-                .session_named(rest.trim(), self.source.workspace())
-                .and_then(|id| self.source.session_metadata(id))
-            {
-                Ok(meta) => {
-                    self.session_state.select(self.sessions.iter().position(|s| s.meta.id == meta.id));
-                    self.continue_known(meta.id, meta.title, meta.next_seq);
-                    self.reload();
-                }
-                Err(error) => self.chat.push("err", &error.to_string()),
+        if name == "session" && !rest.trim().is_empty() {
+            self.select_session_by_name(rest.trim());
+            return;
+        }
+        if name == "checklist" {
+            self.open_checklist();
+            return;
+        }
+        if name == "model" && rest.trim().is_empty() {
+            self.open_models();
+            let current = self.shared.model.borrow().clone().unwrap_or_else(|| self.model.clone());
+            self.chat
+                .push("stat", &format!("Current model {current} · configured {}", self.endpoints.join(", ")));
+            return;
+        }
+        if name == "model" && self.source.daemon_base().is_some() {
+            if self.endpoints.iter().any(|alias| alias == rest.trim()) {
+                self.choose_model(rest.trim());
+            } else {
+                self.chat.push("err", "Unknown model alias. Open /model and refresh with r.");
             }
             return;
         }
@@ -3979,7 +4222,7 @@ impl App {
                     Err(_) => return self.chat.push("err", "use /context [window-tokens]"),
                 }
             };
-            self.context.open(&self.source, self.chat.session, window);
+            self.context.open(&self.source, self.connection_epoch, self.chat.session, window);
             self.overlay = Some(Overlay::Context);
             return;
         }
@@ -4124,26 +4367,7 @@ impl App {
         if name == "attention" {
             let query =
                 rook_core::attention::Query { after: (!rest.is_empty()).then(|| rest.into()), limit: None };
-            let page = if let Some(rook) = self.source.here() {
-                let mut live = std::collections::BTreeMap::new();
-                if let Some(id) = self.chat.session.filter(|_| self.chat.busy) {
-                    live.insert(
-                        id,
-                        rook_core::attention::Live {
-                            generation: format!("local-{}", self.connection_epoch),
-                            questions: self.asker.pending_count(),
-                            approvals: self.approver.pending_count(),
-                            secrets: self.asker.private_input().map_or(0, |input| input.pending_count()),
-                        },
-                    );
-                }
-                rook.live_attention_page(&query, &live).map_err(anyhow::Error::from)
-            } else {
-                self.source.attention(&query)
-            };
-            let said =
-                page.map(|page| rook_core::attention::describe(&page)).unwrap_or_else(|e| e.to_string());
-            self.chat.push("stat", &said);
+            self.request_attention(query);
             return;
         }
         if name == "daemon" {
@@ -4242,16 +4466,40 @@ impl App {
         let Some(rook) = self.source.here().cloned() else {
             return self.chat.push("stat", &format!("  {NOT_HERE}"));
         };
-        let was = self.chat.session;
-        let mut session = was.unwrap_or_else(|| rook.start_session("").unwrap_or_default());
+        // The first /new is itself the session creation. Do not allocate an
+        // empty session merely to pass an ID to the slash dispatcher.
+        let mut session = match self.chat.session {
+            Some(id) => id,
+            None => {
+                let title = match (name, rest.trim()) {
+                    ("new", "") => "chat",
+                    ("new", title) => title,
+                    _ => "",
+                };
+                match start_local_chat(&rook, title, self.picker.initial.as_ref()) {
+                    Ok(id) => {
+                        self.picker.initial = None;
+                        if name == "new" {
+                            self.continue_known(id, title.to_string(), 0);
+                            self.reload();
+                            return;
+                        }
+                        id
+                    }
+                    Err(error) => return self.chat.push("err", &error.to_string()),
+                }
+            }
+        };
+        let initial_session = session;
         let said = self.runtime.block_on(crate::chat::dispatch(&rook, &mut session, &self.shared, command));
         // A command that moved this window to another session — `/session
         // <id>`, `/new` — takes the pane with it. Continuing a conversation in
         // a window showing somebody else's is continuing it blind.
-        if was.is_some_and(|before| before != session) {
-            self.recall_conversation(session, None);
-        }
         self.chat.session = Some(session);
+        if initial_session != session {
+            self.recall_conversation(session, None);
+            self.restore_local_selection(session);
+        }
         match said {
             Ok(said) if said.quit => self.quit = true,
             Ok(said) => {
@@ -4277,6 +4525,7 @@ impl App {
     }
 
     fn continue_known(&mut self, id: u128, title: String, next_seq: u64) {
+        self.switch_read.cancel();
         if self.chat.busy && self.source.here().is_some() {
             self.chat.push("stat", "  a turn is running here — stop it or let it finish first");
             self.overlay = None;
@@ -4303,8 +4552,10 @@ impl App {
         self.chat.running_calls = Default::default();
         self.chat.spent = None;
         self.chat.joining = self.source.daemon_base().map(|_| id);
+        self.picker.initial = None;
         self.chat.session = Some(id);
         self.recall_conversation(id, Some(next_seq));
+        self.restore_local_selection(id);
         match recovered_stop {
             Some(Ok(Some(attempt))) => {
                 self.chat.push(
@@ -4347,85 +4598,76 @@ impl App {
         self.overlay = None;
     }
 
+    fn apply_history_actions(&mut self) {
+        if let Some(quote) = self.history.take_quote(self.chat.session)
+            && self.overlay == Some(Overlay::History)
+        {
+            self.chat.input.paste(&format!("\n\n{quote}"));
+            self.overlay = None;
+            self.status = "Quote inserted in draft; Enter sends".into();
+            self.chat.push("stat", "Quote inserted in draft; Enter sends");
+        }
+        if let Some(branch) = self.history.take_session(self.chat.session)
+            && self.overlay == Some(Overlay::History)
+            && let Some(id) = rook_store::parse_session_id(&branch.id)
+        {
+            self.continue_known(id, branch.title, branch.next_seq);
+        }
+        while let Some((forked, current)) = self.history.take_forked(self.chat.session) {
+            if !current || self.overlay != Some(Overlay::History) || !self.can_load_branch() {
+                self.chat.push(
+                    "stat",
+                    &format!(
+                        "Created branch {}; open it from /tree. Current draft retained.",
+                        forked.node.id
+                    ),
+                );
+            } else if let Some(id) = rook_store::parse_session_id(&forked.node.id) {
+                self.continue_known(id, forked.node.title, forked.node.next_seq);
+                if let Some(draft) = forked.draft {
+                    self.chat.input.set(&draft.text);
+                    let count = draft.attachments.len();
+                    self.shared.output.borrow_mut().attachments = draft.attachments;
+                    self.chat.push("stat", &format!("Historical message loaded with {count} attachments; Enter submits in the new branch. Workspace files unchanged."));
+                    if let Some(notice) = draft.notice {
+                        self.chat.push("stat", &notice);
+                    }
+                }
+            }
+        }
+    }
+
     fn can_load_branch(&self) -> bool {
+        let options = self.shared.output.borrow();
         self.chat.input.as_str().is_empty()
-            && self.shared.output.borrow().attachments.is_empty()
+            && self.chat.unsent.is_none()
+            && !self.chat.prompt_retry.pending()
+            && options.attachments.is_empty()
+            && options.recipe.is_none()
+            && options.output.is_none()
+            && options.output_schema.is_none()
             && !(self.chat.busy && self.source.here().is_some())
     }
 
     fn detach_daemon_observer(&mut self) {
+        self.switch_read.cancel();
+        if self.chat.session.is_none()
+            && self.chat.prompt_retry.pending()
+            && self.chat.prompt_retry.owner().is_none()
+        {
+            // Capture the most recent explicit correction, including a model
+            // chosen after a rejection but before leaving this conversation.
+            self.chat.retry_settings = Some((
+                self.picker.initial.as_ref().map(|(alias, _)| alias.clone()),
+                self.shared.effort.get(),
+            ));
+        }
+        self.chat.prompt_retry.disconnected();
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         if let Some(observer) = self.turn.take() {
             observer.abort();
         }
         self.chat.remote = None;
-    }
-
-    /// The tail of a session's transcript, in the chat pane, as the window
-    /// would have shown it had it been here.
-    ///
-    /// The tail because that is where a conversation is picked up, and bounded
-    /// for the reason the scrollback is: the store holds all of it and the
-    /// Sessions tab reads it back.
-    fn recall_conversation(&mut self, session: u128, next_seq: Option<u64>) {
-        self.chat.extensions = Default::default();
-        self.chat.extension_prefix = None;
-        self.refresh_extension_ui();
-        const RECALLED: usize = 60;
-        self.chat.clear_log();
-        self.chat.scroll = 0;
-        let events = next_seq
-            .or_else(|| self.sessions.iter().find(|s| s.meta.id == session).map(|s| s.meta.next_seq))
-            .unwrap_or_default();
-        let from = events.saturating_sub(RECALLED as u64);
-        for entry in self.source.transcript(session, from, RECALLED, 4_000).unwrap_or_default() {
-            match entry.kind.as_str() {
-                "user" => self.chat.push("you", &entry.body),
-                "assistant" => self.chat.push("text", &entry.body),
-                // What it was doing, the same words as while it was running.
-                "tool-call" => {
-                    self.chat.push("tool", &format!("  · {}", rook_core::calls::within(&entry.doing, 72)))
-                }
-                "tool-result" => {
-                    let measured = entry
-                        .tool_measurement
-                        .map(|m| {
-                            format!(
-                                "saved {} · dispatch {} ms · timing #{}",
-                                if m.failed { "failure" } else { "completion" },
-                                m.duration_ms,
-                                m.timing_seq
-                            )
-                        })
-                        .unwrap_or_else(|| "saved status/duration unavailable".into());
-                    self.chat.push(
-                        "tool",
-                        &format!(
-                            "  · {} · saved result #{} · {measured}{}",
-                            entry.label,
-                            entry.seq,
-                            entry
-                                .tool_details
-                                .as_ref()
-                                .map(|d| format!(" · {}", d.text()))
-                                .unwrap_or_default()
-                        ),
-                    );
-                    self.chat
-                        .tool_results
-                        .insert(self.chat.log.len().saturating_sub(1), (session, entry.seq));
-                }
-                // What the session says happened to it, which is what somebody
-                // reopening one has come to find out.
-                "note" if rook_core::agent::note_is_for_a_person(&entry.label) => {
-                    self.chat.push("stat", &format!("  [{}] {}", entry.label, entry.body.trim()))
-                }
-                _ => {}
-            }
-        }
-        if self.chat.log.is_empty() {
-            self.chat.push("stat", "  (nothing said in this session yet)");
-        }
     }
 
     /// Through the stances in the order they are declared, so the key walks
@@ -4441,51 +4683,69 @@ impl App {
         self.chat.push("stat", &format!("  stance: {}", next.as_str()));
     }
 
-    /// Run the next turn on the endpoint under the cursor.
-    ///
-    /// Both halves, as every setting here has: this window's own, for the turns
-    /// it runs itself, and the daemon's, for the turns it runs. The name came
-    /// from the list the engine gave, so there is nothing to check that the
-    /// engine has not already checked.
-    fn run_on(&mut self, name: &str) {
-        self.run_on_with_effort(name, None);
+    fn accept_selection(&mut self, receipt: rook_core::model_selection::Receipt) {
+        if let Some(session) = self.chat.session {
+            self.picker.unconfirmed.remove(&session);
+        }
+        self.endpoint_note = format!(
+            "{}{} saved, revision {}; next turn",
+            receipt.model,
+            receipt.effort.map(|level| format!(" / {}", level.as_str())).unwrap_or_default(),
+            receipt.revision
+        );
+        self.invalidate_settings_read();
+        *self.shared.model.borrow_mut() = Some(receipt.model);
+        if let Some(effort) = receipt.effort {
+            self.shared.effort.set(effort);
+        }
+        self.chat.push("stat", &self.endpoint_note);
     }
 
     fn run_on_with_effort(&mut self, name: &str, effort: Option<rook_llm::Effort>) -> bool {
+        if self.saving_model() {
+            self.chat.push("stat", "Wait for the pending model selection.");
+            return false;
+        }
         if let Some(session) = self.chat.session {
-            let receipt = self.source.model_selection(session).and_then(|view| {
+            let revision = if self.overlay == Some(Overlay::Models) {
+                self.picker_revision(session)
+            } else {
+                self.source.model_selection(session).map(|view| view.revision)
+            };
+            let receipt = revision.and_then(|expected_revision| {
                 self.source.select_model(
                     session,
                     &rook_core::model_selection::Request {
                         effort,
                         id: rook_store::format_session_id(rook_store::new_session_id()),
-                        expected_revision: view.revision,
+                        expected_revision,
                         model: name.into(),
                     },
                 )
             });
             match receipt {
                 Ok(receipt) => {
-                    self.endpoint_note = format!(
-                        "{}{} saved, revision {}; next turn",
-                        receipt.model,
-                        receipt.effort.map(|level| format!(" / {}", level.as_str())).unwrap_or_default(),
-                        receipt.revision
-                    );
+                    self.accept_selection(receipt);
+                    return true;
                 }
                 Err(error) => {
+                    self.picker.unconfirmed.insert(session);
+                    self.picker.revision = None;
                     self.endpoint_note = error.to_string();
                     self.chat.push("err", &self.endpoint_note);
                     return false;
                 }
             }
         } else {
+            let previous = self.picker.initial.as_ref().and_then(|(_, level)| *level);
+            self.picker.initial = Some((name.to_owned(), effort.or(previous)));
             self.tell_the_daemon("model", name);
             if let Some(effort) = effort {
                 self.tell_the_daemon("effort", effort.as_str());
             }
             self.endpoint_note = format!("the next new session uses {name}");
         }
+        self.invalidate_settings_read();
         *self.shared.model.borrow_mut() = Some(name.to_string());
         if let Some(effort) = effort {
             self.shared.effort.set(effort);
@@ -4494,36 +4754,13 @@ impl App {
         true
     }
 
-    /// Put every endpoint back in the rotation and ask each one.
-    ///
-    /// Blocking, because it is a key somebody pressed and the answer is the
-    /// whole of what they pressed it for — a pane that redrew immediately and
-    /// filled in later would be a pane whose `r` looked like it did nothing.
-    fn ask_the_endpoints(&mut self) {
-        let Some(rook) = self.source.here().cloned() else {
-            // A window on a daemon would clear its own empty register and
-            // leave the agent's untouched, which is worse than not asking:
-            // the table would be true and the rotation unchanged.
-            self.endpoint_note = "`rook models --recheck` asks the daemon holding the store".into();
-            return;
-        };
-        let vault = rook_core::Vault::load().unwrap_or_else(|_| rook_core::Vault::empty());
-        let answers = self.runtime.block_on(rook_core::models::recheck(&rook.config, &vault));
-        let answering = answers.iter().filter(|a| a.answering()).count();
-        self.endpoint_note = format!("{answering} of {} answering", answers.len());
-        self.endpoint_says = answers.into_iter().map(|a| (a.name.clone(), a)).collect();
-    }
-
     fn cycle_effort(&mut self) {
-        use rook_llm::Effort::*;
-        let next = match self.shared.effort.get() {
-            Low => Medium,
-            Medium => High,
-            High => XHigh,
-            XHigh => Max,
-            Max => Low,
-        };
+        self.invalidate_settings_read();
+        let next = picker::cycle_level(self.shared.effort.get(), None).expect("all efforts are selectable");
         self.shared.effort.set(next);
+        if let Some((_, level)) = &mut self.picker.initial {
+            *level = Some(next);
+        }
         self.tell_the_daemon("effort", next.as_str());
         self.chat.push("stat", &format!("  effort requested: {}", next.as_str()));
     }
@@ -4574,7 +4811,12 @@ impl App {
         }
     }
 
+    fn unconfirmed_model(&self) -> bool {
+        self.chat.session.is_some_and(|id| self.picker.unconfirmed.contains(&id))
+    }
+
     fn follow_up_session(&self) -> Result<u128> {
+        anyhow::ensure!(!self.unconfirmed_model(), "Confirm the model with F10 before queuing a follow-up.");
         anyhow::ensure!(
             self.chat.asking.is_none(),
             "Answer the current question before queuing a follow-up."
@@ -4617,9 +4859,51 @@ impl App {
 
     fn send(&mut self) {
         let typed = self.chat.input.as_str().trim();
+        if self.switching()
+            && !matches!(
+                slash(typed).and_then(|s| s.split_whitespace().next()),
+                Some("session" | "new" | "quit" | "help" | "stop" | "retry-stop" | "discard-stop")
+            )
+        {
+            self.chat.push(
+                "stat",
+                "Opening session. Draft kept. Send again after switching or press Esc to cancel.",
+            );
+            return;
+        }
+        if self.chat.unsent.is_some() && (slash(typed).is_none() || rook_core::agent::carrying_on(typed)) {
+            self.chat.push("stat", "Resolve the previous unsent draft with /retry or /discard first.");
+            return;
+        }
+        if self.saving_model()
+            && !matches!(
+                slash(typed),
+                Some("retry-stop" | "discard-stop" | "stop" | "quit" | "help" | "model")
+            )
+        {
+            self.chat
+                .push("stat", "Model selection pending. Your draft is kept. Send again after confirmation.");
+            return;
+        }
+        if self.unconfirmed_model()
+            && (slash(typed).is_none()
+                || rook_core::agent::carrying_on(typed)
+                || typed.starts_with("/goal ")
+                || typed.starts_with("/followup ")
+                || (typed == "/retry" && self.chat.unsent.is_none()))
+        {
+            self.chat.push(
+                "stat",
+                "Model selection unconfirmed. Draft kept. Choose a model with F10 or /model before sending.",
+            );
+            return;
+        }
         if let Some(question) = crate::chat::side_question(typed) {
             if question.len() > rook_proto::aside::MAX_QUESTION_BYTES {
-                self.chat.push("err", "A side question needs 1..8192 bytes of text.");
+                self.chat.push("err", &format!(
+                    "Side question has {} UTF-8 bytes (limit {}). Shorten it or use /attach-context <path> in a new turn.",
+                    question.len(), rook_proto::aside::MAX_QUESTION_BYTES
+                ));
                 return;
             }
             self.send_aside(question.into());
@@ -4819,23 +5103,30 @@ impl App {
         let interjections = self.shared.interjections.clone();
         let session = self.chat.session;
         let yes = self.shared.yes;
+        let initial = self.picker.initial.clone();
 
         self.turn = Some(self.runtime.spawn(async move {
-            let session = match session {
-                Some(id) => id,
-                None => match rook.start_session("") {
-                    Ok(id) => {
+            let prepared = (|| {
+                let session = match session {
+                    Some(id) => id,
+                    None => {
+                        let id = start_local_chat(&rook, "", initial.as_ref())?;
                         let _ = to_loop.send(TurnEvent::Started(id));
                         id
                     }
-                    Err(e) => return fail(&to_loop, e.to_string()),
-                },
-            };
-
-            let resolved = rook.provider_for_turn(session, named.as_deref());
-            let provider = match resolved {
-                Ok(provider) => provider,
-                Err(e) => return fail(&to_loop, e.to_string()),
+                };
+                rook.provider_for_turn(session, named.as_deref()).map(|provider| (session, provider))
+            })();
+            let (session, provider) = match prepared {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = to_loop.send(TurnEvent::NotSubmitted {
+                        message: e.to_string(),
+                        prompt: if resume { "/continue".into() } else { prompt },
+                        attachments: output.attachments,
+                    });
+                    return;
+                }
             };
 
             let mut agent = AgentLoop::new(&rook, provider.into(), session);
@@ -5095,7 +5386,7 @@ impl App {
             Some(Overlay::Models) => (&mut self.endpoint_state, self.endpoints.len()),
             Some(Overlay::Skills) => (&mut self.skill_state, self.skills.len()),
             _ => {
-                self.transcript_scroll = self.transcript_scroll.saturating_add_signed(delta as i16 * 3);
+                self.transcript_scroll.shift(delta as i16 * 3);
                 return;
             }
         };
@@ -5104,12 +5395,32 @@ impl App {
         }
         let current = state.selected().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        let next = if self.overlay == Some(Overlay::Sessions) && !self.expanded_sessions {
+            let from = current as usize;
+            let visible = |&at: &usize| {
+                self.session_rows[at].depth == 0 || self.waiting.contains(self.sessions[at].meta.id)
+            };
+            if delta < 0 {
+                (0..from).rev().find(visible).unwrap_or(from)
+            } else {
+                (from + 1..len).find(visible).unwrap_or(from)
+            }
+        } else {
+            next
+        };
+        if state.selected() == Some(next) {
+            return;
+        }
         state.select(Some(next));
+        if self.overlay == Some(Overlay::Models) {
+            self.picker.navigated = true;
+            self.picker.page = 0;
+        }
         // What the selection is worth reading alongside, loaded with it: a
         // transcript, a skill's versions, a set's pages.
         match self.overlay {
             // A different call, read from the top of its own detail.
-            Some(Overlay::Calls) => self.transcript_scroll = 0,
+            Some(Overlay::Calls) => self.transcript_scroll = PanelScroll::default(),
             Some(Overlay::Sessions) => self.load_transcript(),
             Some(Overlay::Skills) => self.load_versions(),
             Some(Overlay::Docs) => self.load_doc_set(),
@@ -5155,7 +5466,8 @@ impl App {
             match overlay {
                 Overlay::Palette => self.draw_palette(f, area),
                 Overlay::Calls => self.draw_calls(f, area),
-                Overlay::Context => self.context.draw(f, area),
+                Overlay::Context => self.context.draw(f, area, self.connection_epoch, self.chat.session),
+                Overlay::Checklist => self.checklist.draw(f, area, self.connection_epoch, self.chat.session),
                 Overlay::Tasks => self.tasks.draw(f, area),
                 Overlay::History => self.history.draw(f, area),
                 Overlay::Mcp => self.mcp.draw(f, area),
@@ -5194,6 +5506,12 @@ impl App {
             f.set_cursor_position((area.x.saturating_add(1), area.y.saturating_add(1)));
         }
 
+        let requested = short_model(self.shared.model.borrow().as_deref().unwrap_or(&self.model));
+        let settings = format!(
+            "  {}/{} (requested)",
+            self.shared.policy.stance().as_str(),
+            self.shared.effort.get().as_str()
+        );
         let mut spans: Vec<Span> = vec![Span::raw(" ")];
         if let Some(overlay) = self.overlay {
             for (key, what) in overlay.keys() {
@@ -5208,32 +5526,38 @@ impl App {
             };
             spans.push(Span::styled(hint, Style::default().fg(Color::Yellow)));
         } else {
-            for (action, what) in [
+            let actions = [
                 (Action::Palette, "commands"),
                 (Action::Tasks, "tasks"),
+                (Action::Models, "models"),
                 (Action::Editor, "editor"),
                 (Action::Mouse, if self.mouse { "select" } else { "wheel" }),
                 (Action::Stop, "stop"),
-            ] {
-                spans.push(Span::styled(
+            ];
+            let hints = actions.map(|(action, what)| {
+                let key = Span::styled(
                     format!("{} ", keys::hint(&self.bindings, action)),
                     Style::default().fg(Color::Cyan),
-                ));
-                spans.push(Span::raw(format!("{what}  ")));
+                );
+                let label = Span::raw(format!("{what}  "));
+                (action, key, label)
+            });
+            // Keep the requested alias visible in an 80-column terminal.
+            let room = usize::from(footer.width)
+                .saturating_sub(4 + Span::raw(&requested[..]).width() + Span::raw(&settings[..]).width());
+            let full = hints.iter().map(|(_, key, label)| key.width() + label.width()).sum::<usize>() <= room;
+            for (action, key, label) in hints {
+                if full || matches!(action, Action::Models | Action::Stop | Action::Palette) {
+                    spans.push(key);
+                    if full || room >= 36 {
+                        spans.push(label);
+                    }
+                }
             }
         }
-        // What this window is talking to and under what rules — the two things
-        // a person glances down to check, and neither was on the screen.
         spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(short_model(&self.model), Style::default().fg(Color::LightBlue)));
-        spans.push(Span::styled(
-            format!(
-                "  {}/{} (requested)",
-                self.shared.policy.stance().as_str(),
-                self.shared.effort.get().as_str()
-            ),
-            Style::default().fg(Color::DarkGray),
-        ));
+        spans.push(Span::styled(requested, Style::default().fg(Color::LightBlue)));
+        spans.push(Span::styled(settings, Style::default().fg(Color::DarkGray)));
         let tail = format!(
             "  {}  {} {}",
             spent(self.chat.spent, self.chat.carried, self.context_window),
@@ -5360,6 +5684,7 @@ impl App {
             _ => 0,
         };
         let progress = match (self.chat.busy && self.chat.asking.is_none(), self.chat.since) {
+            _ if self.switching() => Some(" Opening session · Esc cancels ".into()),
             (true, Some(since)) => Some(format!(
                 " working… {}{}{} ",
                 crate::fmt::elapsed(since.elapsed()),
@@ -5448,61 +5773,19 @@ impl App {
             f.render_widget(Paragraph::new(widgets).block(bordered(" Extension reports ")), widget_area);
         }
 
-        let mut lines: Vec<Line> = Vec::new();
         let selected = self.chat.selected_tool().map(|(line, ..)| line);
-        let mut focus_at = None;
-        for (index, (kind, body)) in self.chat.log.iter().enumerate() {
-            if self.chat.focus_tool && selected == Some(index) {
-                focus_at = Some(lines.len());
-            }
-            let mut style = match *kind {
-                "you" => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                "tool" => Style::default().fg(Color::Magenta),
-                "agent" => Style::default().fg(Color::LightBlue),
-                "think" => Style::default().fg(THINKING).add_modifier(Modifier::ITALIC),
-                "stat" => Style::default().fg(Color::DarkGray),
-                "err" => Style::default().fg(Color::Red),
-                _ => Style::default(),
-            };
-            if selected == Some(index) {
-                style = style.bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD);
-            }
-            // A bar down the left of what somebody said, and of what went
-            // wrong. Colour alone told these apart, which is a difference a
-            // person has to remember rather than see — and on a screen of
-            // wrapped paragraphs the eye needs an edge to find where a message
-            // starts. The model's own words get none: they are the voice this
-            // pane is for, and a marker on everything marks nothing.
-            let gutter = match *kind {
-                "you" => Some(("▌ ", Style::default().fg(Color::Cyan))),
-                "err" => Some(("▌ ", Style::default().fg(Color::Red))),
-                "think" => Some(("┆ ", Style::default().fg(THINKING))),
-                _ => None,
-            };
-            // The model's own words are the only ones with Markdown in them:
-            // a tool line or a note is written here and says what it says.
-            match gutter {
-                // Wrapped here rather than by the paragraph, so the bar is on
-                // every row of the block and not only its first: a marker that
-                // stops after one line marks a line, and what is being marked
-                // is a message. These are the kinds with no Markdown in them,
-                // which is what makes wrapping them here safe.
-                Some((bar, bar_style)) => {
-                    let room = log.width.saturating_sub(2 + bar.chars().count() as u16) as usize;
-                    for line in wrapped(body, room.max(8)) {
-                        lines.push(Line::from(vec![Span::styled(bar, bar_style), Span::styled(line, style)]));
-                    }
-                }
-                None => match *kind {
-                    "text" => lines.extend(answer(body, style)),
-                    _ => lines.extend(
-                        body.split('\n').map(|line| Line::from(Span::styled(line.to_string(), style))),
-                    ),
-                },
-            }
-            lines.push(Line::from(""));
+        let width = log.width.saturating_sub(2);
+        let visible = usize::from(log.height.saturating_sub(2));
+        let overflow =
+            self.chat.layout.reflow(&self.chat.log, width, selected, visible, &mut self.chat.scroll);
+        if self.chat.focus_tool
+            && let Some(row) = selected.and_then(|i| self.chat.layout.start(i))
+        {
+            self.chat.scroll = overflow.saturating_sub(row);
         }
-        if lines.is_empty() {
+        self.chat.focus_tool = false;
+        let (mut lines, scroll) = self.chat.layout.viewport(overflow - self.chat.scroll, visible);
+        if self.chat.log.is_empty() {
             lines.push(Line::from(Span::styled(
                 format!(
                     "Ask it something. {} opens everything else.",
@@ -5511,51 +5794,7 @@ impl App {
                 Style::default().fg(Color::DarkGray),
             )));
         }
-
-        // Pinned to the bottom while streaming, because a reply that scrolls
-        // off the top as it arrives is unreadable — but only while the reader
-        // has not scrolled up. `scroll` counts lines back from the newest, so
-        // holding a position as the turn writes means growing it by what
-        // arrived; otherwise reading back during a long turn drifts to the
-        // bottom every few hundred milliseconds.
-        //
-        // Rows on the screen, not lines in the text. `scroll` moves a wrapped
-        // paragraph by rendered rows, and this counted the lines before they
-        // were wrapped — so a pane narrow enough to wrap scrolled short by
-        // exactly what the wrapping added, and that much of the newest output
-        // sat below the bottom edge, unreachable. Measured: six lines of a
-        // build log are sixteen rows at width sixty, so ten rows were hidden;
-        // at a hundred and twenty nothing wraps and the two agree, which is why
-        // this was invisible on a wide terminal. Reported as output that only
-        // turned up when the next thing was typed — which is the other half of
-        // the same arithmetic, the line count growing until the scroll it
-        // implied happened to reach far enough.
-        // Only explicit navigation moves the viewport. Count the prefix once
-        // from borrowed lines; completion never drags someone reading older text.
-        let focused_row = focus_at.map(|at| {
-            lines.iter().take(at).fold(0u16, |rows, line| {
-                rows.saturating_add(rendered_rows(
-                    &Paragraph::new(line.clone()).wrap(Wrap { trim: false }),
-                    log.width.saturating_sub(2),
-                ))
-            })
-        });
-        self.chat.focus_tool = false;
         let body = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let visible = log.height.saturating_sub(2);
-        let total = rendered_rows(&body, log.width.saturating_sub(2));
-        if self.chat.scroll > 0 {
-            self.chat.scroll = self.chat.scroll.saturating_add(total.saturating_sub(self.chat.drawn));
-        }
-        self.chat.drawn = total;
-        let overflow = total.saturating_sub(visible);
-        if let Some(row) = focused_row {
-            self.chat.scroll = overflow.saturating_sub(row.min(overflow));
-        }
-        // Not past the first line: scrolling into blank space above the
-        // conversation reads as the pane having lost it.
-        self.chat.scroll = self.chat.scroll.min(overflow);
-        let scroll = overflow.saturating_sub(self.chat.scroll);
 
         // Scrolled up, the pane looks exactly like a pane that has stopped
         // receiving: same border, same title, nothing moving. It says where it
@@ -5701,52 +5940,85 @@ impl App {
             Layout::horizontal([Constraint::Percentage(34), Constraint::Percentage(66)]).areas(area);
         let here = self.source.workspace().display().to_string();
 
-        let items: Vec<ListItem> = self
-            .sessions
-            .iter()
-            .zip(&self.session_rows)
-            .map(|(s, row)| {
-                ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(row.prefix.as_str(), Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            match s.meta.title.trim().is_empty() {
-                                true => "(untitled)".to_string(),
-                                false => s.meta.title.chars().take(40).collect::<String>(),
-                            },
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Line::from(Span::styled(
-                        format!(
-                            "{}  {} · {} events · {}",
-                            row.continuation,
-                            fmt::ago(s.meta.updated_at),
-                            s.meta.event_count,
-                            // The pane is a third of the width and only one of
-                            // these fits. Which project a session came from
-                            // tells two rows apart; which model ran it does not,
-                            // and it is the same one for all of them anyway.
-                            match s.meta.workspace == here {
-                                true => s.meta.model.clone(),
-                                false => elsewhere(&s.meta.workspace),
-                            },
-                        ),
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                ])
-            })
-            .collect();
+        let heading = self.waiting.title(self.expanded_sessions);
+        if !self.expanded_sessions {
+            let selected = self.session_state.selected();
+            let rows = compact_rows(&self.session_rows, selected, |i| {
+                self.waiting.contains(self.sessions[i].meta.id)
+            });
+            self.compact_state.select(rows.iter().position(|&(i, _)| Some(i) == selected));
+            let items = rows.iter().map(|&(i, children)| {
+                let meta = &self.sessions[i].meta;
+                let title = if meta.title.trim().is_empty() { "(untitled)" } else { meta.title.trim() };
+                let badge = if children > 0 {
+                    format!("+{children} ")
+                } else if self.session_rows[i].depth > 0 {
+                    "↳ ".into()
+                } else {
+                    String::new()
+                };
+                ListItem::new(Line::from(vec![
+                    self.waiting.badge(meta.id),
+                    Span::styled(badge, Style::default().fg(Color::Cyan)),
+                    Span::raw(title.lines().next().unwrap_or_default()),
+                ]))
+            });
+            f.render_stateful_widget(
+                List::new(items)
+                    .block(bordered(&heading))
+                    .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+                    .highlight_symbol("▌"),
+                left,
+                &mut self.compact_state,
+            );
+        } else {
+            let items: Vec<ListItem> = self
+                .sessions
+                .iter()
+                .zip(&self.session_rows)
+                .map(|(s, row)| {
+                    ListItem::new(vec![
+                        Line::from(vec![
+                            self.waiting.badge(s.meta.id),
+                            Span::styled(row.prefix.as_str(), Style::default().fg(Color::DarkGray)),
+                            Span::styled(
+                                match s.meta.title.trim().is_empty() {
+                                    true => "(untitled)".to_string(),
+                                    false => s.meta.title.chars().take(40).collect::<String>(),
+                                },
+                                Style::default().add_modifier(Modifier::BOLD),
+                            ),
+                        ]),
+                        Line::from(Span::styled(
+                            format!(
+                                "{}  {} · {} events · {}",
+                                row.continuation,
+                                fmt::ago(s.meta.updated_at),
+                                s.meta.event_count,
+                                // The pane is a third of the width and only one of
+                                // these fits. Which project a session came from
+                                // tells two rows apart; which model ran it does not,
+                                // and it is the same one for all of them anyway.
+                                match s.meta.workspace == here {
+                                    true => s.meta.model.clone(),
+                                    false => elsewhere(&s.meta.workspace),
+                                },
+                            ),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                    ])
+                })
+                .collect();
 
-        f.render_stateful_widget(
-            List::new(items)
-                .block(bordered(" sessions "))
-                .highlight_style(Style::default().bg(Color::Rgb(40, 44, 52)))
-                .highlight_symbol("▌"),
-            left,
-            &mut self.session_state,
-        );
-
+            f.render_stateful_widget(
+                List::new(items)
+                    .block(bordered(&heading))
+                    .highlight_style(Style::default().bg(Color::Rgb(40, 44, 52)))
+                    .highlight_symbol("▌"),
+                left,
+                &mut self.session_state,
+            );
+        }
         let mut lines: Vec<Line> = Vec::new();
         if let Some(selected) = &self.selected {
             if let Some(goal) = &selected.goal {
@@ -5804,13 +6076,8 @@ impl App {
             )));
         }
 
-        f.render_widget(
-            Paragraph::new(lines)
-                .block(bordered(" transcript "))
-                .wrap(Wrap { trim: false })
-                .scroll((self.transcript_scroll, 0)),
-            right,
-        );
+        let body = self.transcript_scroll.panel(lines, right);
+        f.render_widget(body.block(bordered(" transcript ")), right);
     }
 
     /// What each call was given and what came back.
@@ -5920,13 +6187,8 @@ impl App {
                 }
             }
         }
-        f.render_widget(
-            Paragraph::new(lines)
-                .block(bordered(" what it was given, what came back "))
-                .wrap(Wrap { trim: false })
-                .scroll((self.transcript_scroll, 0)),
-            detail,
-        );
+        let body = self.transcript_scroll.panel(lines, detail);
+        f.render_widget(body.block(bordered(" what it was given, what came back ")), detail);
     }
 
     fn draw_memory(&mut self, f: &mut Frame, area: Rect) {
@@ -6199,20 +6461,24 @@ impl App {
     /// when somebody asks for it, and until then the list says what the file
     /// says — which is the half that is true without asking anybody.
     fn draw_models(&mut self, f: &mut Frame, area: Rect) {
+        if self.picker.draw_draft(f, area) {
+            return;
+        }
         let running_on = self.shared.model.borrow().clone().unwrap_or_else(|| self.model.clone());
-        let title = match self.endpoint_note.is_empty() {
-            true => format!(" models ({}) ", self.endpoints.len()),
-            false => format!(" models ({}) — {} ", self.endpoints.len(), self.endpoint_note),
-        };
+        let area = self.draw_catalog(f, area);
+        let title = format!(
+            " models ({}) · effort {} · {} ",
+            self.endpoints.len(),
+            self.effort_label(),
+            self.endpoint_note
+        );
         if self.endpoints.is_empty() {
             f.render_widget(
                 Paragraph::new(vec![
                     Line::from(format!("running on {running_on}")),
                     Line::from(""),
-                    Line::from("no endpoints are named under `[models]` in config.toml, so there"),
-                    Line::from("is nothing here to switch between. One is a table with an address,"),
-                    Line::from("an api and the model to ask for; `rook config check` reads them"),
-                    Line::from("back and says which answer."),
+                    Line::from("No aliases listed. Press r to ask the configured endpoints."),
+                    Line::from("Use [models] in config.toml to configure an alias."),
                 ])
                 .style(Style::default().fg(Color::DarkGray))
                 .block(bordered(&title)),
@@ -6242,7 +6508,23 @@ impl App {
                         },
                     ),
                 ];
+                if let Some(said) = self.endpoint_says.get(name) {
+                    let rates = picker::picker_rates(said.input_usd_per_million, said.output_usd_per_million);
+                    if !rates.is_empty() {
+                        spans.push(Span::raw(format!("{rates}  ")));
+                    }
+                }
                 match self.endpoint_says.get(name) {
+                    Some(said) if said.offline && said.refused.is_none() => {
+                        let label = match said.cache_age_secs {
+                            None => "no cache".to_string(),
+                            Some(_) => {
+                                let status = if said.stale { "stale cache" } else { "cache" };
+                                format!("{status} · {} models", said.serving.len())
+                            }
+                        };
+                        spans.push(Span::styled(label, Style::default().fg(Color::Yellow)));
+                    }
                     Some(said) if said.answering() => spans.push(Span::styled(
                         format!("{:>6} ms   {}", said.took_ms, what_it_serves(said)),
                         Style::default().fg(Color::Green),
@@ -6609,20 +6891,9 @@ impl App {
                 wrapped(&plain, width).into_iter().map(Line::from).collect()
             })
             .collect();
-        self.transcript_scroll = self
-            .transcript_scroll
-            .min(text.len().saturating_sub(area.height.saturating_sub(2) as usize) as u16);
-        f.render_widget(
-            Paragraph::new(text)
-                .scroll((self.transcript_scroll, 0))
-                .block(bordered(" help · PgUp/PgDn scroll ")),
-            area,
-        );
+        let body = self.transcript_scroll.panel(text, area);
+        f.render_widget(body.block(bordered(" help · PgUp/PgDn scroll ")), area);
     }
-}
-
-fn fail(to_loop: &mpsc::UnboundedSender<TurnEvent>, message: String) {
-    let _ = to_loop.send(TurnEvent::Error(message));
 }
 
 /// How tall the approval panel has to be for what it is approving to be read.
@@ -6763,6 +7034,7 @@ fn slash(prompt: &str) -> Option<&str> {
 
 fn tui_commands_matching(typed: &str) -> Vec<&'static (&'static str, &'static str, &'static str)> {
     const TUI_ONLY: &[(&str, &str, &str)] = &[
+        ("checklist", "", "show the latest turn plan and remaining steps"),
         ("retry-stop", "", "resend an uncertain Stop with its original turn and ID"),
         ("discard-stop", "", "forget an uncertain Stop attempt"),
     ];
@@ -6816,6 +7088,68 @@ fn chat_layout(area: Rect, blocking: u16, typed: u16, pinned: u16) -> [Rect; 4] 
     .areas(area)
 }
 
+// A batch may reverse direction before the next draw. Cap each event
+// against the last measured page so overshoot cannot swallow the reversal.
+#[derive(Default)]
+struct PanelScroll {
+    row: usize,
+    last: Option<usize>,
+    layout: scrollback::LayoutCache,
+}
+
+impl PanelScroll {
+    fn shift(&mut self, by: i16) {
+        self.row = self.row.saturating_add_signed(isize::from(by)).min(self.last.unwrap_or(usize::MAX));
+    }
+
+    fn limit(&mut self, rows: usize) {
+        self.last = Some(rows);
+        self.row = self.row.min(rows);
+    }
+
+    fn panel(&mut self, lines: Vec<Line<'static>>, area: Rect) -> Paragraph<'static> {
+        let width = area.width.saturating_sub(2);
+        let height = usize::from(area.height.saturating_sub(2));
+        if width == 0 || height == 0 {
+            return Paragraph::default();
+        }
+        let rows = self.layout.panel(lines, width);
+        self.limit(rows.saturating_sub(height));
+        let (visible, skip) = self.layout.viewport(self.row, height);
+        Paragraph::new(visible).wrap(Wrap { trim: false }).scroll((skip, 0))
+    }
+}
+
+// A frame drains a bounded input batch. Apply each move against the
+// current wrapped height, including after End, a resize or a data refresh.
+#[derive(Default)]
+struct ParagraphScroll {
+    row: u16,
+    moves: Vec<i16>,
+}
+
+impl ParagraphScroll {
+    fn jump(&mut self, row: u16) {
+        self.moves.clear();
+        self.row = row;
+    }
+
+    fn offset(&mut self, body: &Paragraph, area: Rect) -> u16 {
+        if area.width <= 2 || area.height <= 2 {
+            self.moves.clear();
+            return 0;
+        }
+        if self.row != 0 || !self.moves.is_empty() {
+            let last = rendered_rows(body, area.width - 2).saturating_sub(area.height - 2);
+            self.row = self.row.min(last);
+            for by in self.moves.drain(..) {
+                self.row = self.row.saturating_add_signed(by).min(last);
+            }
+        }
+        self.row
+    }
+}
+
 fn rendered_rows(body: &Paragraph, width: u16) -> u16 {
     u16::try_from(body.line_count(width)).unwrap_or(u16::MAX)
 }
@@ -6846,6 +7180,63 @@ fn kind_style(kind: &str) -> Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "manual benchmark: cargo test long_chat_scroll_probe -- --ignored --nocapture"]
+    fn long_chat_scroll_probe() {
+        use crossterm::event::MouseEventKind;
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let home = tempfile::tempdir().unwrap();
+        let rook = rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path().join("store")).unwrap(),
+            rook_core::Config::default(),
+            rook_skills::Environment::bare("windows", "x86_64", "0.1.0"),
+            rook_skills::SkillIndex::default(),
+            home.path().into(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = super::App::new(crate::source::Source::Local(Arc::new(rook)), runtime, true);
+
+        let body = (0..12).map(|row| format!("{:05} {}", row, "x".repeat(79))).collect::<Vec<_>>().join("\n");
+        assert_eq!(body.len(), 12 * 85 + 11);
+        assert!(body.len() >= 1024, "body should be ~1KiB, got {} bytes", body.len());
+
+        for i in 0..512usize {
+            app.chat.log.push((if i % 2 == 0 { "think" } else { "text" }, body.clone()));
+        }
+        assert_eq!(app.chat.log.len(), 512);
+
+        let total_bytes = body.len() * app.chat.log.len();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+
+        let cold_start = Instant::now();
+        terminal.draw(|f| app.draw_chat(f, f.area())).unwrap();
+        let cold = cold_start.elapsed();
+        eprintln!(
+            "cold draw: {:?} ({} entries, {} body bytes each, {} total body bytes)",
+            cold,
+            app.chat.log.len(),
+            body.len(),
+            total_bytes
+        );
+
+        for redraw in 0..6 {
+            app.on_scroll(MouseEventKind::ScrollUp);
+            let start = Instant::now();
+            terminal.draw(|f| app.draw_chat(f, f.area())).unwrap();
+            eprintln!(
+                "redraw {} after ScrollUp: {:?} (scroll={})",
+                redraw + 1,
+                start.elapsed(),
+                app.chat.scroll
+            );
+        }
+
+        assert_eq!(app.chat.scroll, 18);
+    }
+
     #[test]
     fn startup_session_resolves_existing_history_and_workspace_scoped_last_without_creating_sessions() {
         use crate::source::Source;
@@ -7547,7 +7938,178 @@ and the next line"
         assert!(!text.contains("branch summary usage") && !text.contains("summary provider usage"));
     }
 
-    fn follow_up_window(limit: usize) -> (tempfile::TempDir, App, std::sync::Arc<rook_core::Rook>, u128) {
+    #[test]
+    fn withdrawn_message_appends_without_splitting_the_draft_and_undo_restores_the_cursor() {
+        let mut input = Typing::default();
+        input.set("текст🙂");
+        input.left();
+        let cursor = input.at;
+        input.append_withdrawn("next\r\nline");
+        assert_eq!(input.as_str(), "текст🙂\n\nnext\nline");
+        input.undo();
+        assert_eq!(input.as_str(), "текст🙂");
+        assert_eq!(input.at, cursor);
+        input.redo();
+        assert_eq!(input.as_str(), "текст🙂\n\nnext\nline");
+    }
+
+    #[test]
+    fn compact_session_list_keeps_families_and_the_selected_child() {
+        let rows: Vec<_> = [0, 1, 2, 1, 0, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(index, depth)| rook_core::session_list::Row {
+                index,
+                depth,
+                prefix: String::new(),
+                continuation: String::new(),
+            })
+            .collect();
+        assert_eq!(compact_rows(&rows, None, |_| false), vec![(0, 3), (4, 1)]);
+        assert_eq!(compact_rows(&rows, Some(2), |_| false), vec![(0, 2), (2, 0), (4, 1)]);
+        assert_eq!(
+            compact_rows(&rows, Some(2), |i| matches!(i, 2 | 3 | 5)),
+            vec![(0, 1), (2, 0), (3, 0), (4, 0), (5, 0)]
+        );
+    }
+
+    #[test]
+    fn history_overscroll_is_clamped_to_the_last_visible_page() {
+        let mut scroll = ParagraphScroll::default();
+        scroll.jump(u16::MAX);
+        let body = Paragraph::new("one\ntwo\nthree\nfour").wrap(Wrap { trim: false });
+        assert_eq!(scroll.offset(&body, Rect::new(0, 0, 12, 5)), 1);
+        assert_eq!(scroll.offset(&body, Rect::new(0, 0, 12, 9)), 0);
+    }
+
+    #[test]
+    fn model_shortcut_and_command_preserve_draft_and_settings() {
+        let (_home, mut app, _rook, _) = follow_up_window(4096);
+        let effort = app.shared.effort.get();
+        app.endpoints = vec!["other".into(), "preferred".into()];
+        *app.shared.model.borrow_mut() = Some("preferred".into());
+        app.chat.input.set("draft");
+        assert!(!app.expanded_sessions);
+        app.on_key(crossterm::event::KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE));
+        assert!(app.overlay == Some(Overlay::Models));
+        assert_eq!(app.endpoint_state.selected(), Some(1));
+        app.on_key(crossterm::event::KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert_ne!(app.picker.effort, Some(effort));
+        assert_eq!(app.shared.effort.get(), effort);
+        app.overlay = None;
+        app.command("model");
+        assert!(app.overlay == Some(Overlay::Models));
+        assert_eq!(app.chat.input.as_str(), "draft");
+        assert_eq!(app.shared.effort.get(), effort);
+    }
+
+    #[test]
+    fn drain_turn_events_bounds_batch_and_merges_all_chunks_in_order() {
+        let (_home, mut app, _, _) = follow_up_window(4096);
+        app.chat.clear_log();
+        app.chat.busy = true;
+
+        const TOTAL: usize = 1000;
+        let expected = |n: usize| -> String { (0..n).map(|i| format!("{i},")).collect::<String>() };
+
+        for index in 0..TOTAL {
+            app.to_loop.send(super::TurnEvent::Text(index.to_string() + ",")).unwrap();
+        }
+
+        // One drain must be bounded, and must merge into a single log entry.
+        app.drain_turn_events();
+        let merged = app.chat.log.last().unwrap().1.clone();
+        let mut seen = merged.matches(',').count();
+        assert!((1..=128).contains(&seen), "first drain handled {seen} chunks, expected 1..=128");
+        assert_eq!(merged, expected(seen), "first drain dropped or reordered chunks");
+
+        // A draft typed mid-stream must survive every subsequent drain.
+        app.chat.input.set("draft");
+
+        let mut iterations = 0usize;
+        while seen < TOTAL {
+            assert!(iterations < 1024, "drain stalled after {seen}/{TOTAL} chunks");
+            iterations += 1;
+
+            app.drain_turn_events();
+
+            let merged = app.chat.log.last().unwrap().1.clone();
+            let now = merged.matches(',').count();
+            assert!(now > seen, "drain made no progress at {seen}/{TOTAL}");
+            assert!(now <= TOTAL, "drain yielded {now} chunks, more than the {TOTAL} sent");
+            assert_eq!(merged, expected(now), "chunks dropped or reordered at {now}");
+            assert_eq!(app.chat.input.as_str(), "draft", "drain clobbered the input draft at {now}/{TOTAL}");
+            seen = now;
+        }
+
+        assert_eq!(seen, TOTAL, "not all chunks arrived");
+        assert_eq!(app.chat.log.last().unwrap().1, expected(TOTAL));
+        assert_eq!(app.chat.input.as_str(), "draft");
+    }
+
+    #[test]
+    fn wheel_bursts_drain_in_bounded_batches_without_losing_input() {
+        struct Wheel(usize);
+        impl crate::paste::Keys for Wheel {
+            fn now(&self) -> std::time::Instant {
+                static CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                *CLOCK.get_or_init(std::time::Instant::now)
+            }
+            fn next(&mut self, _: Duration) -> std::io::Result<Option<Event>> {
+                if self.0 == 0 {
+                    return Ok(None);
+                }
+                self.0 -= 1;
+                Ok(Some(Event::Mouse(event::MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                })))
+            }
+        }
+        let (_home, mut app, _rook, _) = follow_up_window(4096);
+        let mut input = Wheel(180);
+        app.drain_input(&mut input).unwrap();
+        assert_eq!((input.0, app.chat.scroll), (52, 384));
+        app.drain_input(&mut input).unwrap();
+        assert_eq!((input.0, app.chat.scroll), (0, 540));
+        app.on_action(Action::PageUp);
+        assert_eq!(app.chat.scroll, 550);
+        app.on_action(Action::PageDown);
+        assert_eq!(app.chat.scroll, 540);
+    }
+
+    #[test]
+    fn reversing_a_wheel_burst_moves_immediately_and_end_follows_streaming_output() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (_home, mut app, _rook, _) = follow_up_window(4096);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        app.chat.clear_log();
+        for i in 0..50 {
+            app.chat.push("stat", &format!("line {i}"));
+        }
+        terminal.draw(|f| app.draw_chat(f, f.area())).unwrap();
+        for _ in 0..180 {
+            app.on_scroll(MouseEventKind::ScrollUp);
+        }
+        app.on_scroll(MouseEventKind::ScrollDown);
+        terminal.draw(|f| app.draw_chat(f, f.area())).unwrap();
+        let after_reverse = app.chat.scroll;
+        app.on_action(Action::PageUp);
+        assert_eq!(app.chat.scroll, after_reverse + 3);
+        app.chat.push("stat", "new output");
+        terminal.draw(|f| app.draw_chat(f, f.area())).unwrap();
+        assert_eq!(app.chat.scroll, after_reverse + 5);
+        app.on_action(Action::End);
+        app.chat.push("stat", "more output");
+        terminal.draw(|f| app.draw_chat(f, f.area())).unwrap();
+        assert_eq!(app.chat.scroll, 0);
+    }
+
+    pub(super) fn follow_up_window(
+        limit: usize,
+    ) -> (tempfile::TempDir, App, std::sync::Arc<rook_core::Rook>, u128) {
         let home = tempfile::tempdir().unwrap();
         let mut config = rook_core::Config::default();
         config.work.max_message_bytes = limit;
@@ -7640,6 +8202,13 @@ and the next line"
     fn refused_followup_actions_keep_the_draft_options_and_question_editable() {
         let (_home, mut app, _rook, session) = follow_up_window(16);
         let key = crossterm::event::KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE);
+        app.picker.unconfirmed.insert(session);
+        app.chat.input.set("draft");
+        app.on_key(key);
+        assert_eq!(app.chat.input.as_str(), "draft");
+        assert!(app.chat.log.last().unwrap().1.contains("Confirm the model"));
+        app.picker.unconfirmed.remove(&session);
+        app.chat.input.take();
         let oversized = "🙂".repeat(5);
         assert!(oversized.len() > 16, "the message must exceed the byte limit");
         app.chat.input.set(&oversized);

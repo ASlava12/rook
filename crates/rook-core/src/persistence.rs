@@ -31,7 +31,10 @@ pub(crate) fn encode_with_limit(value: &impl serde::Serialize, limit: usize) -> 
     impl std::io::Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if bytes.len() > self.1.saturating_sub(self.0.len()) {
-                return Err(std::io::Error::other(format!("serialized state exceeds {} bytes", self.1)));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::FileTooLarge,
+                    format!("serialized state exceeds {} bytes", self.1),
+                ));
             }
             self.0.extend_from_slice(bytes);
             Ok(bytes.len())

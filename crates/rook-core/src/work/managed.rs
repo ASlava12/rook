@@ -87,6 +87,9 @@ pub struct Active {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved {
     pub run: Run,
+    // Only overflow from completed inbound replies uses a separate atomic KV value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_digest: Option<String>,
     pub card: Option<crate::evaluation::Scorecard>,
     pub active: Option<Active>,
     pub failed_since: Option<u64>,
@@ -126,8 +129,47 @@ fn ids(rook: &Rook) -> Result<Vec<String>> {
     Ok(crate::persistence::read_json(&rook.store, INDEX)?.unwrap_or_default())
 }
 
+pub(crate) const MAX_INBOUND_REPLY: usize = 8 * 1024 * 1024;
+
+fn reply_key(id: &str) -> String {
+    format!("work/inbound-reply/{id}")
+}
+
+pub(crate) fn header_bytes(rook: &Rook, id: &str) -> Result<Vec<u8>> {
+    rook.store
+        .kv_get_limited(&key(id)?, crate::persistence::MAX_JSON_BYTES)?
+        .ok_or_else(|| bad("no such work run"))
+}
+
+fn read_header(rook: &Rook, id: &str) -> Result<Saved> {
+    let saved: Saved = serde_json::from_slice(&header_bytes(rook, id)?)?;
+    if saved.run.id != id {
+        return Err(bad("work run id mismatch"));
+    }
+    Ok(saved)
+}
+
+pub(crate) fn read_reply(rook: &Rook, id: &str, digest: &str) -> Result<String> {
+    key(id)?;
+    let bytes = rook
+        .store
+        .kv_get_limited(&reply_key(id), MAX_INBOUND_REPLY)?
+        .ok_or_else(|| bad("missing work reply"))?;
+    if rook_store::ObjectId::of(&bytes).to_hex() != digest {
+        return Err(bad("work reply changed"));
+    }
+    String::from_utf8(bytes).map_err(|_| bad("invalid work reply"))
+}
+
+fn hydrate(rook: &Rook, mut saved: Saved) -> Result<Saved> {
+    if let Some(digest) = saved.reply_digest.take() {
+        saved.run.reply = read_reply(rook, &saved.run.id, &digest)?;
+    }
+    Ok(saved)
+}
+
 pub fn read(rook: &Rook, id: &str) -> Result<Saved> {
-    crate::persistence::read_json(&rook.store, &key(id)?)?.ok_or_else(|| bad("no such work run"))
+    hydrate(rook, read_header(rook, id)?)
 }
 
 pub fn list(rook: &Rook) -> Result<Vec<Run>> {
@@ -200,7 +242,34 @@ fn save(rook: &Rook, saved: &Saved) -> Result<()> {
             }
         })?;
     }
-    crate::persistence::save_json(&rook.store, &key(&saved.run.id)?, saved)
+    let run_key = key(&saved.run.id)?;
+    if saved.inbound.is_none() {
+        return crate::persistence::save_json(&rook.store, &run_key, saved);
+    }
+    let body_key = reply_key(&saved.run.id);
+    let reply = saved.run.reply.as_bytes();
+    if reply.len() > MAX_INBOUND_REPLY {
+        return Err(bad("inbound reply exceeds 8 MiB"));
+    }
+    // Preserve the legacy layout whenever the encoded record fits. Escaping
+    // and metadata make a threshold on the original UTF-8 length inaccurate.
+    match crate::persistence::encode(saved) {
+        Ok(bytes) => rook.store.kv_update(&[(&run_key, &bytes)], &[&body_key])?,
+        Err(CoreError::Json(error))
+            if saved.run.status == Status::Completed
+                && !reply.is_empty()
+                && error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) =>
+        {
+            let mut header = saved.clone();
+            header.run.reply = String::new();
+            header.reply_digest = Some(rook_store::ObjectId::of(reply).to_hex());
+            let bytes = crate::persistence::encode(&header)?;
+            rook.store.kv_update(&[(&run_key, &bytes), (&body_key, reply)], &[])?;
+        }
+        Err(error) => return Err(error),
+    }
+    rook.store.flush()?;
+    Ok(())
 }
 
 pub fn start(rook: &Rook, request: Start) -> Result<Run> {
@@ -321,6 +390,7 @@ fn start_inner(
         verification: String::new(),
     };
     let record = crate::persistence::encode(&Saved {
+        reply_digest: None,
         run: run.clone(),
         card,
         active: None,
@@ -642,14 +712,15 @@ fn apply_control(rook: &Rook, saved: &mut Saved, action: Action) -> Result<()> {
 
 pub fn forget(rook: &Rook, id: &str) -> Result<()> {
     let _lock = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let saved = read(rook, id)?;
+    // A missing or damaged reply must not prevent explicit cleanup.
+    let saved = read_header(rook, id)?;
     if !saved.run.status.terminal() || saved.active.is_some() {
         return Err(bad("only a completed or fully stopped cancelled run may be forgotten"));
     }
     let mut index = ids(rook)?;
     index.retain(|item| item != id);
     let index = crate::persistence::encode(&index)?;
-    rook.store.kv_update(&[(INDEX, &index)], &[&key(id)?])?;
+    rook.store.kv_update(&[(INDEX, &index)], &[&key(id)?, &reply_key(id)])?;
     rook.store.flush()?;
     Ok(())
 }
@@ -665,7 +736,10 @@ fn read_identity(rook: &Rook, identity: &RunIdentity) -> Result<Option<Saved>> {
     let Some(saved): Option<Saved> = crate::persistence::read_json(&rook.store, &key(&identity.id)?)? else {
         return Ok(None);
     };
-    Ok((saved.run.identity() == *identity).then_some(saved))
+    if saved.run.identity() != *identity {
+        return Ok(None);
+    }
+    hydrate(rook, saved).map(Some)
 }
 
 /// Accept exactly once and publish the transcript, goal and receipt in one

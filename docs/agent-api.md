@@ -118,6 +118,104 @@ The transport follows the MCP [HTTP transport](https://modelcontextprotocol.io/s
 and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 contracts for the capabilities it declares.
 
+## Follow one session over stdio
+
+An explicit continuation recovers the original admitted request and up to
+eight recent user corrections from the same chain, in chronological order.
+The reminder reserves 4096 bytes for correction text. If needed, it marks
+an excerpt and keeps both ends of a long update. The latest accepted
+updates also reach completion and goal checks. The reminder does not
+consume queued input or create additional user events. A fresh request
+starts a new chain. Ordinary conversation history still follows replay and
+compaction rules.
+
+Enable `turn_checklist = true` under `[agent]` in the operator config and
+run the task through rookd. When the plan tool is available, this option
+requires a checklist even for a short request. Within the turn budget, Rook
+prompts once for a missing list and once for remaining open items. A repeated
+gap leaves the turn incomplete. An explicit blocker can stop it immediately.
+A completed checklist records the model's assessment. Check the actual result
+before relying on it.
+
+Start a separate MCP server with the full
+session ID as an operator argument.
+
+```sh
+rook mcp serve --tasks 01ARZ3NDEKTSV4RRFFQ69G5FAV
+```
+
+This mode exposes just `task_progress`. It reads the latest execution of the
+named session from `GET /api/sessions/{id}/tasks`. It never follows delegated
+sessions. The MCP client cannot change sessions, mark steps done, read the
+transcript, or invoke workspace tools. Only give this server to clients
+allowed to see checklist text, including future tasks in that session.
+
+Call with `{}` for the checklist or `{"open_only":true}` for remaining work.
+Rows retain their one-based indices. Reuse the returned cursor and filter
+on the next call. An unchanged response has `unchanged: true` and no rows.
+A new turn, status, checklist revision or filter returns a fresh snapshot.
+A session with no execution reports `no_execution`. An empty list means no
+recorded steps. Check the execution status separately.
+
+The agent's native `plan` tool starts a checklist with `steps`. It reads
+the current revision and rows with `{}`. To update individual rows it sends
+a single atomic batch, for example
+`{"revision":1,"marks":[{"index":2,"done":true}]}`.
+To append steps it resends the existing list in order plus the new steps
+and the current revision. A stale revision or duplicate index rejects the
+whole batch. The next explicit `/continue` inherits the list. A new task
+starts without it. The session-wide `todo_tool` keeps its original interface.
+
+### Task Code Mode
+
+Add `--task-code` to the session command to enable `task_code`. The input
+is one `code` string in a restricted Rhai interpreter. It reads a single
+snapshot. For example, the following program returns open verification items.
+
+```rhai
+let i = 1;
+while i <= total() {
+    if !done(i) && contains(step(i), "verify") {
+        emit(step(i));
+    }
+    i += 1;
+}
+```
+
+Use `mark(2, true)` or `mark(2, false)` to stage a change. The tool returns
+`lines`, execution `status` and a `preview` with turn, revision and marks.
+All reads see the original snapshot. A failed program discards the preview.
+The program has no general tool dispatch, filesystem, network or module
+loader. Limits include 4096 UTF-8 bytes of source, 10,000 operations, 32
+variables, 12 expression levels, a 250 ms evaluation progress check and 32
+output strings totalling at most 4096 UTF-8 bytes.
+
+### Applying verified marks
+
+Enable `allow_task_edits = true` alongside `turn_checklist = true` in the
+daemon's operator configuration only when all clients of its local API may
+update checkmarks. This enables `POST /api/sessions/{id}/tasks`. Keep the
+daemon on a trusted local interface. The server checks the setting on each
+write. Removing it revokes subsequent edits.
+
+To expose writes through a session-scoped MCP server, add `--task-write`.
+It works independently of `--task-code`. The default observer remains
+read-only. A read-only sandbox or matching deny rule still blocks writes.
+
+```sh
+rook mcp serve --tasks 01ARZ3NDEKTSV4RRFFQ69G5FAV --task-code --task-write
+```
+
+Read the evidence before applying changes. Pass a nonempty `preview` as
+the arguments of `task_apply`. A client can also construct the same object
+from a `task_progress` snapshot. The daemon accepts a batch only for the
+matching turn and revision of an idle `incomplete` execution with no pending,
+background or uncertain operations. A change to the checklist advances
+its revision and leaves execution status unchanged. Repeating the current
+marks with the current revision returns that same revision. A stale
+revision is rejected even if the marks already match. Read progress after any unconfirmed
+write. Use `/continue` separately to resume the agent.
+
 ## Deployment and limits
 
 `rookd` defaults to loopback. Use an SSH tunnel or an authenticating HTTPS reverse

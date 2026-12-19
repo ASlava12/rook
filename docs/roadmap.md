@@ -1834,6 +1834,25 @@ recorded so the design question survives the session that raised it.
 
 ## Next
 
+**Conversation budget defaults.** Evaluate a configurable cost ceiling for
+new conversations, including auxiliary calls and retries. Keep token limits
+available when a provider omits prices or usage. Specify how to handle
+unknown prices before enforcing a monetary ceiling. OpenHands def03559
+separates conversation defaults from runtime configuration.
+
+**ACP model discovery.** If the client gains custom ACP launch commands,
+scope cached models by provider, normalized launch arguments and credential
+source. Test two distinct launchers sharing the same display name. OpenHands
+5d70063e includes these inputs in the discovery query key.
+
+**Phone controller inbox.** After [device pairing and scoped admission](research/phone-controller-20261219.md),
+keep a reply draft per host, session and request. Show the requester and the
+originating task before the owner responds. Recheck that the invitation is
+still open before committing a decision, including after a reconnect. Test a
+desktop reply arriving while the owner has the same request open on a phone.
+Pi b26feb74 keeps pending declines outside the visible list and rechecks the
+invitation after the undo window. No phone client ships in this iteration.
+
 **Directions retained from the November 12 upstream review.** These are not
 implemented by that cycle: explicit follow-ups to completed native delegates
 (Goose `71dd9a9`), fork-awareness context (OpenCode `e56eff2b`), and negotiated

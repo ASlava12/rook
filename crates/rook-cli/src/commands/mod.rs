@@ -3,6 +3,8 @@
 pub(crate) mod config;
 mod config_edit;
 pub(crate) mod daemon;
+pub(crate) mod devices;
+pub(crate) mod discovery;
 pub(crate) mod doctor;
 pub(crate) mod html_export;
 pub(crate) mod knowledge;

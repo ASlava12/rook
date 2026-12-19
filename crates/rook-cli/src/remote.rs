@@ -46,6 +46,9 @@ pub fn within_frame(value: &impl Serialize) -> bool {
 pub struct PromptRetry {
     frame: Option<ClientMessage>,
     in_flight: bool,
+    // The owner survives a disconnect, but proof that this socket saw the
+    // turn start does not. Keep session:null in the original retry frame.
+    owner: Option<String>,
     started_session: Option<String>,
 }
 
@@ -56,8 +59,11 @@ impl PromptRetry {
 
     pub fn remember(&mut self, frame: &ClientMessage) -> Result<()> {
         anyhow::ensure!(!self.pending(), "resolve the saved prompt first with /retry or /discard");
-        anyhow::ensure!(matches!(frame, ClientMessage::Prompt { .. }), "only prompts can be retried");
+        let ClientMessage::Prompt { session, .. } = frame else {
+            anyhow::bail!("only prompts can be retried");
+        };
         anyhow::ensure!(within_frame(frame), "prompt exceeds the 16 MiB socket frame limit");
+        self.owner = session.clone();
         self.frame = Some(frame.clone());
         self.in_flight = true;
         self.started_session = None;
@@ -77,16 +83,24 @@ impl PromptRetry {
         frame
     }
 
-    pub fn started(&mut self, session: &str) -> bool {
-        if self.in_flight
-            && let Some(ClientMessage::Prompt { session: intended, .. }) = &self.frame
-            && intended.as_deref().is_none_or(|id| id == session)
-        {
-            self.started_session = Some(session.to_owned());
-            true
-        } else {
-            false
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    pub fn bind_owner(&mut self, session: &str) -> bool {
+        if !self.in_flight || session.is_empty() || self.owner().is_some_and(|id| id != session) {
+            return false;
         }
+        self.owner.get_or_insert_with(|| session.to_owned());
+        true
+    }
+
+    pub fn started(&mut self, session: &str) -> bool {
+        if !self.bind_owner(session) {
+            return false;
+        }
+        self.started_session = Some(session.to_owned());
+        true
     }
 
     pub fn completed(&mut self, session: Option<&str>) {
@@ -118,7 +132,7 @@ impl PromptRetry {
             && !admission.session.is_empty()
             && matches!(&self.frame, Some(ClientMessage::Prompt { session, id: Some(id), .. })
                 if id == &admission.id && session.as_deref().is_none_or(|s| s == admission.session))
-            && self.started_session.as_deref().is_none_or(|s| s == admission.session)
+            && self.owner().is_none_or(|s| s == admission.session)
         {
             self.discard();
             true
@@ -134,6 +148,7 @@ impl PromptRetry {
 
     pub fn discard(&mut self) {
         self.frame = None;
+        self.owner = None;
         self.in_flight = false;
         self.started_session = None;
     }
@@ -485,6 +500,27 @@ mod audit_tests {
         saved.started("new-session");
         saved.completed(Some("new-session"));
         assert!(!saved.pending());
+    }
+
+    #[test]
+    fn new_prompt_keeps_its_owner_but_needs_fresh_evidence_after_reconnect() {
+        let mut saved = PromptRetry::default();
+        saved.remember(&prompt()).unwrap();
+        assert!(saved.started("original"));
+        saved.disconnected();
+        assert_eq!(saved.owner(), Some("original"));
+        assert!(matches!(saved.retry(), Some(ClientMessage::Prompt { session: None, .. })));
+        assert!(!saved.started("other"));
+        assert!(
+            !saved.saved(&rook_proto::PromptAdmission { session: "other".into(), id: "caller-one".into() })
+        );
+        saved.completed(Some("original"));
+        assert!(saved.pending());
+        saved.retry();
+        assert!(saved.started("original"));
+        saved.completed(Some("original"));
+        assert!(!saved.pending());
+        assert_eq!(saved.owner(), None);
     }
 
     #[test]

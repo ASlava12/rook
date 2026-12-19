@@ -25,7 +25,7 @@ fn protected(name: &str) -> bool {
     matches!(name, "ask" | "load_skill")
 }
 
-fn recovery(seq: u64) -> String {
+pub(crate) fn recovery(seq: u64) -> String {
     format!(r#"Use `{READ_RESULT}` with {{"result_id":{seq},"limit":{RECOVERY_PAGE_BYTES}}}."#)
 }
 
@@ -34,10 +34,27 @@ fn stub(name: &str, seq: u64) -> String {
 }
 
 fn envelope(name: &str, seq: u64, text: &str) -> String {
+    // The durable receipt carries the complete ACP snapshot. Only the delta
+    // needs to travel back to the model on both live requests and replay.
+    let text = if name == crate::agent::PLAN && text.starts_with("plan delta revision ") {
+        text.split_once("\nplan kept, ").map_or(text, |(delta, _)| delta)
+    } else {
+        text
+    };
     let mut value: Value =
         serde_json::from_str(&crate::sources::tool_result(name, text)).unwrap_or_else(|_| json!({}));
     value["result_id"] = json!(seq);
     value.to_string()
+}
+
+// A saved page is quoted inside the result envelope and quoted again
+// by prompted tools. Reserve space for the largest possible result ID.
+pub(crate) fn page_fits(name: &str, page: &str, tokens: usize) -> bool {
+    estimate_tokens(&Value::String(envelope(name, u64::MAX, page)).to_string()) <= tokens
+}
+
+fn is_page(name: &str) -> bool {
+    matches!(name, READ_RESULT | crate::agent::request_reader::TOOL)
 }
 
 #[derive(Default)]
@@ -142,7 +159,7 @@ pub(crate) fn render(rook: &Rook, event: &Event, body: &str, through: Option<u64
     }
     // Keep structured human answers whole: shortening their JSON would turn them
     // into ordinary data, losing the authority of the chosen answers.
-    if protected(name) || name == READ_RESULT {
+    if protected(name) || is_page(name) {
         return envelope(name, event.seq, body);
     }
     let hint = recovery(event.seq);
@@ -175,7 +192,13 @@ pub(crate) fn shorten_for_context(messages: &mut [Message], mut needed: usize) -
         let original = std::mem::take(&mut value["rook_source"]["content"]);
         let Some(text) = original.as_str() else { continue };
         let before = estimate_tokens(&message.content);
-        let mut limit = estimate_tokens(text).saturating_sub(needed);
+        // A partial JSON page can silently skip bytes if the model follows
+        // its surviving cursor. Replace it with a retrieval reference instead.
+        let mut limit = if value["rook_source"]["origin"].as_str().is_some_and(is_page) {
+            0
+        } else {
+            estimate_tokens(text).saturating_sub(needed)
+        };
         let hint = recovery(seq);
         loop {
             let mut kept = if limit == 0 {
@@ -422,13 +445,7 @@ pub(crate) fn read(
         let page = json!({"result_id": seq, "source": source, "offset": offset, "next_offset": (next < total).then_some(next),
             "total_bytes": total, "capture_complete": complete, "output_available": output.is_some(),
             "content": String::from_utf8_lossy(&bytes[..end])}).to_string();
-        // The saved-result envelope quotes the JSON page. Prompted tools quote
-        // it once more. Size the page before recording it so it can retain one
-        // contiguous byte range and a cursor into the original result.
-        if end <= 4
-            || estimate_tokens(&Value::String(envelope(READ_RESULT, u64::MAX, &page)).to_string())
-                <= page_tokens
-        {
+        if end <= 4 || page_fits(READ_RESULT, &page, page_tokens) {
             break page;
         }
         let half = (end / 2).max(4);
@@ -475,6 +492,25 @@ mod tests {
                 .contains(r#"`read_result` with {"result_id":3,"limit":1024}"#)
         );
         assert_eq!(messages[3].tool_call_id.as_deref(), Some("stored"));
+    }
+
+    #[test]
+    fn replay_keeps_pages_whole_or_returns_a_reference_under_pressure() {
+        let (_dir, mut rook, session) = fixture();
+        rook.config.agent.max_replayed_result_tokens = 1;
+        for name in [READ_RESULT, crate::agent::request_reader::TOOL] {
+            let body = json!({"content":"x".repeat(4096),"next":{"event":1,"offset":4096}}).to_string();
+            let id = rook.log(session, EventKind::ToolResult, name, &body).unwrap();
+            let event = rook.store.events(session, id, 1).unwrap().pop().unwrap();
+            let shown = render(&rook, &event, &body, None);
+            assert_eq!(shown, fresh(&event, &body));
+            let mut messages = [Message::tool_result("page", shown)];
+            assert!(shorten_for_context(&mut messages, 100));
+            let result: Value = serde_json::from_str(&messages[0].content).unwrap();
+            let content = result["rook_source"]["content"].as_str().unwrap();
+            assert!(content.contains(&recovery(id)) && !content.contains("next"));
+            assert_eq!(rook.store.get(&event.record.body).unwrap(), body.as_bytes());
+        }
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub(crate) enum Command {
         /// Model alias for this request only; defaults to agent.model.
         #[arg(long)]
         model: Option<String>,
+        /// Maximum output tokens per request, including reasoning. Limited by available context.
+        #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..))]
+        max_output_tokens: u32,
         /// Question (reads stdin when omitted).
         prompt: Vec<String>,
     },
@@ -67,6 +70,18 @@ pub(crate) enum Command {
     Init,
     /// Report what Rook detected about this machine and what it means for skills.
     Doctor,
+    /// Inspect or revoke local controller registrations.
+    #[command(subcommand)]
+    Devices(DevicesCmd),
+    /// Show configured Mainline bootstrap addresses offline. Never publishes a task.
+    Discovery {
+        /// Send one UDP ping per configured bootstrap host, exposing your IP to it.
+        #[arg(long)]
+        probe: bool,
+        /// Run a bounded Mainline find_node walk. Contacted peers see your IP.
+        #[arg(long, conflicts_with = "probe")]
+        lookup: bool,
+    },
     /// Inspect durable inbound delivery receipts; empty lists the newest page.
     Events {
         #[arg(default_value = "")]
@@ -475,6 +490,15 @@ pub(crate) enum McpCmd {
         /// is nobody at this end to ask.
         #[arg(long)]
         yes: bool,
+        /// Offer only task tools for this exact rookd session. Read-only by default.
+        #[arg(long, value_name = "SESSION", conflicts_with = "yes")]
+        tasks: Option<String>,
+        /// Allow bounded Rhai queries and mark previews on that session.
+        #[arg(long, requires = "tasks")]
+        task_code: bool,
+        /// Allow task_apply to change checkmarks on idle incomplete turns.
+        #[arg(long, requires = "tasks")]
+        task_write: bool,
     },
     /// Connect every configured server and report what it offers.
     Ls,
@@ -1055,4 +1079,87 @@ pub(crate) enum TaskCmd {
     Forget {
         id: String,
     },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DevicesCmd {
+    /// Show the local controller certificate fingerprint (Windows DPAPI).
+    #[cfg(windows)]
+    Identity {
+        /// Create the identity if absent. Never replaces an existing identity.
+        #[arg(long)]
+        init: bool,
+        /// Write only the public DER certificate to a new file.
+        #[arg(long)]
+        export_cert: Option<PathBuf>,
+    },
+    /// Accept a private invitation on the controlling computer.
+    #[cfg(windows)]
+    Join {
+        /// One-time pairing address printed by the host.
+        #[arg(long)]
+        connect: std::net::SocketAddr,
+    },
+    /// Publish an encrypted controller endpoint for one paired device.
+    #[cfg(windows)]
+    Publish {
+        /// Full controller registration ID from devices list.
+        #[arg(long)]
+        id: String,
+        /// Reachable controller IP:port (never the administrative HTTP address).
+        #[arg(long)]
+        address: std::net::SocketAddr,
+        /// Refresh every two minutes, retrying missing DHT tokens or acknowledgements after 5–60 seconds.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Use a paired host through its dedicated controller listener.
+    #[cfg(windows)]
+    Control {
+        /// Controller listener address, distinct from the pairing and HTTP ports.
+        #[arg(long, required_unless_present = "discover", conflicts_with = "discover")]
+        connect: Option<std::net::SocketAddr>,
+        /// Locate this paired host via the configured DHT.
+        #[arg(long)]
+        discover: bool,
+        /// Full host handle printed by join.
+        #[arg(long)]
+        host: String,
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+    /// Pair one controller interactively using its public DER certificate.
+    #[cfg(windows)]
+    Pair {
+        /// Approved inbound route.
+        #[arg(long)]
+        route: String,
+        /// Specific local IP:port, separate from the daemon. Port zero selects a free port.
+        #[arg(long)]
+        bind: std::net::SocketAddr,
+        /// Public certificate exported directly from the controller.
+        #[arg(long)]
+        phone_cert: PathBuf,
+    },
+    /// List registered controllers and their local routes.
+    List,
+    /// Revoke one registration by its complete ID.
+    Revoke { id: String },
+}
+
+#[cfg(windows)]
+#[derive(Subcommand)]
+pub(crate) enum DeviceAction {
+    /// Fetch the discovery reader key from this host over a direct connection.
+    Provision,
+    /// Verify the connection and registration.
+    Probe,
+    /// Send UTF-8 task text from stdin (up to 16384 bytes).
+    Submit,
+    /// Show progress for this registration.
+    Status { receipt: String },
+    /// Download the completed answer (up to 8 MiB).
+    Result { receipt: String },
+    /// Request cancellation of a task on this registration.
+    Cancel { receipt: String },
 }

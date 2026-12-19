@@ -443,3 +443,41 @@ async fn even_a_trusted_autonomous_handler_cannot_widen_the_workspace_read_only_
         "handler/event data must not widen read-only command policy"
     );
 }
+
+#[test]
+fn rerouted_workspace_rejects_stale_receipt_without_consuming_event() {
+    let mut f = Fixture::new();
+
+    let receipt = f.receive("one", b"{}").unwrap();
+    let id = receipt["id"].as_str().unwrap().to_string();
+
+    let moved = f.root.path().join("rerouted-alpha");
+    std::fs::create_dir(&moved).unwrap();
+    f.rook.config.inbound.routes.get_mut("alpha").unwrap().workspace = moved.display().to_string();
+
+    let detail = f.rook.event_request(Request::Inspect { id: id.clone() }).unwrap();
+    assert_eq!(detail["ingress"], "webhook");
+    assert!(detail["route_error"].as_str().unwrap().contains("workspace changed"));
+    assert!(f.rook.event_workspace(&id).is_err());
+    assert!(f.rook.launch_event(&id).is_err());
+    assert!(f.receive("one", b"{}").is_err());
+
+    assert!(managed::list(&f.rook).unwrap().is_empty());
+    assert_eq!(f.rook.pending_events().unwrap().len(), 1);
+}
+
+#[test]
+fn old_receipts_without_an_ingress_remain_readable_and_dispatchable() {
+    let f = Fixture::new();
+    let receipt = f.receive("legacy", b"{}").unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    let bytes = f.rook.store.kv_get("inbound/v1").unwrap().unwrap();
+    let mut book: Value = serde_json::from_slice(&bytes).unwrap();
+    book["receipts"][0].as_object_mut().unwrap().remove("ingress").unwrap();
+    f.rook.store.kv_set("inbound/v1", &serde_json::to_vec(&book).unwrap()).unwrap();
+    let detail = f.rook.event_request(Request::Inspect { id: id.into() }).unwrap();
+    assert!(detail["ingress"].is_null());
+    assert!(detail.get("route_error").is_none());
+    assert_eq!(f.receive("legacy", b"{}").unwrap()["duplicate"], true);
+    f.rook.launch_event(id).unwrap();
+}

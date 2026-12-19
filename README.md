@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.23.2](docs/releases/0.23.2.md) keeps leading thinking blocks out of reports saved with `--output`.
+[Rook 0.24.0](docs/releases/0.24.0.md) keeps track of long tasks, improves model selection and adds paired remote control.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
@@ -193,6 +193,9 @@ rook ask "What does git restore --staged do?"  # one response, no tools or sessi
 printf '%s\n' uptime | rook check-command --stance autonomous --json  # Evaluate a command against the local rules without executing it
 # With no prompt argument, ask reads up to 128 KiB from stdin.
 # Use --instruction for a system prompt or --json for {"answer": "..."}.
+# Use --max-output-tokens 8192 for a longer answer. The default is 4096 per call.
+# Each call fits the estimated remaining context, including MCP schemas and results.
+# Empty, unconfirmed or truncated answers fail without printing a partial answer.
 # JSON also includes usage.input and usage.output across all rounds, or null when unavailable.
 # For embedding, rook ask --mcp-stdio reads a {"prompt":"..."} line,
 # calls the parent MCP server over the same pipes (up to four tool calls)
@@ -223,8 +226,13 @@ The [standalone web workspace](web/README.md) updates independently of the Rust
 binaries. Node is needed only for its optional local host. For application and
 assistant integrations, see the scoped [agent HTTP API and MCP server](docs/agent-api.md).
 
-TUI data panels refresh in the background and retain their previous data when a
-read fails. See [panel refresh behavior and limits](docs/tui-panel-refresh.md).
+The TUI Sessions panel groups conversations by default. Press `x` to see
+the full tree. Children waiting for input stay visible in compact mode.
+Press `w` to highlight the next waiting session and Enter to open it.
+The list shows counts of approvals, questions and private inputs.
+
+TUI data panels refresh in the background. Live input counts clear on
+read failure. See [panel refresh behavior and limits](docs/tui-panel-refresh.md).
 
 The browser is a front end, not a viewer: the chat resumes any session, stops a
 turn, answers the agent's approvals and questions in place, and renders what
@@ -1178,6 +1186,12 @@ JSON `context_window` is the active or configured context, while
 `max_context_window` is the separately reported architectural maximum.
 For an LM Studio model key with several loaded instances, Rook uses their
 minimum once all report a context. An instance alias uses its own context.
+When LM Studio confirms a loaded window and reports reasoning options in the
+same response, Rook uses those options for the next request, even with disk
+caching disabled. A reload can change the available levels without changing
+the window size. Explicit reasoning settings in the model configuration
+take precedence. Tool and image support stay fixed for the provider lifetime.
+
 Rook reads the loaded window at the start of each LM Studio, Ollama or
 configured llama.cpp turn and before the next model request after tool execution,
 including the final response at the step limit. Later checks can tighten the
@@ -1691,6 +1705,14 @@ a look at what came back and an answer:
 rook session ls              # sub-tasks appear under ↳, linked to their parent
 rook session show <child>    # everything the sub-agent actually did
 ```
+
+For a per-request checklist, set `_meta.rook.turnChecklist` on
+`session/prompt` and enable `_meta.rook.toolPreviews` in the client
+capabilities. Successful `plan` reads and writes report the saved rows
+in `_meta.rook.checklist` and their revision in `_meta.rook.checklistRevision`.
+Compare revisions within the same task. Repeating a mark that already
+matches keeps the revision unchanged. The text preview may be shortened
+even when all 32 rows are present in the structured list.
 
 An ACP client can opt in to a shared task board for one prompt when
 `agentCapabilities._meta.rook.teamTasks` is true. Set
@@ -2351,6 +2373,20 @@ on the terminal settings.
 
 In `rook tui`, `/goal <text>` starts lasting work in the current session.
 Send corrections in the same chat; Ctrl-C pauses and `/continue` resumes.
+When a summary replaces part of an active turn, Rook restores the prompt
+and up to eight recent accepted corrections from the log. The corrections
+share a 4096-byte reminder and precede newer messages still in history.
+When an active or resumed task has more instructions than the reminder can hold,
+Rook offers the model `read_request`. It pages through the original text
+and accepted user corrections in order. Each page includes the arguments
+for the next one, including any explicit byte limit. Rook can return fewer
+bytes to fit the quoted JSON in context. Use the returned offset to avoid
+skipping text. Attachments, other tasks and tool outputs are excluded.
+At the start of an autonomous goal check, Rook also includes corrections
+accepted since the last summary in the reviewer's paging range. This
+works even if the task has never been compacted or resumed. Reading these
+instructions alone cannot establish that the work was done. The last saved tool result is available separately through
+`read_result`.
 For limits, restart recovery and session switching, see
 [Durable work](docs/durable-work.md) ([Русский](docs/ru/durable-work.md)).
 

@@ -85,7 +85,8 @@ impl AgentLoop<'_> {
                             }
                         }
                         Err(e) => {
-                            broke = Some(if nothing_yet && rook_llm::retry::names_the_context(&e) {
+                            broke = Some(if (self.options.output.is_some() && rook_llm::openai::unfinished_answer(&e).is_some())
+                                || (nothing_yet && rook_llm::retry::names_the_context(&e)) {
                                 CoreError::Llm(e)
                             } else {
                                 CoreError::Other(self.vault.redact(&e.to_string()))
@@ -114,6 +115,10 @@ impl AgentLoop<'_> {
             self.interjections.say(&text);
         }
         if let Some(e) = broke {
+            // The output retry must not replay the discarded attempt's reasoning.
+            if matches!(&e, CoreError::Llm(error) if rook_llm::openai::unfinished_answer(error).is_some()) {
+                return Err(e);
+            }
             if repeating.is_some() {
                 // Loop bytes must not re-seed a reopened or compacted session.
                 // Original bounded excerpts remain outside model replay,

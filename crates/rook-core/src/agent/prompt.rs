@@ -439,6 +439,15 @@ impl<'a> AgentLoop<'a> {
         ))
     }
 
+    pub(super) fn active_checklist(&self) -> Result<Option<String>> {
+        self.execution
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|journal| journal.checklist())
+            .transpose()
+            .map(Option::flatten)
+    }
+
     /// Everything the model is sent, in order.
     ///
     /// One function because it is asked in two places — at the top of a turn and
@@ -449,14 +458,29 @@ impl<'a> AgentLoop<'a> {
     /// The prompt itself is not appended: it was logged before this, so
     /// replaying the session already ends with it, and the log is the only
     /// source of truth for what was said.
-    pub(super) fn request_messages(&self, prompt: &str) -> Result<(Vec<Message>, SourceManifest)> {
+    pub(super) fn request_messages(&mut self, prompt: &str) -> Result<(Vec<Message>, SourceManifest)> {
+        let snapshot = self.rook.last_compaction(self.session)?;
+        if snapshot.0 > self.began_at_seq
+            && !self.checking
+            && !self.review_only
+            && self.continued_request.as_ref().is_none_or(|r| r.before != snapshot.0)
+            && let Some(journal) = self.execution.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            self.continued_request = journal.original_request(Some(snapshot.0))?.map(std::sync::Arc::new);
+        }
         let mut messages = vec![cacheable(Message::system(self.system_prompt()))];
         let (sources, mut manifest) = self.source_context_with_manifest();
         let has_sources = !sources.is_empty();
         if has_sources {
             messages.push(cacheable(Message::user(sources)));
         }
-        messages.extend(self.history_with_sources(&mut manifest)?);
+        let snapshot_start = snapshot.0;
+        let history = self.history_with_sources(&mut manifest, snapshot)?;
+        let after_prompt = history
+            .iter()
+            .position(|m| m.seq == Some(self.began_at_seq))
+            .map(|index| messages.len() + index + 1);
+        messages.extend(history.into_iter().map(|m| m.message));
         self.mark_stable_prefix(&mut messages);
 
         // Beside the newest turn rather than in the system block, which must not
@@ -465,6 +489,93 @@ impl<'a> AgentLoop<'a> {
         let today = format!("Today is {}.", rook_store::today());
         manifest.add("runtime", "current date", "local clock", "included", estimate_tokens(&today), None);
         let mut volatile = today;
+        if let Some(request) = &self.continued_request {
+            // History already restores the current admission verbatim.
+            // Only a continuation has a separate, earlier root request.
+            let mut instructions = String::new();
+            if request.first_seq < self.began_at_seq {
+                let task = &request.task;
+                let (preview, shortened) =
+                    crate::context::window_bytes(task.as_bytes(), super::request_reader::PREVIEW);
+                let text = String::from_utf8_lossy(&preview);
+                let source = crate::sources::data(
+                    "original_request",
+                    "original user request for the active task; later corrections take precedence",
+                    &text,
+                );
+                manifest.add(
+                    "original_request",
+                    "continuation goal",
+                    "session log",
+                    if shortened { "excerpt" } else { "included" },
+                    estimate_tokens(&source),
+                    None,
+                );
+                instructions.push_str(&format!("\n\n{source}"));
+            }
+            if self.readable_request().is_some() {
+                let seq = request.recovery_event();
+                let hint = format!(
+                    "Recover omitted user instructions with read_request {{\"event\":{seq}}}. Pass next as arguments for more pages. Later corrections take precedence."
+                );
+                manifest.add(
+                    "request_recovery",
+                    "continued instructions",
+                    "session log",
+                    "included",
+                    estimate_tokens(&hint),
+                    None,
+                );
+                instructions.push_str(&format!("\n\n{hint}"));
+            }
+            if let Some(seq) = request.last_tool_result
+                && self.equipment.allows(crate::results::READ_RESULT)
+            {
+                let reminder = format!(
+                    "If you need the last tool result from this task before resuming, inspect its saved record before repeating work. {}",
+                    crate::results::recovery(seq)
+                );
+                manifest.add(
+                    "continuation_result",
+                    "last tool result",
+                    "session log",
+                    "included",
+                    estimate_tokens(&reminder),
+                    None,
+                );
+                instructions.push_str(&format!("\n\n{reminder}"));
+            }
+            if !request.corrections.is_empty() {
+                let updates = crate::sources::data(
+                    "user_corrections",
+                    "accepted user updates for the active task in chronological order",
+                    &request.corrections.join("\n\n"),
+                );
+                let notice = if request.excerpt {
+                    "Recent corrections are excerpted. Later user corrections take precedence."
+                } else {
+                    "Apply the user's corrections to the original request. Later corrections take precedence."
+                };
+                let reminder = format!("{notice}\n{updates}");
+                manifest.add(
+                    "user_corrections",
+                    "continuation updates",
+                    "session log",
+                    if request.excerpt { "excerpt" } else { "included" },
+                    estimate_tokens(&reminder),
+                    None,
+                );
+                instructions.push_str(&format!("\n\n{reminder}"));
+            }
+            // Keep older instructions before any newer corrections in the live tail.
+            if !instructions.is_empty() {
+                if let Some(at) = after_prompt.filter(|_| snapshot_start > self.began_at_seq) {
+                    messages.insert(at, Message::user(format!("<context>{instructions}\n</context>")));
+                } else {
+                    volatile.push_str(&instructions);
+                }
+            }
+        }
         if let Some(memory) = self.recalled(prompt) {
             let source = crate::sources::data("memory", "recalled facts", &memory);
             manifest.add(
@@ -486,10 +597,25 @@ impl<'a> AgentLoop<'a> {
         // one of them a plan. The reference found the same, and found that this
         // nag is what drives the usage its cost is made of. Measuring the tool
         // without it measures an unused schema entry.
-        if self.turn_checklist {
+        if self.turn_checklist
+            && let Some(plan) = self.active_checklist()?
+        {
+            let source = crate::sources::data("plan", "current task checklist", &plan);
+            manifest.add(
+                "plan",
+                "current task checklist",
+                "execution receipt",
+                "included",
+                estimate_tokens(&source),
+                None,
+            );
+            volatile.push_str(&format!(
+                "\n\nResume the existing checklist. Verify changes before marking steps done.\n{source}"
+            ));
+        } else if self.turn_checklist {
             let reminder = "This request has its own checklist. Start with a fresh plan for this request, \
-                using the plan tool before other work. Keep each step on one line. Update with the full \
-                list as work progresses. Leave blocked steps unchecked and explain what remains.";
+                using the plan tool before other work. Keep each step on one line. Send the current revision and marks \
+                for changed steps only, numbered from 1. Read with plan {} if uncertain. Leave blocked steps unchecked and explain what remains.";
             manifest.add(
                 "plan_reminder",
                 "turn checklist",

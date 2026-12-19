@@ -1,7 +1,7 @@
 //! Generation uses a fresh, credential-matched snapshot of catalog facts.
 //!
-//! Freeze capabilities for the provider lifetime to keep the prompt and tool
-//! schemas consistent. Native local context allocations can change during a turn.
+//! Freeze prompt and tool capabilities for the provider lifetime. Local
+//! allocations and reasoning controls can change when a model is reloaded.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -87,7 +87,7 @@ impl Snapshot {
         Box::new(Observed {
             inner,
             observed,
-            live_window: Mutex::new(cached_window),
+            live: Mutex::new(LiveState { window: cached_window, ..Default::default() }),
             settings: self.settings,
             directory: self.directory.clone(),
             scope,
@@ -99,10 +99,44 @@ impl Snapshot {
     }
 }
 
+#[derive(Default)]
+struct LiveState {
+    window: Option<LoadedWindow>,
+    reasoning: Option<bool>,
+    levels: Option<Vec<Effort>>,
+}
+
+impl LiveState {
+    fn retain(&mut self, candidate: Option<LoadedWindow>, facts: Option<&ModelCapabilities>) -> bool {
+        let next = LoadedWindow::latest(self.window, candidate);
+        if next != self.window {
+            *self = Self { window: next, ..Default::default() };
+        }
+        // A cache read can publish the same probe before its listing arrives.
+        if candidate == next
+            && candidate.is_some()
+            && let Some(facts) = facts
+        {
+            self.reasoning = facts.reasoning;
+            self.levels = facts.effort_levels.clone();
+        }
+        self.window.is_some()
+    }
+
+    fn apply(&self, facts: &mut ModelCapabilities) {
+        if let Some(reasoning) = self.reasoning {
+            facts.reasoning = Some(reasoning);
+        }
+        if let Some(levels) = &self.levels {
+            facts.effort_levels = Some(levels.clone());
+        }
+    }
+}
+
 struct Observed {
     inner: Box<dyn Provider>,
     observed: Option<ModelInfo>,
-    live_window: Mutex<Option<LoadedWindow>>,
+    live: Mutex<LiveState>,
     settings: Settings,
     directory: PathBuf,
     scope: String,
@@ -174,9 +208,7 @@ impl Observed {
     }
 
     fn retain_loaded_window(&self, candidate: Option<LoadedWindow>) -> bool {
-        let mut live = self.live_window.lock().unwrap_or_else(|error| error.into_inner());
-        *live = LoadedWindow::latest(*live, candidate);
-        live.is_some()
+        self.live.lock().unwrap_or_else(|error| error.into_inner()).retain(candidate, None)
     }
 
     fn record_models(&self, models: &[ModelInfo], live_probe: Option<LiveProbe<'_>>, observed_at: u64) {
@@ -201,13 +233,24 @@ impl Observed {
             None
         };
         let candidate = LoadedWindow::latest(received, retained);
-        if candidate.is_some() {
-            self.retain_loaded_window(candidate);
+        if let Some(window) = candidate {
+            let facts = models
+                .iter()
+                .find(|model| {
+                    Some(window) == received
+                        && self.metadata_api.matches_model(self.id(), &model.id, &self.model)
+                        && confirmed_window(model) == Some(window.tokens)
+                })
+                .map(|model| &model.capabilities);
+            self.live.lock().unwrap_or_else(|error| error.into_inner()).retain(candidate, facts);
         }
     }
 
     fn capabilities(&self) -> ModelCapabilities {
         let mut facts = self.observed.as_ref().map(|model| model.capabilities.clone()).unwrap_or_default();
+        if self.live_context_window() {
+            self.live.lock().unwrap_or_else(|error| error.into_inner()).apply(&mut facts);
+        }
         if let Some(overrides) = &self.reasoning_override {
             overrides.apply(&mut facts);
         }
@@ -224,7 +267,10 @@ impl Observed {
     }
 
     fn selected_effort(&self, requested: Effort) -> Option<Effort> {
-        let facts = self.capabilities();
+        self.select_from(requested, &self.capabilities())
+    }
+
+    fn select_from(&self, requested: Effort, facts: &ModelCapabilities) -> Option<Effort> {
         if facts.reasoning == Some(false) {
             return None;
         }
@@ -271,7 +317,7 @@ impl Observed {
             request.messages =
                 rook_llm::Request::new(rook_llm::prompted::history(&request.messages)).messages;
         }
-        request.effort = request.effort.and_then(|level| self.selected_effort(level));
+        request.effort = request.effort.and_then(|level| self.select_from(level, &facts));
         if request.effort.is_some()
             && let Some(overrides) = &self.reasoning_override
             && overrides.control == Some(rook_llm::reasoning::Control::GoogleBudget)
@@ -309,7 +355,7 @@ impl Provider for Observed {
     fn known_context_window(&self) -> Option<usize> {
         let configured = self.inner.known_context_window();
         if self.live_context_window() {
-            let window = self.live_window.lock().unwrap_or_else(|error| error.into_inner());
+            let window = self.live.lock().unwrap_or_else(|error| error.into_inner()).window;
             configured.into_iter().chain(window.map(|window| window.tokens)).min()
         } else {
             configured.or_else(|| self.observed.as_ref()?.context_window.filter(|window| *window > 0))
@@ -510,7 +556,7 @@ mod tests {
                 max_context_window: None,
                 max_output_tokens: None,
                 quantization: None,
-                capabilities: Default::default(),
+                capabilities: ModelCapabilities { reasoning: Some(window != 8192), ..Default::default() },
             }])
         }
     }
@@ -600,7 +646,7 @@ metadata_api = 'lmstudio'
                 Arc::new(Observed {
                     inner: Box::new(Local(probes.clone())),
                     observed: None,
-                    live_window: Mutex::new(None),
+                    live: Mutex::default(),
                     settings: Settings { cache_enabled, ..Settings::default() },
                     directory: dir.path().into(),
                     scope: "same-route".into(),
@@ -638,6 +684,8 @@ metadata_api = 'lmstudio'
                     "stale probe; cache enabled = {cache_enabled}, writer busy = {busy}"
                 );
                 assert_eq!(first.known_context_window(), Some(8192));
+                assert_eq!(second.capabilities().reasoning, Some(false));
+                assert_ne!(first.capabilities().reasoning, Some(true));
                 for (provider, catalog) in [(missing, "missing model"), (unavailable, "unavailable")] {
                     assert_eq!(
                         provider.discover_context_window(CatalogLimits::default()).await.unwrap(),

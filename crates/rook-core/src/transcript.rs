@@ -277,6 +277,40 @@ fn event(rook: &Rook, session: u128, seq: u64) -> Result<Event> {
 
 /// Encoded attachments and provider companions are not searchable raw text.
 /// Their fixed format bounds are checked before any whole-record decode.
+fn summary_heading(record: &serde_json::Value) -> Option<String> {
+    let through = record.get("through_seq")?.as_u64()?;
+    let kind = match record.get("summarized").and_then(|v| v.as_bool()) {
+        Some(true) => "Model summary",
+        Some(false) => "Fallback summary",
+        None => "Saved summary",
+    };
+    let mut heading = format!("{kind} through event #{through}");
+    if let Some(count) = record.get("dropped_events").and_then(|v| v.as_u64()) {
+        heading.push_str(&format!(" ({count} events)"));
+    }
+    Some(heading)
+}
+
+fn entry_display(rook: &Rook, event: &Event) -> Result<Option<Vec<u8>>> {
+    // Use the same display bytes for searching, paging and quoting. Oversized
+    // or unfamiliar records remain accessible through the raw paged reader.
+    if event.record.kind == EventKind::Compaction {
+        const MAX_RECORD: u64 = 2 * 1024 * 1024;
+        if let Some(meta) = rook.store.stat_object(&event.record.body)?
+            && meta.size_raw <= MAX_RECORD
+            && let Ok(record) = serde_json::from_slice(&rook.store.get(&event.record.body)?)
+            && Rook::valid_compaction(event.seq, &record).is_some()
+            && let Some(heading) = summary_heading(&record)
+            && let Some(text) = rook.render_compaction(&record)
+        {
+            return Ok(Some(format!("{heading}\n\n{text}").into_bytes()));
+        }
+    }
+    display(rook, event)
+}
+
+// The bulk transcript and saved-answer reader use the original compaction
+// JSON, including through_seq and the separately stored file activity.
 fn display(rook: &Rook, event: &Event) -> Result<Option<Vec<u8>>> {
     if event.record.kind == EventKind::Note {
         if event.record.label == crate::branches::SUMMARY_LABEL {
@@ -501,7 +535,7 @@ impl Rook {
     }
     fn entry_page(&self, session: u128, seq: u64, offset: u64, limit: usize) -> Result<EntryPage> {
         let event = event(self, session, seq)?;
-        let formatted = display(self, &event)?;
+        let formatted = entry_display(self, &event)?;
         let total = match &formatted {
             Some(text) => text.len() as u64,
             None => self.store.stat_object(&event.record.body)?.map(|m| m.size_raw).unwrap_or(0),
@@ -602,7 +636,7 @@ impl Rook {
                 continue;
             }
             let offset = if event.seq == cursor.seq { cursor.offset } else { 0 };
-            let formatted = display(self, &event)?;
+            let formatted = entry_display(self, &event)?;
             let total = match &formatted {
                 Some(text) => text.len() as u64,
                 None => self.store.stat_object(&event.record.body)?.map(|m| m.size_raw).unwrap_or(0),

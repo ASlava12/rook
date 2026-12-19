@@ -231,6 +231,47 @@ impl Editor {
         Ok(child)
     }
 
+    /// Prepare a model alias without copying the original model's credentials,
+    /// context overrides, price schedule, fallback priority or phase routing.
+    pub fn add_advertised(
+        &mut self,
+        source: &str,
+        endpoint: &str,
+        id: &str,
+        alias: &str,
+    ) -> Result<(), String> {
+        let config = self.config().map_err(|_| "invalid configuration")?;
+        if endpoint.is_empty()
+            || !config.endpoints.contains_key(endpoint)
+            || config.models.get(source).is_none_or(|m| m.endpoint.trim() != endpoint)
+        {
+            return Err("The named endpoint changed or is unavailable. Refresh the catalog.".into());
+        }
+        if id.is_empty()
+            || id.len() > 256
+            || id.chars().any(|ch| {
+                ch.is_whitespace()
+                    || ch.is_control()
+                    || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' |
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("Invalid model ID. Check the provider catalog.".into());
+        }
+        if alias.is_empty()
+            || alias.len() > 64
+            || !alias.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err("Use 1–64 letters (ASCII), digits, underscores or hyphens for the alias.".into());
+        }
+        let mut path = self.add(&["models".into()], alias)?;
+        path.push("endpoint".into());
+        self.set(&path, endpoint)?;
+        path.pop();
+        path.push("model".into());
+        self.set(&path, id)
+    }
+
     /// Validate and atomically replace only the file this draft was based on.
     pub fn save(&mut self) -> Result<(), String> {
         let text = self.doc.to_string();
@@ -244,6 +285,26 @@ impl Editor {
         }
         if !self.dirty() {
             return Ok(());
+        }
+        // A removed alias can silently become a provider/model shorthand,
+        // especially when deleting the last configured model. Compare with
+        // the saved document, so drafts can replace references in any order.
+        if let Some(original) = &self.original {
+            let previous: toml::Value = toml::from_str(original).map_err(|e| e.message().to_owned())?;
+            if let Some(models) = previous.get("models").and_then(toml::Value::as_table) {
+                for (field, selection) in [
+                    ("model", &config.agent.model),
+                    ("compaction_model", &config.agent.compaction_model),
+                    ("errand_model", &config.agent.errand_model),
+                ] {
+                    let alias = selection.trim();
+                    if !alias.is_empty() && models.contains_key(alias) && !config.models.contains_key(alias) {
+                        return Err(format!(
+                            "agent.{field} still selects removed model {alias:?}. Choose another model or restore the alias before saving."
+                        ));
+                    }
+                }
+            }
         }
         let _lock = lock(&self.path)?;
         if read(&self.path)? != self.original {
@@ -675,6 +736,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(editor.file_path()).unwrap(), "# changed elsewhere\n");
     }
     #[test]
+    fn save_rejects_removing_model_alias_still_referenced_by_agent() {
+        let original = r#"[agent]
+    model = 'a.b'
+
+    [models.'a.b']
+    api = 'openai'
+    url = 'http://localhost:8080/v1'
+    model = 'example'
+
+    [models.backup]
+    api = 'openai'
+    url = 'http://localhost:8080/v1'
+    model = 'example'
+    "#;
+        let (_dir, mut editor) = open(original);
+
+        editor.remove(&path(&["models", "a.b"])).unwrap();
+        assert!(editor.dirty());
+        assert!(editor.save().is_err(), "dangling agent.model must block save");
+        assert!(editor.dirty());
+        assert_eq!(std::fs::read_to_string(editor.file_path()).unwrap(), original);
+
+        editor.set(&path(&["agent", "model"]), "backup").unwrap();
+        editor.save().unwrap();
+        assert!(!editor.dirty());
+
+        let saved = Config::load_from(editor.file_path().into()).unwrap();
+        assert_eq!(saved.agent.model, "backup");
+        assert!(!saved.models.contains_key("a.b"));
+    }
+
+    #[test]
+    fn deleting_last_alias_does_not_redirect_auxiliary_calls_to_shorthand() {
+        for field in ["compaction_model", "errand_model"] {
+            let original = format!(
+                "[agent]\n{field}='ollama/demo'\n[models.'ollama/demo']\napi='openai'\nurl='http://localhost:8080/v1'\nmodel='example'\n"
+            );
+            let (_dir, mut editor) = open(&original);
+            editor.remove(&path(&["models", "ollama/demo"])).unwrap();
+            assert!(editor.save().unwrap_err().contains(field));
+            assert_eq!(std::fs::read_to_string(editor.file_path()).unwrap(), original);
+            editor.remove(&path(&["agent", field])).unwrap();
+            editor.save().unwrap();
+        }
+    }
+
+    #[test]
     fn invalid_model_drafts_are_repairable_and_never_replace_the_saved_file() {
         let original = "# keep this file until the whole draft is valid\n";
         let (_dir, mut editor) = open(original);
@@ -697,6 +805,46 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(editor.file_path()).unwrap(), saved);
     }
+    const MODEL_FILE: &str = "# preserved\n[endpoints.lab]\napi='openai'\nurl='http://127.0.0.1:8080/v1'\nkey='env:LAB_KEY'\n[models.start]\nendpoint='lab'\nmodel='original'\ncontext_window=8192\npriority=1\n";
+
+    #[test]
+    fn discovery_only_adds_a_confirmed_model_and_endpoint_reference() {
+        let (_dir, mut editor) = open(MODEL_FILE);
+        let id = "vendor/next:4b";
+        editor.add_advertised("start", "lab", id, "next").unwrap();
+        assert_eq!(std::fs::read_to_string(editor.file_path()).unwrap(), MODEL_FILE);
+        editor.save().unwrap();
+        let text = std::fs::read_to_string(editor.file_path()).unwrap();
+        assert!(text.contains("# preserved"));
+        assert_eq!(text.matches("LAB_KEY").count(), 1);
+        let saved: Config = toml::from_str(&text).unwrap();
+        let model = &saved.models["next"];
+        assert_eq!(model.endpoint, "lab");
+        assert_eq!(model.model, id);
+        assert!(model.key.is_empty() && model.priority.is_none() && model.context_window.is_none());
+        assert_eq!(saved.models["start"].model, "original");
+    }
+
+    #[test]
+    fn advertised_model_cannot_overwrite_an_alias_or_external_edit() {
+        let (_dir, mut editor) = open(MODEL_FILE);
+        for (endpoint, id, alias) in [
+            ("lab", "next", "start"),
+            ("", "next", "new"),
+            ("other", "next", "new"),
+            ("lab", "bad\nname", "new"),
+            ("lab", "bad\u{202e}name", "new"),
+            ("lab", "next", "bad.name"),
+        ] {
+            assert!(editor.add_advertised("start", endpoint, id, alias).is_err());
+            assert!(!editor.dirty());
+        }
+        editor.add_advertised("start", "lab", "next", "new").unwrap();
+        std::fs::write(editor.file_path(), "# concurrent\n").unwrap();
+        assert!(editor.save().is_err());
+        assert_eq!(std::fs::read_to_string(editor.file_path()).unwrap(), "# concurrent\n");
+    }
+
     #[test]
     fn named_models_mcp_headers_and_arrays_can_be_added_edited_and_removed() {
         let (_dir, mut editor) = open("# original\n");

@@ -91,6 +91,40 @@ fn acknowledged_model_picks_survive_reopen_and_retry_a_cannot_replace_b() {
 }
 
 #[test]
+fn saved_pick_tracks_only_reachable_main_and_implementation_routes() {
+    for mode in ["priority", "explicit", "implementation", "unused", "disabled"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = config();
+        match mode {
+            "priority" => settings.models.get_mut("B").unwrap().priority = Some(1),
+            "explicit" => settings.agent.fallbacks.main = Some(vec!["B".into()]),
+            "implementation" => settings.models.get_mut("A").unwrap().implementation_model = "B".into(),
+            "disabled" => {
+                settings.models.get_mut("B").unwrap().priority = Some(1);
+                settings.agent.fallbacks.main = Some(vec![]);
+            }
+            _ => {}
+        }
+        let rook = open(root.path(), settings.clone());
+        let session = rook.start_session_with_selection("confirm routes", "A", None).unwrap();
+        assert!(rook.provider_for_turn(session, None).is_ok());
+        drop(rook);
+        settings.models.get_mut("B").unwrap().url = "http://127.0.0.1:10/v1".into();
+        let rook = open(root.path(), settings);
+        let admission = rook.provider_for_turn(session, None);
+        if matches!(mode, "unused" | "disabled") {
+            assert!(admission.is_ok(), "{mode}");
+            continue;
+        }
+        assert!(admission.err().unwrap().to_string().contains("route"), "{mode}");
+        assert_eq!(rook.model_selection(session).unwrap().revision, 1);
+        let confirm = Pick { effort: None, id: "confirm".into(), expected_revision: 1, model: "A".into() };
+        assert_eq!(rook.select_model(session, &confirm).unwrap().revision, 2);
+        assert!(rook.provider_for_turn(session, None).is_ok());
+    }
+}
+
+#[test]
 fn live_attention_indexes_waiting_owners_instead_of_paging_through_old_sessions() {
     use rook_core::attention::{Live, Query};
     use std::collections::BTreeMap;

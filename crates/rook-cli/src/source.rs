@@ -1364,8 +1364,15 @@ impl Source {
                 runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
                 http: daemon_client(&d.base)?,
                 read_bounds: d.read_bounds,
+                navigation: None,
             }),
         })
+    }
+
+    pub(crate) fn navigation_epoch(&mut self, epoch: u64, current: tokio::sync::watch::Receiver<u64>) {
+        if let Self::Daemon(d) = self {
+            d.navigation = Some((epoch, current));
+        }
     }
 
     /// Panel refreshes are reads, not long-running routed operations.
@@ -1387,6 +1394,7 @@ impl Source {
             workspace: std::path::PathBuf::from("."),
             runtime: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
             read_bounds: None,
+            navigation: None,
         })
     }
 
@@ -1913,6 +1921,8 @@ pub struct Daemon {
     runtime: tokio::runtime::Runtime,
     http: reqwest::Client,
     read_bounds: Option<(std::time::Duration, usize)>,
+    // Only the history worker's dedicated GET client follows this epoch.
+    navigation: Option<(u64, tokio::sync::watch::Receiver<u64>)>,
 }
 
 /// How long to wait for the daemon to say it is there.
@@ -1977,6 +1987,7 @@ impl Daemon {
             runtime,
             http,
             read_bounds: None,
+            navigation: None,
         };
         // The same request that proves it is alive answers what it is running,
         // so knowing costs nothing beyond what was already asked — and where
@@ -2021,6 +2032,11 @@ impl Daemon {
         Ok(page.items)
     }
 
+    pub fn offline_models(&self) -> Result<Vec<rook_core::models::Answered>> {
+        let page: Page<rook_core::models::Answered> = self.get("/api/models/offline")?;
+        Ok(page.items)
+    }
+
     pub(crate) fn post<T: DeserializeOwned>(&self, path: &str, body: &serde_json::Value) -> Result<T> {
         let url = format!("{}{path}", self.base);
         self.runtime.block_on(async {
@@ -2059,12 +2075,14 @@ impl Daemon {
         limit: usize,
     ) -> Result<T> {
         let url = format!("{}{path}", self.base);
-        self.runtime.block_on(async {
+        let fetch = async {
             let request = match body {
                 Some(body) => self.http.post(&url).json(body),
                 None => self.http.get(&url),
             };
-            let mut response = request.timeout(ROUTED).send().await?;
+            let patience = self.read_bounds.map_or(ROUTED, |(limit, _)| ROUTED.min(limit));
+            let limit = self.read_bounds.map_or(limit, |(_, bytes)| limit.min(bytes));
+            let mut response = request.timeout(patience).send().await?;
             let status = response.status();
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await? {
@@ -2078,7 +2096,19 @@ impl Daemon {
                 bail!("{}", refused(&url, status, &String::from_utf8_lossy(&bytes)));
             }
             Ok(serde_json::from_slice(&bytes)?)
-        })
+        };
+        if body.is_none()
+            && let Some((epoch, mut current)) = self.navigation.clone()
+        {
+            return self.runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = current.wait_for(|seen| *seen != epoch) => bail!("history navigation cancelled"),
+                    result = fetch => result,
+                }
+            });
+        }
+        self.runtime.block_on(fetch)
     }
 
     pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -2127,7 +2157,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let source = Source::panel_fixture(format!("http://{}", listener.local_addr().unwrap()));
         let observer = std::thread::spawn(move || {
-            for index in 0..3 {
+            for index in 0..5 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                 let mut head = Vec::new();
@@ -2143,7 +2173,7 @@ mod tests {
                     body.len()
                 )
                 .unwrap();
-                if index == 2 {
+                if index == 2 || index == 4 {
                     std::thread::sleep(std::time::Duration::from_secs(2));
                 }
                 let _ = socket.write_all(&body);
@@ -2161,6 +2191,12 @@ mod tests {
         let error = panel.get::<String>("/slow").unwrap_err();
         assert!(error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout), "{error:#}");
         assert!(original.read_bounds.is_none());
+        panel.read_bounds = Some((std::time::Duration::from_secs(5), 64));
+        let error = panel.request_bounded::<String>("/bounded", None, 8192).unwrap_err();
+        assert!(error.to_string().contains("exceeds 64 bytes"));
+        panel.read_bounds = Some((std::time::Duration::from_secs(1), 8192));
+        let error = panel.request_bounded::<String>("/slow-bounded", None, 8192).unwrap_err();
+        assert!(error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout));
         observer.join().unwrap();
     }
 
@@ -2224,6 +2260,7 @@ mod tests {
         let source = Source::Daemon(Daemon {
             http: daemon_client(&base).unwrap(),
             read_bounds: None,
+            navigation: None,
             base,
             replaced: false,
             workspace: std::path::PathBuf::from("owned-workspace"),

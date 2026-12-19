@@ -581,6 +581,10 @@ pub struct AgentConfig {
     /// declined it on somebody else's measurement, and this exists so that
     /// measurement can be repeated here rather than believed.
     pub todo_tool: bool,
+    /// Track a checklist per request and its explicit continuations. Takes precedence over todo_tool.
+    pub turn_checklist: bool,
+    /// Allow local API edits of checkmarks on idle incomplete executions.
+    pub allow_task_edits: bool,
     /// Ask again when a reply slips into a writing system the conversation has
     /// not used. Off for work that mixes scripts on purpose — translating,
     /// or anything where the answer is meant to be in another one.
@@ -1029,6 +1033,8 @@ impl Default for AgentConfig {
             effort: "high".into(),
             plan_first: true,
             todo_tool: false,
+            turn_checklist: false,
+            allow_task_edits: false,
             native_tools: true,
             one_script: true,
             context_window: None,

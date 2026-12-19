@@ -14,9 +14,7 @@ fn request(instruction: Option<String>, prompt: String) -> Result<Request> {
         messages.push(Message::system(text));
     }
     messages.push(Message::user(prompt));
-    let mut request = Request::new(messages);
-    request.max_output_tokens = 4096;
-    Ok(request)
+    Ok(Request::new(messages))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -26,6 +24,7 @@ pub(crate) async fn run(
     json: bool,
     mcp_stdio: bool,
     model: Option<String>,
+    max_output_tokens: u32,
 ) -> Result<()> {
     let mut text = prompt.join(" ");
     let mut remaining = 4;
@@ -51,12 +50,12 @@ pub(crate) async fn run(
     let name = model.as_deref().unwrap_or(&config.agent.model).trim();
     ensure!(!name.is_empty(), "empty model name");
     let endpoint = config.models.get(name).map(|m| m.endpoint.trim()).unwrap_or("");
+    let route = if endpoint.is_empty() {
+        format!("selected model {name:?}")
+    } else {
+        format!("selected model {name:?}, endpoint {endpoint:?}")
+    };
     let diagnostic = |error: rook_llm::LlmError| {
-        let route = if endpoint.is_empty() {
-            format!("selected model {name:?}")
-        } else {
-            format!("selected model {name:?}, endpoint {endpoint:?}")
-        };
         anyhow::anyhow!("{}", vault.redact(&format!("rook ask ({route}): {error}")))
     };
     let provider = rook_core::models::provider_for(&config, &vault, name).map_err(diagnostic)?;
@@ -65,6 +64,20 @@ pub(crate) async fn run(
     // that omits its counters must not look like a free completion.
     let mut usage = Some((0u64, 0u64));
     let response = loop {
+        let discovered = if provider.live_context_window() {
+            provider.discover_context_window(config.model_catalog.limits).await.ok().flatten()
+        } else {
+            None
+        };
+        let window = discovered
+            .into_iter()
+            .chain(provider.known_context_window())
+            .filter(|&n| n > 0)
+            .min()
+            .unwrap_or_else(|| provider.context_window());
+        let cap = provider.model_output_limit().map_or(max_output_tokens, |n| n.min(max_output_tokens));
+        req.max_output_tokens = rook_core::agent::stateless_output_limit(&req, window, cap)
+            .map_err(|error| anyhow::anyhow!("{}", vault.redact(&format!("rook ask ({route}): {error}"))))?;
         let completion = provider.complete_with_metadata(req.clone()).await.map_err(diagnostic)?;
         let response = completion.response;
         usage = usage.and_then(|(input, output)| {
@@ -77,11 +90,42 @@ pub(crate) async fn run(
                 if cached == 0 || completion.dispatch.as_ref()?.input_includes_cache { 0 } else { cached };
             Some((input + u64::from(u.input_tokens) + extra, output + u64::from(u.output_tokens)))
         });
-        if !mcp_stdio || response.message.tool_calls.is_empty() {
+        let final_answer = !mcp_stdio || response.message.tool_calls.is_empty();
+        let problem = if !completion.completion_confirmed {
+            Some("unconfirmed response")
+        } else if final_answer {
+            if response.stop_reason != StopReason::EndTurn || !response.message.tool_calls.is_empty() {
+                Some("incomplete response")
+            } else if !response.message.has_visible_text() {
+                Some("empty answer")
+            } else {
+                None
+            }
+        } else if !response.stop_reason.allows_tool_calls() {
+            Some("incomplete tool call")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            let hint = if response.stop_reason == StopReason::MaxTokens {
+                ". Try --max-output-tokens with a larger value if context allows, or shorten the question"
+            } else {
+                ""
+            };
+            anyhow::bail!(
+                "{}",
+                vault.redact(&format!(
+                    "rook ask ({route}): {problem} (stop reason {:?}, tool calls {}, output limit {}){hint}",
+                    response.stop_reason,
+                    response.message.tool_calls.len(),
+                    req.max_output_tokens
+                ))
+            );
+        }
+        if final_answer {
             break response;
         }
         ensure!(remaining > 0, "model requested tools during final answer");
-        ensure!(response.stop_reason.allows_tool_calls(), "incomplete tool call");
         for call in &response.message.tool_calls {
             ensure!(req.tools.iter().any(|t| t.name == call.name), "tool was not advertised");
         }
@@ -110,10 +154,6 @@ pub(crate) async fn run(
             req.messages.push(Message::user("Tool use is complete. Use the results above and give your answer in the originally requested format. Do not request further tools."));
         }
     };
-    ensure!(
-        response.stop_reason == StopReason::EndTurn && response.message.tool_calls.is_empty(),
-        "incomplete response"
-    );
     let answer = vault.redact(&response.message.content);
     if json || mcp_stdio {
         let usage = usage.map(|(input, output)| json!({"input":input,"output":output}));

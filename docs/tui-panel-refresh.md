@@ -35,3 +35,30 @@ worker. Local TUI MCP connections use their own [background startup](mcp-startup
 The reference for cancellable loading and stale-response checks is Pi's
 session selector at `482c1381a00d8d00bc81697e4a980c593db6803e`.
 Rook's worker, data retention and request bounds were implemented independently.
+
+## Paged history
+
+Closing the history viewer or opening a different session cancels the
+obsolete daemon read, including a partially received response. A busy
+reader keeps the latest requested view. Moving to a different result
+discards an outstanding detail request for the old row. History reads
+use the panel deadline and retain the smaller 2 MiB response limit.
+Local store reads already in progress finish and their stale results
+are discarded. Closing the viewer does not cancel submitted writes,
+exports or model work.
+
+## Live input in Sessions
+
+The compact panel keeps roots, the selected child and children waiting
+for input. The number beside a root counts only the hidden descendants.
+Both display modes show current counts. The `w` key cycles through waiting
+rows in display order without switching conversations or answering a prompt.
+Use `r` if a new session is missing from the list.
+
+While Sessions is open, a background reader checks the first 256 waiting
+owners on the daemon and refreshes five seconds after each response.
+A partial page points to `/attention`, which accepts the next cursor and
+runs independently in the background. Local mode uses the active turn's
+input channels. Old saved stages never become live badges. A failed
+read clears counts and shows “input unknown”. Closing the panel or
+changing connections discards the old results.

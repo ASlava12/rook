@@ -22,7 +22,22 @@ impl Rook {
             .ok_or_else(|| CoreError::NoSession(rook_store::format_session_id(session)))?;
         let events = self.store.events_before(session, meta.next_seq, 512)?;
         let kind = if summary { EventKind::Compaction } else { EventKind::AssistantMessage };
-        for event in events.iter().rev().filter(|event| event.record.kind == kind) {
+        let mut drafts = std::collections::BTreeSet::new();
+        for event in events.iter().rev() {
+            if !summary
+                && event.record.kind == EventKind::Note
+                && event.record.label == crate::completion::PROGRESS_DRAFT
+            {
+                // A rejection follows its draft and stores the decimal sequence as its body.
+                drafts.insert(event.record.body);
+                continue;
+            }
+            if event.record.kind != kind
+                || (!drafts.is_empty()
+                    && drafts.contains(&rook_store::ObjectId::of(event.seq.to_string().as_bytes())))
+            {
+                continue;
+            }
             let entry =
                 self.transcript(session, event.seq, 1, 65536)?.into_iter().next().ok_or_else(|| {
                     CoreError::Other("saved answer disappeared; refresh the session".into())
@@ -37,8 +52,9 @@ impl Rook {
                         "summary exceeds the 64 KiB copy limit; inspect it in session history".into(),
                     ));
                 }
-                let value: serde_json::Value = serde_json::from_str(&entry.body)?;
-                value.get("summary").and_then(|value| value.as_str()).unwrap_or_default().to_owned()
+                let Ok(value) = serde_json::from_str(&entry.body) else { continue };
+                let Some((_, text)) = Self::valid_compaction(event.seq, &value) else { continue };
+                text.to_owned()
             } else {
                 entry.body
             };
@@ -49,7 +65,7 @@ impl Rook {
                 }
                 text.truncate(end);
             }
-            if text.trim().is_empty() {
+            if !rook_llm::has_visible_text(&text) {
                 continue;
             }
             return Ok(Answer {

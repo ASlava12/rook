@@ -50,6 +50,36 @@ pub(super) const TOO_MUCH_COMPACTION: u32 = 3;
 /// tool inside its own body, so the name was there by accident until the
 /// bookkeeping stopped being shown.
 pub(super) fn render_span(entries: &[crate::TranscriptEntry], budget_tokens: usize) -> String {
+    let (recent, first) = render_recent(entries, budget_tokens);
+    if first == 0 || budget_tokens < 256 {
+        return recent;
+    }
+    // A long run of results can crowd out the instruction they answered.
+    // Reuse the same redacted, quoted source records and total token limit.
+    let Some(at) = entries.iter().rposition(|e| {
+        e.kind == "user"
+            && !e.body.trim().is_empty()
+            && !super::carrying_on(&e.body)
+            && e.body.trim() != super::CARRY_ON
+    }) else {
+        return recent;
+    };
+    if at >= first || at + 1 == entries.len() {
+        return recent;
+    }
+    let (instruction, _) = render_recent(&entries[at..=at], (budget_tokens / 4).min(1024));
+    if instruction.is_empty() {
+        return recent;
+    }
+    let prefix = if at == 0 { "" } else { "[earlier still, elided]\n\n" };
+    let anchor = format!("{prefix}{instruction}\n\n");
+    let (tail, _) = render_recent(&entries[at + 1..], budget_tokens.saturating_sub(estimate_tokens(&anchor)));
+    if tail.is_empty() { recent } else { anchor + &tail }
+}
+
+// Return the first included source index along with the bounded transcript.
+fn render_recent(entries: &[crate::TranscriptEntry], budget_tokens: usize) -> (String, usize) {
+    let mut first = entries.len();
     let mut lines = Vec::new();
     let marker = "[earlier still, elided]";
     let mut remaining = budget_tokens.saturating_sub(estimate_tokens(marker));
@@ -84,7 +114,7 @@ pub(super) fn render_span(entries: &[crate::TranscriptEntry], budget_tokens: usi
             if let Some(measurement) = entry.tool_measurement {
                 record["dispatch_failed"] = serde_json::json!(measurement.failed);
             }
-            if record["content"].as_str() != Some(entry.body.as_str()) {
+            if entry.truncated || record["content"].as_str() != Some(entry.body.as_str()) {
                 record["content_elided"] = serde_json::json!(true);
             }
             let line = record.to_string();
@@ -103,10 +133,11 @@ pub(super) fn render_span(entries: &[crate::TranscriptEntry], budget_tokens: usi
             break;
         }
         remaining -= cost;
+        first -= 1;
         lines.push(line);
     }
     lines.reverse();
-    lines.join("\n\n")
+    (lines.join("\n\n"), first)
 }
 
 fn summary_request(mut material: String, window: usize, output_tokens: u32) -> Result<Request> {
@@ -229,7 +260,7 @@ impl<'a> AgentLoop<'a> {
         current_turn: Option<u64>,
         tool_tokens: usize,
     ) -> Result<Option<Compacted>> {
-        let (from_seq, previous_record) = self.rook.last_compaction_record(self.session)?;
+        let (from_seq, previous_record, _) = self.rook.last_compaction_record(self.session)?;
         let prior_prose = previous_record
             .as_ref()
             .and_then(|record| record.get("summary"))
@@ -601,6 +632,7 @@ impl<'a> AgentLoop<'a> {
             self.session,
             crate::diagnostics::Phase::CompactionRequest,
         );
+        let mut attempted_tool = false;
         let assembled: Result<Assembler> = async {
             let mut stream = asked
                 .stream_observed(request, self.attempt_observer(crate::model_route::Purpose::Compaction))
@@ -618,7 +650,11 @@ impl<'a> AgentLoop<'a> {
                     }
                     // A summary has no tools and never replays opaque provider state.
                     Delta::ReasoningDone(_) => continue,
-                    Delta::ToolCall(_) => return Err(CoreError::Other("the compaction model tried to call a tool".into())),
+                    // Discard arguments but keep reading the bounded stream for usage.
+                    Delta::ToolCall(_) => {
+                        attempted_tool = true;
+                        continue;
+                    }
                     _ => {}
                 }
                 assembler
@@ -669,18 +705,18 @@ impl<'a> AgentLoop<'a> {
         if let Some(reason) = unconfirmed {
             return Err(CoreError::Other(reason));
         }
-        if matches!(
-            completed.response.stop_reason,
-            rook_llm::StopReason::MaxTokens | rook_llm::StopReason::Refusal
-        ) {
+        if attempted_tool && completed.response.stop_reason.allows_tool_calls() {
+            return Err(CoreError::Other("the compaction model tried to call a tool".into()));
+        }
+        if completed.response.stop_reason != rook_llm::StopReason::EndTurn {
             return Err(CoreError::Other(format!(
                 "the compaction model stopped with {}; use the saved source log instead of its partial summary",
                 completed.response.stop_reason.as_str()
             )));
         }
-        let said = completed.response.message.content;
-        let summary = if said.trim().is_empty() { thought } else { said };
-        match summary.trim().is_empty() {
+        let message = completed.response.message;
+        let summary = if message.has_visible_text() { message.content } else { thought };
+        match !rook_llm::has_visible_text(&summary) {
             true => Err(CoreError::Other("the model returned an empty summary".into())),
             false => self.vault.redact_bounded(&summary,
                 self.rook.config.agent.max_compaction_summary_bytes.clamp(1024, 1024 * 1024))
@@ -803,6 +839,34 @@ mod summary_budget_tests {
         }
         let rendered = super::render_span(&[entry(0, "user", "\u{1}".repeat(30000))], 512);
         assert!(crate::context::estimate_tokens(&rendered) <= 512);
+    }
+
+    #[test]
+    fn tool_flood_keeps_the_latest_real_user_instruction_and_recent_evidence_in_order() {
+        let entry = |seq: u64, kind: &str, body: &str| -> crate::TranscriptEntry {
+            serde_json::from_value(serde_json::json!({
+                "seq":seq,"ts":0,"kind":kind,"label":"","object":"","bytes":0,
+                "stored_bytes":0,"tokens_in":0,"tokens_out":0,"body":body,"truncated":seq == 33
+            }))
+            .unwrap()
+        };
+        let mut entries = vec![
+            entry(0, "user", "Earlier task"),
+            entry(1, "user", "Preserve формат 🦀"),
+            entry(2, "user", super::super::CARRY_ON),
+        ];
+        for seq in 3..33 {
+            entries.push(entry(seq, "tool-result", &"tool text".repeat(90)));
+        }
+        entries.push(entry(33, "tool-result", "latest evidence"));
+        for budget in [256, 512, 2048, 32000] {
+            let text = super::render_span(&entries, budget);
+            assert!(super::estimate_tokens(&text) <= budget);
+            assert_eq!(text.matches("Preserve формат").count(), 1);
+            assert!(text.find("Preserve").unwrap() < text.find("latest evidence").unwrap());
+            assert!(text.contains(r#""content_elided":true"#));
+            assert_eq!(text.contains("Earlier task"), budget == 32000);
+        }
     }
 
     #[test]

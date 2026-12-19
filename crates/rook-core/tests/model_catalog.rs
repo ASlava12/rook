@@ -313,7 +313,7 @@ async fn native_metadata_inherits_from_a_named_endpoint_and_survives_offline_cac
     let dir = tempfile::tempdir().unwrap();
     let (url,_,task)=server(vec![
         (200,serde_json::json!({"data":[{"id":"work-instance"}]}).to_string()),
-        (200,serde_json::json!({"models":[{"key":"local-model","max_context_length":131072,"loaded_instances":[{"id":"work-instance","config":{"context_length":8192}}],"capabilities":{"vision":false,"trained_for_tool_use":true}}]}).to_string()),
+        (200,serde_json::json!({"models":[{"key":"local-model","max_context_length":131072,"loaded_instances":[{"id":"work-instance","config":{"context_length":8192}}],"capabilities":{"vision":false,"trained_for_tool_use":true,"reasoning":{"allowed_options":["off","high","low"]}}}]}).to_string()),
     ]).await;
     let mut config:Config=toml::from_str(&format!("[agent]\nmodel='office'\n[endpoints.desktop]\napi='openai'\nmetadata_api='lmstudio'\nurl='{url}'\nkey='native-test-key'\n[models.office]\nendpoint='desktop'\nmodel='work-instance'\n")).unwrap();
     assert!(config.validation_errors().is_empty());
@@ -327,6 +327,15 @@ async fn native_metadata_inherits_from_a_named_endpoint_and_survives_offline_cac
     assert!(matches!(offline.origin, Origin::Cache));
     assert_eq!(offline.models[0].context_window, Some(8192));
     assert_eq!(offline.models[0].max_context_window, Some(131072));
+    let picker = rook_core::models::offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert_eq!(picker.configured_reasoning, Some(true));
+    assert_eq!(picker.details[0].reasoning, Some(true));
+    assert_eq!(picker.configured_levels, Some(vec![rook_llm::Effort::Low, rook_llm::Effort::High]));
+    config.model_catalog.cache_ttl_secs = 0;
+    let stale = rook_core::models::offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert!(stale.stale);
+    assert_eq!(stale.configured_levels, None);
+    assert_eq!(stale.configured_reasoning, None);
     let requests = task.await.unwrap();
     assert!(requests[1].starts_with("GET /api/v1/models "));
     assert!(
@@ -357,6 +366,9 @@ async fn reasoning_declarations_have_explicit_provenance_and_invalidate_prior_ob
         effort_levels: Some(vec![rook_llm::Effort::Low, rook_llm::Effort::High]),
         ..Default::default()
     });
+    let picker = rook_core::models::offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert_eq!(picker.configured_reasoning, Some(true));
+    assert_eq!(picker.configured_levels, Some(vec![rook_llm::Effort::Low, rook_llm::Effort::High]));
     let declared = discover(&config, &vault, "desk", Mode::Offline, dir.path()).await.unwrap();
     assert!(
         matches!(declared.origin, Origin::Configuration),
@@ -370,6 +382,8 @@ async fn reasoning_declarations_have_explicit_provenance_and_invalidate_prior_ob
     );
     config.models.get_mut("desk").unwrap().reasoning =
         Some(Override { supported: Some(false), ..Default::default() });
+    let picker = rook_core::models::offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert_eq!(picker.configured_reasoning, Some(false));
     assert_eq!(
         discover(&config, &vault, "desk", Mode::Offline, dir.path()).await.unwrap().models[0]
             .capabilities
@@ -381,4 +395,34 @@ async fn reasoning_declarations_have_explicit_provenance_and_invalidate_prior_ob
         1,
         "configuration-only inspection must never contact the endpoint"
     );
+}
+
+#[tokio::test]
+async fn picker_offline_never_probes_or_claims_reachability_and_keeps_alias_prices() {
+    use rook_core::models::{offline_catalog, refresh_catalog};
+    let dir = tempfile::tempdir().unwrap();
+    let (url, count, task) = server(vec![(200, models("other")), (503, "down".into())]).await;
+    let mut config = config(&url);
+    config.models.get_mut("desk").unwrap().input_usd_per_million = Some(0.0);
+    let vault = Vault::empty();
+    let empty = offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert!(empty.offline && !empty.answering() && empty.serving.is_empty());
+    assert_eq!(empty.input_usd_per_million, Some(0.0));
+    assert_eq!(empty.output_usd_per_million, None);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let live = refresh_catalog(&config, &vault, dir.path()).await.remove(0);
+    assert!(live.answering() && !live.offline);
+    let cached = offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert!(!cached.answering() && cached.offline && !cached.stale);
+    assert_eq!(cached.serving, ["other"]);
+    assert_eq!(cached.details[0].context, Some(32768));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(refresh_catalog(&config, &vault, dir.path()).await[0].refused.is_some());
+    task.await.unwrap();
+    config.model_catalog.cache_ttl_secs = 0;
+    let stale = offline_catalog(&config, &vault, dir.path()).remove(0);
+    assert!(stale.stale && stale.cache_age_secs.is_some());
+    assert_eq!(stale.serving, ["other"]);
+    config.models.get_mut("desk").unwrap().url = "http://localhost:9000/v1".into();
+    assert!(offline_catalog(&config, &vault, dir.path())[0].serving.is_empty());
 }

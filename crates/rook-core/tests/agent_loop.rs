@@ -3091,6 +3091,58 @@ async fn context_usage_counts_only_what_survives_compaction() {
     );
     assert!(after.logged_tokens > after.live_tokens, "and the log keeps everything");
     assert_eq!(after.compactions, 1);
+    assert_eq!(before.compaction_event, None);
+    let seq = after.compaction_event.unwrap();
+    let entry = f.rook.transcript_entry(session, seq, 0).unwrap().entry;
+    assert_eq!(entry.kind, "compaction");
+    assert!(
+        entry.body.contains(&format!("Model summary through event #{}", after.replay_from - 1)),
+        "{}",
+        entry.body
+    );
+    assert!(entry.body.contains("## Done\nshort"));
+}
+
+#[tokio::test]
+async fn context_link_tracks_the_accepted_compaction_and_its_display_pages() {
+    use rook_store::EventKind;
+    let f = fixture();
+    let id = f.rook.start_session("context link").unwrap();
+    f.rook.log(id, EventKind::UserMessage, "", "first").unwrap();
+    f.rook.log(id, EventKind::AssistantMessage, "", "second").unwrap();
+    let text = format!("начало\n{}\nend marker", "🙂".repeat(1500));
+    let checkpoint = f
+        .rook
+        .log(
+            id,
+            EventKind::Compaction,
+            "test",
+            &serde_json::json!({
+                "through_seq":0,"summary":text, "summarized":false, "dropped_events":1
+            })
+            .to_string(),
+        )
+        .unwrap();
+    f.rook.log(id, EventKind::Compaction, "test", "bad record").unwrap();
+    f.rook.log(id, EventKind::Compaction, "test", r#"{"through_seq":1}"#).unwrap();
+    let usage = f.rook.context_usage(id, Some(8192)).unwrap();
+    assert_eq!(usage.replay_from, 1);
+    assert_eq!(usage.compaction_event, Some(checkpoint));
+    let first = f.rook.transcript_entry(id, checkpoint, 0).unwrap();
+    let last = f.rook.transcript_entry(id, checkpoint, first.next_offset.unwrap()).unwrap();
+    assert_eq!(
+        first.entry.body + &last.entry.body,
+        format!("Fallback summary through event #0 (1 events)\n\n{text}")
+    );
+    let legacy = f
+        .rook
+        .log(id, EventKind::Compaction, "test", r#"{"through_seq":1,"summary":"older format"}"#)
+        .unwrap();
+    assert_eq!(f.rook.context_usage(id, Some(8192)).unwrap().compaction_event, Some(legacy));
+    assert_eq!(
+        f.rook.transcript_entry(id, legacy, 0).unwrap().entry.body,
+        "Saved summary through event #1\n\nolder format"
+    );
 }
 
 /// Hook fixtures start real shell processes. Serialise them just like the MCP
@@ -4637,10 +4689,9 @@ async fn a_turn_that_said_nothing_says_that_rather_than_nothing() {
     let f = fixture();
     let session = f.rook.start_session("silent").unwrap();
 
-    let outcome = AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(vec![reply("")])), session)
-        .run("say something")
-        .await
-        .unwrap();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(ScriptedProvider::new(vec![reply("")])), session);
+    agent.max_steps = 1;
+    let outcome = agent.run("say something").await.unwrap();
 
     assert!(outcome.reply.contains("without saying anything"), "{:?}", outcome.reply);
     assert!(outcome.reply.contains(&outcome.stopped), "and why it ended: {:?}", outcome.reply);
@@ -8622,7 +8673,7 @@ async fn a_turn_that_keeps_compacting_says_the_window_is_the_reason() {
     // is one that keeps reading new things, not one reading the same thing
     // twenty times. Each read refills what the compaction freed, which is what
     // a real turn does with a window this size.
-    struct Reading(std::sync::Mutex<usize>);
+    struct Reading(std::sync::Mutex<(usize, bool)>);
     #[async_trait]
     impl Provider for Reading {
         fn id(&self) -> &str {
@@ -8634,21 +8685,65 @@ async fn a_turn_that_keeps_compacting_says_the_window_is_the_reason() {
         async fn complete(&self, request: Request) -> rook_llm::Result<Response> {
             // A compaction is itself a model call, and its reply must not be
             // the one meant for the turn.
-            let last = request.messages.last().map(|m| m.content.clone()).unwrap_or_default();
-            if last.contains("compacting an agent's working transcript") {
+            let system = &request.messages[0].content;
+            if system.contains("compacting an agent's working transcript") {
                 return Ok(reply("## Goal\nread them\n\n## Done\nread another"));
             }
-            let mut at = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap();
+            let (at, paged) = &mut *state;
+            for marker in ["ACTIVE_GOAL", "ACTIVE_CORRECTION"] {
+                assert_eq!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == Role::User)
+                        .map(|m| m.content.matches(marker).count())
+                        .sum::<usize>(),
+                    1,
+                    "expected exactly one {marker} at work step {at}"
+                );
+            }
+            if !*paged && request.tools.iter().any(|t| t.name == "read_request") {
+                let seq = request
+                    .messages
+                    .iter()
+                    .find_map(|m| m.content.split_once("read_request {\"event\":"))
+                    .and_then(|(_, tail)| tail.split_once('}'))
+                    .unwrap()
+                    .0
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(!request.messages.iter().any(|m| m.content.contains("EARLIEST_UPDATE")));
+                *paged = true;
+                return Ok(call("read_request", serde_json::json!({"event":seq})));
+            }
             *at += 1;
             Ok(call("read_file", serde_json::json!({ "path": format!("a{}.txt", *at % 20) })))
         }
     }
-    let provider = Arc::new(Reading(std::sync::Mutex::new(0)));
+    let provider = Arc::new(Reading(std::sync::Mutex::new((0, false))));
     let mut agent = AgentLoop::new(&f.rook, provider, session);
     agent.set_window_for_test(6_000);
     agent.max_steps = 14;
-    let outcome = agent.run("read the file a few times").await.unwrap();
+    agent.interjections.say("EARLIEST_UPDATE");
+    for i in 1..8 {
+        agent.interjections.say(&format!("update {i}"));
+    }
+    agent.interjections.say("ACTIVE_CORRECTION: only read text files.");
+    let outcome = agent.run("ACTIVE_GOAL: read the file a few times").await.unwrap();
 
+    assert!(outcome.tools_called.iter().any(|name| name == "read_request"));
+    let recovered = f
+        .rook
+        .store
+        .events(session, 0, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.record.kind == rook_store::EventKind::ToolResult && e.record.label == "read_request")
+        .unwrap();
+    let page: serde_json::Value =
+        serde_json::from_slice(&f.rook.store.get(&recovered.record.body).unwrap()).unwrap();
+    assert_eq!(page["content"], "EARLIEST_UPDATE");
     assert!(outcome.compactions >= 3, "the precondition: it compacted enough to matter: {outcome:?}");
     let said: Vec<&String> = outcome.open_questions.iter().filter(|q| q.contains("compacted")).collect();
     assert_eq!(said.len(), 1, "said once, not once a compaction: {:?}", outcome.open_questions);
@@ -10385,6 +10480,32 @@ async fn final_answers_and_questions_end_without_a_continuation_nudge() {
         assert_eq!(outcome.stopped, "end_turn");
         assert_eq!(outcome.reply, answer);
         assert_eq!(provider.work.seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn blocked_and_unchecked_replies_are_not_output_artifacts() {
+    for (verdict, expected) in [(r#"{"action":"blocked"}"#, "blocked"), ("maybe", "completion_unchecked")] {
+        let f = fixture();
+        let file = f.workspace.path().join("report.txt");
+        if expected == "blocked" {
+            std::fs::write(&file, "prior review").unwrap();
+        }
+        let session = f.rook.start_session("output").unwrap();
+        let provider = Arc::new(CompletionProvider::new(
+            vec![reply("Please provide the missing file.")],
+            vec![reply(verdict)],
+        ));
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        agent.options.output = Some("report.txt".into());
+        let outcome = agent.run("Review").await.unwrap();
+        assert_eq!(outcome.stopped, expected);
+        if expected == "blocked" {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "prior review");
+        } else {
+            assert!(!file.exists());
+        }
     }
 }
 
@@ -13226,4 +13347,859 @@ async fn the_agent_can_navigate_the_project_before_reading_source() {
     assert!(requests[2].messages.iter().any(|message| {
         message.role == Role::Tool && message.content.contains("lib.rs:1 -> support.rs [mod]")
     }));
+}
+
+#[tokio::test]
+async fn blank_replies_leave_output_file_untouched() {
+    let f = fixture_with(Config::default());
+    let session = f.rook.start_session("empty").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply(""), reply(" \u{200b}\u{feff}")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.options.output = Some("review.txt".into());
+    let path = f.workspace.path().join("review.txt");
+    let sentinel = "previous review";
+    std::fs::write(&path, sentinel).unwrap();
+    let outcome = agent.run("Review").await.unwrap();
+    assert_eq!(outcome.stopped, "incomplete");
+    assert_eq!(outcome.steps, 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), sentinel);
+}
+
+#[tokio::test]
+async fn blank_reply_then_real_reply_recovers_without_output_option() {
+    let f = fixture_with(Config::default());
+    let session = f.rook.start_session("empty").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply(""), reply("Done.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    let outcome = agent.run("Review").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(outcome.reply, "Done.");
+    assert_eq!(outcome.steps, 2);
+}
+
+#[tokio::test]
+async fn continue_rechecks_prior_work_after_compaction_without_requiring_a_repeat() {
+    use rook_store::EventKind;
+    for long in [false, true] {
+        let f = fixture();
+        let session = f.rook.start_session("continued goal").unwrap();
+        let earlier = Arc::new(ScriptedProvider::new(vec![reply("ancient-xyz")]));
+        AgentLoop::new(&f.rook, earlier, session).run("unrelated").await.unwrap();
+
+        std::fs::write(f.workspace.path().join("made.txt"), "marker-937").unwrap();
+        let read = call("read_file", serde_json::json!({"path":"made.txt"}));
+        let provider = Arc::new(ScriptedProvider::new(vec![read, reply("Read it.")]));
+        let task = "Inspect made.txt and report its marker.";
+        AgentLoop::new(&f.rook, provider, session).run(task).await.unwrap();
+        let events = f.rook.store.events(session, 0, usize::MAX).unwrap();
+        let first = events.iter().rev().find(|e| e.record.kind == EventKind::UserMessage).unwrap().seq;
+        let result = events.iter().find(|e| e.record.kind == EventKind::ToolResult).unwrap().seq;
+        if long {
+            for _ in 0..140 {
+                f.rook.log(session, EventKind::AssistantMessage, "", "later observation").unwrap();
+            }
+        }
+        let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+        f.rook
+            .log(
+                session,
+                EventKind::Compaction,
+                "test",
+                &serde_json::json!({"through_seq":through,"summary":"Earlier progress."}).to_string(),
+            )
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            reply("The marker is recorded."),
+            call(
+                "session_recall",
+                serde_json::json!({"session":rook_store::format_session_id(session),"around":result}),
+            ),
+            reply("VERDICT: holds"),
+        ]));
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        let outcome = agent.run("/continue").await.unwrap();
+        assert!(outcome.tools_called.is_empty());
+        let requests = seen.lock().unwrap();
+        let hint = format!("\"result_id\":{result},\"limit\":1024");
+        assert!(requests[0].messages.iter().any(|message| message.content.contains(&hint)));
+        let review = requests
+            .iter()
+            .filter_map(|r| r.messages.last())
+            .find(|m| m.content.contains("\"kind\":\"user_goal\""))
+            .expect("continued work must be checked");
+        let body = &review.content;
+        assert!(body.contains(task) && body.contains("continued task"));
+        assert!(!body.contains("ancient-xyz"));
+        assert!(body.contains(&format!("\"around\":{result}}}")), "{body}");
+        assert_eq!(body.contains("marker-937"), !long, "bounded prior result");
+        let coverage = body
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|r| r["rook_source"]["kind"] == "history_coverage")
+            .unwrap();
+        let info: serde_json::Value =
+            serde_json::from_str(coverage["rook_source"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(info["from"], first);
+        assert_eq!(info["unread_before_exclusive"].is_number(), long);
+        assert!(info["retained_entries"].as_u64().unwrap() <= 128);
+        let recalled = requests
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .expect("checker reads the original tool result");
+        assert!(recalled.content.contains("marker-937"), "{}", recalled.content);
+        drop(requests);
+        let fresh = Arc::new(ScriptedProvider::new(vec![reply("Another answer.")]));
+        let fresh_requests = fresh.share();
+        AgentLoop::new(&f.rook, fresh, session).run("A separate request").await.unwrap();
+        assert!(!fresh_requests.lock().unwrap()[0].messages.iter().any(|m| m.content.contains(&hint)));
+    }
+}
+
+#[tokio::test]
+async fn original_request_survives_multiple_continuations_and_a_lossy_summary() {
+    let f = fixture_with(Config::default());
+    let session = f.rook.start_session("resume").unwrap();
+    let task = "Produce an inventory of violet widgets.";
+    for prompt in [task, "/continue", rook_core::agent::CARRY_ON, "A new objective"] {
+        let provider = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+        let requests = provider.share();
+        AgentLoop::new(&f.rook, provider, session).run(prompt).await.unwrap();
+        let included = requests.lock().unwrap()[0].messages.iter().any(|m| m.content.contains(task));
+        assert_eq!(included, prompt != "A new objective", "{prompt}");
+        let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+        f.rook
+            .log(
+                session,
+                rook_store::EventKind::Compaction,
+                "test",
+                &serde_json::json!({"through_seq":through, "summary":"Earlier progress."}).to_string(),
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unfinished_turn_checklist_survives_summary_and_only_explicit_continuation() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("progress").unwrap();
+    let plan =
+        |done| call("plan", serde_json::json!({"steps":[{"step":"verify violet fixtures","done":done}]}));
+    let provider = Arc::new(ScriptedProvider::new(vec![plan(false), reply("Done."), reply("Still done.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    let result = agent.run("Verify fixtures").await.unwrap();
+    assert_eq!(result.stopped, "incomplete");
+    assert!(result.reply.contains("verify violet fixtures"));
+    assert!(f.rook.plan(session).unwrap().is_none());
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            rook_store::EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through,"summary":"Earlier progress."}).to_string(),
+        )
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("plan", serde_json::json!({"revision":1,"marks":[{"index":1,"done":true}]})),
+        reply("Verified."),
+    ]));
+    let requests = provider.share();
+    let mut resumed = AgentLoop::new(&f.rook, provider, session);
+    let result = resumed.run("/continue").await.unwrap();
+    assert_eq!(result.stopped, "end_turn");
+    assert!(
+        requests.lock().unwrap()[0].messages.iter().any(|m| m.content.contains("[ ] verify violet fixtures"))
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Another answer"), reply("Still no plan")]));
+    let mut next = AgentLoop::new(&f.rook, provider, session);
+    assert_eq!(next.run("New request").await.unwrap().stopped, "incomplete");
+    assert!(f.rook.execution(session).unwrap()[0].checklist.is_none());
+}
+
+#[tokio::test]
+async fn checklist_deltas_preserve_other_work_and_reject_stale_or_partial_edits() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("progress").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("plan", serde_json::json!({"steps":[{"step":"первый"},{"step":"second"}]})),
+        call("plan", serde_json::json!({"revision":1,"marks":[{"index":1,"done":true}]})),
+        // Both forms of duplicate acknowledgement must leave revision 2 usable.
+        call(
+            "plan",
+            serde_json::json!({"revision":2,"steps":[{"step":"первый","done":true},{"step":"second"}]}),
+        ),
+        call("plan", serde_json::json!({"revision":2,"marks":[{"index":1,"done":true}]})),
+        call("plan", serde_json::json!({"revision":1,"marks":[{"index":2,"done":true}]})),
+        call("plan", serde_json::json!({"revision":2,"steps":[{"step":"первый","done":true}]})),
+        call(
+            "plan",
+            serde_json::json!({"revision":2,"marks":[{"index":2,"done":true},{"index":2,"done":false}]}),
+        ),
+        call("plan", serde_json::json!({})),
+        reply("Done."),
+        reply("No more work."),
+    ]));
+    let requests = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    let outcome = agent.run("verify two files").await.unwrap();
+    let progress = f.rook.task_progress(session).unwrap().unwrap();
+    assert_eq!(progress.revision, 2);
+    assert_eq!(progress.steps.len(), 2);
+    assert!(progress.steps[0].done && !progress.steps[1].done);
+    assert_eq!(progress.steps[0].step, "первый");
+    assert_eq!(outcome.stopped, "incomplete");
+    use rook_core::execution::{Mark, TaskEdit};
+    let edit =
+        |turn: String, revision: u64| TaskEdit { turn, revision, marks: vec![Mark { index: 2, done: true }] };
+    assert!(f.rook.edit_incomplete_tasks(session, edit("old".into(), 2)).is_err());
+    assert_eq!(f.rook.edit_incomplete_tasks(session, edit(progress.turn.clone(), 2)).unwrap(), 3);
+    assert_eq!(f.rook.edit_incomplete_tasks(session, edit(progress.turn.clone(), 3)).unwrap(), 3);
+    assert!(f.rook.edit_incomplete_tasks(session, edit(progress.turn.clone(), 2)).is_err());
+    let updated = f.rook.task_progress(session).unwrap().unwrap();
+    assert_eq!(updated.status, "incomplete");
+    assert!(updated.steps.iter().all(|s| s.done));
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Verified.")]));
+    let next = provider.share();
+    let mut resume = AgentLoop::new(&f.rook, provider, session);
+    assert_eq!(resume.run("/continue").await.unwrap().stopped, "end_turn");
+    assert!(
+        next.lock().unwrap()[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("[x] second") && m.content.contains("revision 3"))
+    );
+    assert!(f.rook.edit_incomplete_tasks(session, edit(progress.turn, 3)).is_err());
+    let requests = requests.lock().unwrap();
+    let replies = requests
+        .iter()
+        .filter_map(|r| r.messages.last())
+        .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+        .filter_map(|v| v["rook_source"]["content"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert!(replies.iter().any(|m| m == "plan delta revision 2, 1 left: 1=done"), "{replies:?}");
+    assert!(replies.iter().any(|m| m == "revision 2\n- [x] первый\n- [ ] second"), "{replies:?}");
+    assert!(outcome.reply.contains("2. - [ ] second"));
+}
+
+#[tokio::test]
+async fn turn_checklist_advertises_plan_schema_and_retry_reminds_model() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    config.agent.lazy_tools = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("test").unwrap();
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![reply("Unverified draft."), reply("Unverified draft.")]));
+    let requests = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+
+    let outcome = agent.run("Perform work").await.unwrap();
+    assert_eq!(outcome.stopped, "incomplete");
+    assert!(f.rook.last_answer(session, false).is_err());
+    assert_eq!(outcome.steps, 2);
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+
+    let first = &requests[0];
+    let plan = first
+        .tools
+        .iter()
+        .find(|t| t.name == "plan")
+        .expect("lazy_tools + turn_checklist must still advertise the plan tool");
+
+    let schema: &serde_json::Value = &plan.parameters;
+    assert_eq!(schema["type"], "object");
+
+    for (key, required) in
+        [("steps", serde_json::json!(["step"])), ("marks", serde_json::json!(["index", "done"]))]
+    {
+        let array = &schema["properties"][key];
+        assert_eq!(array["minItems"], 1);
+        assert_eq!(array["items"]["required"], required);
+    }
+    assert!(requests[1].messages.last().unwrap().content.contains("Call plan now"));
+    assert!(!outcome.reply.contains("Unverified draft."));
+}
+
+#[tokio::test]
+async fn missing_checklist_retry_can_recover_and_preserves_a_blocker() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("retry").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        reply("Rejected claim"),
+        call("plan", serde_json::json!({"steps":[{"step":"inspect"}]})),
+        reply("Another rejected claim"),
+        call("plan", serde_json::json!({"revision":1,"marks":[{"index":1,"done":true}]})),
+        reply("Final answer"),
+    ]));
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("inspect").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(outcome.reply, "Final answer");
+    let provider = Arc::new(CompletionProvider::new(
+        vec![reply("Need your input.")],
+        vec![reply(r#"{"action":"blocked"}"#)],
+    ));
+    let outcome = AgentLoop::new(&f.rook, provider.clone(), session).run("next task").await.unwrap();
+    assert_eq!(outcome.stopped, "blocked");
+    assert_eq!(outcome.reply, "Need your input.");
+    let requests = provider.work.seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].messages.iter().any(|m| m.content.to_lowercase().contains("rejected claim")));
+}
+
+#[tokio::test]
+async fn missing_checklist_does_not_overwrite_output_or_exceed_the_step_budget() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("bounded").unwrap();
+    let file = f.workspace.path().join("review.txt");
+    std::fs::write(&file, "previous review").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("No evidence")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    agent.max_steps = 1;
+    agent.options.output = Some("review.txt".into());
+    let outcome = agent.run("Review").await.unwrap();
+    assert_eq!(outcome.stopped, "incomplete");
+    assert_eq!(outcome.steps, 1);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "previous review");
+}
+
+#[tokio::test]
+async fn completion_check_distinguishes_planning_from_real_tool_work() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("no-action").unwrap();
+    let provider = Arc::new(CompletionProvider::new(
+        vec![
+            call("plan", serde_json::json!({"steps":[{"step":"write report","done":true}]})),
+            reply("I wrote the file."),
+            call("write_file", serde_json::json!({"path":"actual.txt","content":"verified\n"})),
+            reply("Saved actual.txt."),
+        ],
+        vec![reply(r#"{"action":"continue"}"#), reply(r#"{"action":"finish"}"#)],
+    ));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    agent.policy = Arc::new(
+        rook_tools::policy::Policy::compile(
+            rook_tools::policy::Stance::Assist,
+            &["actual.txt".into()],
+            &[],
+            &[],
+        )
+        .0,
+    );
+    let outcome = agent.run("Create actual.txt").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(std::fs::read_to_string(f.workspace.path().join("actual.txt")).unwrap(), "verified\n");
+    let checks = provider.checks.lock().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert!(checks[0].messages[0].content.contains("no tool action"));
+    assert!(!checks[1].messages[0].content.contains("no tool action"));
+}
+
+#[tokio::test]
+async fn an_unchecked_reply_keeps_the_missing_checklist_failure() {
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("unchecked").unwrap();
+    let provider = Arc::new(CompletionProvider::new(vec![reply("Done.")], vec![reply("invalid")]));
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("inspect").await.unwrap();
+    assert_eq!(outcome.stopped, "completion_unchecked");
+    assert!(outcome.open_questions.iter().any(|q| q.contains("required checklist")));
+}
+
+#[tokio::test]
+async fn completion_check_distinguishes_inspection_from_a_write() {
+    let f = fixture();
+    std::fs::write(f.workspace.path().join("input.txt"), "UNIQUE_READ_PAYLOAD\n").unwrap();
+    let session = f.rook.start_session("inspection").unwrap();
+    let provider = Arc::new(CompletionProvider::new(
+        vec![
+            call("read_file", serde_json::json!({"path":"input.txt"})),
+            reply("I wrote the file."),
+            call("write_file", serde_json::json!({"path":"actual.txt","content":"verified\n"})),
+            reply("Saved actual.txt."),
+        ],
+        vec![reply(r#"{"action":"continue"}"#), reply(r#"{"action":"finish"}"#)],
+    ));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    agent.policy = Arc::new(
+        rook_tools::policy::Policy::compile(
+            rook_tools::policy::Stance::Assist,
+            &["actual.txt".into()],
+            &[],
+            &[],
+        )
+        .0,
+    );
+    let outcome = agent.run("Inspect input.txt and create actual.txt").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(std::fs::read_to_string(f.workspace.path().join("actual.txt")).unwrap(), "verified\n");
+    assert!(provider.work.share().lock().unwrap().iter().any(|request| {
+        request.messages.iter().any(|message| message.content.contains("UNIQUE_READ_PAYLOAD"))
+    }));
+    let checks = provider.checks.lock().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert!(checks[0].messages[0].content.contains("only inspection"));
+    assert!(!checks[1].messages[0].content.contains("only inspection"));
+    for check in checks.iter() {
+        for message in &check.messages {
+            assert!(!message.content.contains("UNIQUE_READ_PAYLOAD"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn completion_check_flags_false_write_after_step_limited_inspection() {
+    let f = fixture();
+    std::fs::write(f.workspace.path().join("input.txt"), "UNIQUE_READ_PAYLOAD\n").unwrap();
+    let session = f.rook.start_session("inspection").unwrap();
+    let provider = Arc::new(CompletionProvider::new(
+        vec![
+            call("read_file", serde_json::json!({"path": "input.txt"})),
+            reply("Read input.txt. No changes yet."), // tool-free summary at the step limit
+            reply("I wrote the file."),
+            call("write_file", serde_json::json!({"path": "actual.txt", "content": "verified\n"})),
+            reply("Saved actual.txt."),
+        ],
+        vec![reply(r#"{"action":"continue"}"#), reply(r#"{"action":"finish"}"#)],
+    ));
+    let policy = Arc::new(
+        rook_tools::policy::Policy::compile(
+            rook_tools::policy::Stance::Assist,
+            &["actual.txt".into()],
+            &[],
+            &[],
+        )
+        .0,
+    );
+
+    // First loop only gets one step: it reads the input and is cut off before any write.
+    let mut first = AgentLoop::new(&f.rook, provider.clone(), session);
+    first.policy = policy.clone();
+    first.max_steps = 1;
+    let truncated = first.run("Inspect input.txt and create actual.txt").await.unwrap();
+    assert_eq!(truncated.stopped, "max_steps");
+    assert!(!f.workspace.path().join("actual.txt").exists());
+
+    // Same session resumes: the model claims a write it never made, so the first
+    // completion check must see an inspection-only history and hint accordingly.
+    let mut second = AgentLoop::new(&f.rook, provider.clone(), session);
+    second.policy = policy;
+    let outcome = second.run("/continue").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(std::fs::read_to_string(f.workspace.path().join("actual.txt")).unwrap(), "verified\n");
+    // A second resumption reads again after a real write in the preceding turn.
+    let later = Arc::new(CompletionProvider::new(
+        vec![call("read_file", serde_json::json!({"path":"actual.txt"})), reply("Saved actual.txt.")],
+        vec![reply(r#"{"action":"finish"}"#)],
+    ));
+    let mut third = AgentLoop::new(&f.rook, later.clone(), session);
+    third.run(rook_core::agent::CARRY_ON).await.unwrap();
+    let later_checks = later.checks.lock().unwrap();
+    assert_eq!(later_checks.len(), 1);
+    assert!(!later_checks[0].messages[0].content.contains("only inspection"));
+    let checks = provider.checks.lock().unwrap();
+    assert_eq!(checks.len(), 2);
+    // Regression: false write claim after inspection-only work must carry the hint.
+    assert!(checks[0].messages[0].content.contains("only inspection"));
+    // Countercase: a real write earlier in the session suppresses the hint.
+    assert!(!checks[1].messages[0].content.contains("only inspection"));
+    for check in checks.iter() {
+        for message in &check.messages {
+            assert!(!message.content.contains("UNIQUE_READ_PAYLOAD"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn continued_request_preserves_accepted_steering_after_lossy_summary() {
+    const A: &str = "USER_CORRECTION_A";
+    const B: &str = "USER_CORRECTION_B";
+
+    let f = fixture_with(Config::default());
+    let session = f.rook.start_session("steering-resume").unwrap();
+    let task = "Produce an inventory of violet widgets.";
+
+    let first = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+    let mut agent = AgentLoop::new(&f.rook, first, session);
+    agent.interjections.say(A);
+    rook_core::message_queue::submit(
+        &f.rook,
+        session,
+        rook_proto::work::Steer { id: "correction-b".into(), text: B.into() },
+    )
+    .unwrap();
+    agent.run(task).await.unwrap();
+
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            rook_store::EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through, "summary":"Earlier progress."}).to_string(),
+        )
+        .unwrap();
+
+    for prompt in ["/continue", rook_core::agent::CARRY_ON, "New unrelated request"] {
+        let provider =
+            Arc::new(CompletionProvider::new(vec![reply("Done.")], vec![reply(r#"{"action":"finish"}"#)]));
+        let requests = provider.work.share();
+        let mut next = AgentLoop::new(&f.rook, provider.clone(), session);
+        if prompt == "/continue" {
+            next.interjections.say("USER_CORRECTION_C");
+        }
+        next.run(prompt).await.unwrap();
+
+        let joined = requests.lock().unwrap()[0]
+            .messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let classified = provider.checks.lock().unwrap()[0].messages.last().unwrap().content.clone();
+
+        let unrelated = prompt == "New unrelated request";
+        for text in [&joined, &classified] {
+            if unrelated {
+                assert!(!text.contains("USER_CORRECTION_C"));
+                assert!(!text.contains(A), "{prompt}: {text}");
+                assert!(!text.contains(B), "{prompt}: {text}");
+            } else {
+                let a = text.find(A).unwrap_or_else(|| panic!("{A} missing for {prompt}: {text}"));
+                let b = text.find(B).unwrap_or_else(|| panic!("{B} missing for {prompt}: {text}"));
+                let c = text.find("USER_CORRECTION_C").expect("latest correction missing");
+                assert!(a < b && b < c, "{prompt}: {text}");
+            }
+        }
+
+        let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+        f.rook
+            .log(
+                session,
+                rook_store::EventKind::Compaction,
+                "test",
+                &serde_json::json!({"through_seq":through, "summary":"Earlier progress."}).to_string(),
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn continuation_excerpts_only_real_user_corrections_across_event_pages() {
+    let f = fixture();
+    let session = f.rook.start_session("bounded steering").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.interjections.say(&format!("START_UPDATE{}END_UPDATE", "ж🙂".repeat(1100)));
+    agent.run("First task").await.unwrap();
+    for _ in 0..132 {
+        f.rook.log(session, rook_store::EventKind::ToolResult, "while running", "NOT_A_CORRECTION").unwrap();
+    }
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            rook_store::EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through,"summary":"Summarized."}).to_string(),
+        )
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+    let requests = provider.share();
+    AgentLoop::new(&f.rook, provider, session).run("/continue").await.unwrap();
+    let requests = requests.lock().unwrap();
+    let reminder = &requests[0].messages.iter().find(|m| m.content.contains("START_UPDATE")).unwrap().content;
+    assert!(reminder.contains("END_UPDATE") && reminder.contains("excerpt"));
+    assert!(!reminder.contains("NOT_A_CORRECTION"));
+    assert!(reminder.matches('ж').count() < 750);
+    assert!(!reminder.contains('\u{fffd}'));
+}
+
+#[tokio::test]
+async fn continuation_pins_only_the_eight_most_recent_accepted_updates() {
+    let f = fixture();
+    let session = f.rook.start_session("recent corrections").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    for i in 0..10 {
+        agent.interjections.say(&format!("UPDATE_{i}"));
+    }
+    agent.run("First task").await.unwrap();
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            rook_store::EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through,"summary":"Summarized."}).to_string(),
+        )
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+    let requests = provider.share();
+    AgentLoop::new(&f.rook, provider, session).run("/continue").await.unwrap();
+    let requests = requests.lock().unwrap();
+    let reminder = &requests[0].messages.iter().find(|m| m.content.contains("UPDATE_9")).unwrap().content;
+    assert!(!reminder.contains("UPDATE_1"));
+    assert!(reminder.contains("UPDATE_2") && reminder.contains("excerpt"));
+    assert_eq!(reminder.matches("UPDATE_").count(), 8);
+}
+
+#[tokio::test]
+async fn continued_request_pages_recover_omissions_without_crossing_task_boundaries() {
+    use rook_store::EventKind;
+    use serde_json::json;
+    let f = fixture();
+    let session = f.rook.start_session("continued request pages").unwrap();
+    let previous = f.rook.log(session, EventKind::UserMessage, "while running", "UNRELATED_UPDATE").unwrap();
+    let task = format!("{}MIDDLE_CONSTRAINT{}", "a".repeat(3400), "b".repeat(3400));
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("Done.")]));
+    let original = provider.share();
+    AgentLoop::new(&f.rook, provider, session).run(&task).await.unwrap();
+    assert!(!original.lock().unwrap()[0].tools.iter().any(|t| t.name == "read_request"));
+    let root = f
+        .rook
+        .store
+        .events(session, previous + 1, 128)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.record.kind == EventKind::UserMessage)
+        .unwrap()
+        .seq;
+    let result = f.rook.log(session, EventKind::ToolResult, "while running", "NOT_A_USER_UPDATE").unwrap();
+    let mut updates = Vec::new();
+    for i in 0..10 {
+        updates.push(
+            f.rook.log(session, EventKind::UserMessage, "while running", &format!("CORRECTION_{i}")).unwrap(),
+        );
+    }
+    let through = *updates.last().unwrap();
+    f.rook
+        .log(
+            session,
+            EventKind::Compaction,
+            "test",
+            &json!({"through_seq":through,"summary":"Progress."}).to_string(),
+        )
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("read_request", json!({"offset":3400,"limit":17})),
+        call("read_request", json!({"event":updates[0]})),
+        call("read_request", json!({"event":result})),
+        call("read_request", json!({"event":previous})),
+        reply("Done."),
+    ]));
+    let seen = provider.share();
+    let outcome = AgentLoop::new(&f.rook, provider, session).run("/continue").await.unwrap();
+    assert_eq!(outcome.tools_called.len(), 4);
+    let requests = seen.lock().unwrap();
+    let start = &requests[0];
+    assert!(start.tools.iter().any(|t| t.name == "read_request"));
+    let prompt = start.messages.iter().map(|m| m.content.as_str()).collect::<String>();
+    assert!(prompt.contains(&format!("read_request {{\"event\":{root}}}")));
+    assert!(prompt.contains(&format!("\"result_id\":{result},")));
+    assert!(!prompt.contains("MIDDLE_CONSTRAINT") && !prompt.contains("CORRECTION_0"));
+    let page = |i: usize| &requests[i].messages.iter().rev().find(|m| m.role == Role::Tool).unwrap().content;
+    let payload = |i| {
+        let outer: serde_json::Value = serde_json::from_str(page(i)).unwrap();
+        serde_json::from_str::<serde_json::Value>(outer["rook_source"]["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(payload(1)["content"], "MIDDLE_CONSTRAINT");
+    assert_eq!(payload(1)["next"], json!({"event":root,"offset":3417,"limit":17}));
+    assert_eq!(payload(2)["content"], "CORRECTION_0");
+    assert_eq!(payload(2)["next"], json!({"event":updates[1],"offset":0}));
+    for i in [3, 4] {
+        assert!(page(i).contains("current task"), "{}", page(i));
+        assert!(!page(i).contains("UNRELATED_UPDATE") && !page(i).contains("NOT_A_USER_UPDATE"));
+    }
+}
+
+#[tokio::test]
+async fn checker_pages_omitted_middle_of_live_correction_without_compaction_or_continue() {
+    use serde_json::json;
+
+    let f = fixture();
+    let session = f.rook.start_session("review live steering").unwrap();
+    std::fs::write(f.workspace.path().join("status.txt"), "Ready.").unwrap();
+
+    // ~13KB live correction: head and tail survive the per-message budget, the
+    // middle is elided and must be reachable through read_request paging.
+    let mut correction = String::from("live correction: CHECK_HEAD\n");
+    correction.push_str(&"filler line\n".repeat(600));
+    let offset = correction.len();
+    correction.push_str("CHECK_MIDDLE\n");
+    correction.push_str(&"filler line\n".repeat(600));
+    correction.push_str("CHECK_TAIL\n");
+    assert!(correction.len() > 12 * 1024);
+
+    struct LiveReview(ScriptedProvider, usize);
+    #[async_trait]
+    impl Provider for LiveReview {
+        fn id(&self) -> &str {
+            "scripted/live-review"
+        }
+        fn context_window(&self) -> usize {
+            64000
+        }
+        async fn complete(&self, request: Request) -> rook_llm::Result<Response> {
+            if self.0.seen.lock().unwrap().len() == 2 && completion_answer(&request).is_none() {
+                assert!(request.tools.iter().any(|t| t.name == "read_request"), "missing recovery tool");
+                let criteria =
+                    request.messages.iter().find(|m| m.content.contains("\"kind\":\"user_goal\"")).unwrap();
+                assert!(criteria.content.contains("CHECK_HEAD") && criteria.content.contains("CHECK_TAIL"));
+                let event = criteria
+                    .content
+                    .split_once("read_request {\"event\":")
+                    .unwrap()
+                    .1
+                    .split_once('}')
+                    .unwrap()
+                    .0
+                    .parse::<u64>()
+                    .unwrap();
+                self.0.seen.lock().unwrap().push(request);
+                return Ok(call("read_request", json!({"event":event, "offset":self.1, "limit":12})));
+            }
+            self.0.complete(request).await
+        }
+    }
+    let script = ScriptedProvider::new(vec![
+        call("read_file", json!({"path":"status.txt"})),
+        reply("Ready."),
+        call("read_file", json!({"path":"status.txt"})),
+        reply("VERDICT: holds"),
+    ]);
+    let seen = script.share();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(LiveReview(script, offset)), session);
+    agent.allow_everything_not_denied();
+    agent.interjections.say(&correction);
+    let outcome = agent.run("Inspect status.txt").await.unwrap();
+    assert_eq!(outcome.compactions, 0);
+    assert!(outcome.open_questions.is_empty(), "{:?}", outcome.open_questions);
+    let requests = seen.lock().unwrap();
+    assert!(requests[3].messages.iter().any(|m| m.role == Role::Tool && m.content.contains("CHECK_MIDDLE")));
+}
+
+#[tokio::test]
+async fn checker_recovers_omitted_parent_corrections_but_they_cannot_prove_the_work() {
+    use rook_store::EventKind;
+    use serde_json::json;
+    for inspect in [false, true] {
+        let f = fixture();
+        let session = f.rook.start_session("review a resumed request").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![reply("Started.")]));
+        AgentLoop::new(&f.rook, provider, session).run("Inspect status.txt").await.unwrap();
+        std::fs::write(f.workspace.path().join("status.txt"), "Ready.").unwrap();
+        let first = f.rook.log(session, EventKind::UserMessage, "while running", "CHECK_FIRST_LINE").unwrap();
+        for i in 0..9 {
+            f.rook.log(session, EventKind::UserMessage, "while running", &format!("UPDATE_{i}")).unwrap();
+        }
+        for _ in 0..140 {
+            f.rook.log(session, EventKind::AssistantMessage, "", "Later observation").unwrap();
+        }
+        let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+        f.rook
+            .log(
+                session,
+                EventKind::Compaction,
+                "test",
+                &json!({"through_seq":through,"summary":"Earlier progress."}).to_string(),
+            )
+            .unwrap();
+        let mut responses = vec![reply("Ready."), call("read_request", json!({"event":first}))];
+        if inspect {
+            responses.push(call("read_file", json!({"path":"status.txt"})));
+        }
+        responses.push(reply("VERDICT: holds"));
+        let provider = Arc::new(ScriptedProvider::new(responses));
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        let outcome = agent.run("/continue").await.unwrap();
+        let requests = seen.lock().unwrap();
+        let review = requests
+            .iter()
+            .find(|r| r.messages.iter().any(|m| m.content.contains("\"kind\":\"user_goal\"")))
+            .unwrap();
+        assert!(review.tools.iter().any(|tool| tool.name == "read_request"));
+        let criteria = review.messages.iter().map(|m| m.content.as_str()).collect::<String>();
+        assert!(criteria.contains(&format!("read_request {{\"event\":{first}}}")));
+        assert!(criteria.contains("UPDATE_8") && !criteria.contains("CHECK_FIRST_LINE"));
+        assert!(
+            requests
+                .last()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.role == Role::Tool && m.content.contains("CHECK_FIRST_LINE"))
+        );
+        assert_eq!(outcome.open_questions.is_empty(), inspect, "{:?}", outcome.open_questions);
+    }
+}
+
+#[tokio::test]
+async fn checker_can_page_the_original_goal_after_switching_to_a_smaller_window() {
+    use rook_store::EventKind;
+    use serde_json::json;
+    const WINDOW: usize = 8192;
+    let f = fixture();
+    let session = f.rook.start_session("smaller review window").unwrap();
+    let task = format!("{}READ_STATUS{}", "a".repeat(18000), "z".repeat(18000));
+    let mut provider = ScriptedProvider::new(vec![reply("Started.")]);
+    provider.window = 64000;
+    AgentLoop::new(&f.rook, Arc::new(provider), session).run(&task).await.unwrap();
+    std::fs::write(f.workspace.path().join("status.txt"), "Ready.").unwrap();
+    let through = f.rook.log(session, EventKind::ToolResult, "read_file", "Ready.").unwrap();
+    f.rook
+        .log(
+            session,
+            EventKind::Compaction,
+            "test",
+            &json!({"through_seq":through,"summary":"Earlier progress."}).to_string(),
+        )
+        .unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        reply("Ready."),
+        call("read_request", json!({"offset":18000,"limit":11})),
+        call("read_file", json!({"path":"status.txt"})),
+        reply("VERDICT: holds"),
+    ]);
+    provider.window = WINDOW;
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.allow_everything_not_denied();
+    let outcome = agent.run("/continue").await.unwrap();
+    assert!(outcome.open_questions.is_empty(), "{:?}", outcome.open_questions);
+    let requests = seen.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.messages.iter().any(|m| m.role == Role::Tool && m.content.contains("READ_STATUS")))
+    );
+    for r in requests.iter() {
+        let messages: usize =
+            r.messages.iter().map(|m| rook_core::context::estimate_tokens(&m.content) + 4).sum();
+        let tools =
+            if r.tools.is_empty() { 0 } else { serde_json::to_vec(&r.tools).unwrap().len().div_ceil(4) };
+        assert!(messages + tools + r.max_output_tokens as usize <= WINDOW);
+    }
 }

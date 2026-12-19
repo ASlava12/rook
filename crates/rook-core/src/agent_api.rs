@@ -91,7 +91,7 @@ impl Rook {
         );
         let timestamp = crate::work::managed::now().to_string();
         let signed = signature(DOMAIN, route, &delivery, &timestamp, &canonical, secret.as_bytes())?;
-        let mut response = self.receive_agent_request(
+        let mut response = self.receive_agent_from(
             crate::inbound::Delivery {
                 route,
                 id: &delivery,
@@ -100,6 +100,7 @@ impl Rook {
                 body: &canonical,
             },
             vault,
+            crate::inbound::Ingress::AgentApi,
         )?;
         response["protocol"] = json!("rook-agent-api-v1");
         response["delivery"] = json!(delivery);
@@ -213,6 +214,20 @@ mod tests {
         let large_reply = json!({"text":"\n".repeat(20000)});
         assert!(serde_json::to_vec(&large_reply).unwrap().len() > rook.config.remote_agents.response_bytes);
         assert!(rook.encode_agent_api_response(&large_reply).is_err());
+    }
+
+    #[test]
+    fn disabled_api_route_retains_pending_work_even_when_peer_route_is_enabled() {
+        let (_root, mut rook, vault) = fixture();
+        let submit = json!({"request":"one","operation":{"action":"submit","text":"Inspect"}});
+        let receipt = call(&rook, &vault, "alpha", submit).unwrap();
+        let id = receipt["result"]["id"].as_str().unwrap();
+        rook.config.remote_agents.api_routes.remove("alpha");
+        assert!(rook.event_workspace(id).is_err());
+        assert!(rook.launch_event(id).is_err());
+        assert_eq!(rook.pending_events().unwrap(), vec![id]);
+        rook.config.remote_agents.api_routes.insert("alpha".into());
+        rook.launch_event(id).unwrap();
     }
 
     #[test]

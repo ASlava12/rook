@@ -25,8 +25,13 @@ In the history viewer, **Shift+B** creates a branch from the selected event.
 For a user message it copies events before that message and loads the complete
 message into the editor. For other events it copies through the selected event
 and continues with an empty editor. Enter submits the edited prompt in the new
-branch; creating the branch does not call the model. Save or clear any existing
-draft and selected attachments first: the editor will not silently replace them.
+branch. Creating the branch does not call the model. Save or clear drafts,
+attachments, queued or retryable messages, recipe and output options first.
+If the original viewer closes, the active chat changes or the editor becomes
+busy before creation finishes, the receipt identifies the saved branch.
+Open it through `/tree`. The current draft stays intact. Quotes from history
+also stay with the chat that requested them. Withdrawing a message from
+`/queue` appends it after the draft. One undo restores the text and cursor.
 Lowercase `b` keeps its existing history back action.
 
 `rook session rename SESSION_ID TITLE` changes a branch name. In the TUI's

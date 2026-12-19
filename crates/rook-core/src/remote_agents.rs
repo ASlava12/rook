@@ -1,4 +1,8 @@
 //! Rook-to-Rook requests over authenticated HTTP and durable scoped ingress.
+pub mod channel;
+pub mod devices;
+pub mod discovery;
+pub mod pairing;
 mod transport;
 use crate::{CoreError, Result};
 use serde::{Deserialize, Serialize};
@@ -13,6 +17,7 @@ pub(crate) const REPLY_DOMAIN: &[u8] = b"rook-a2a-reply-v1\0";
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
+    pub discovery: discovery::Settings,
     pub peers: BTreeMap<String, Peer>,
     pub routes: std::collections::BTreeSet<String>,
     /// Explicit additional consent to bearer HTTP API and MCP access.
@@ -27,6 +32,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: false,
+            discovery: Default::default(),
             peers: BTreeMap::new(),
             routes: Default::default(),
             api_routes: Default::default(),
@@ -87,6 +93,9 @@ impl Peer {
 impl Settings {
     pub fn errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if let Err(message) = self.discovery.targets() {
+            errors.push(format!("remote_agents.discovery: {message}"));
+        }
         for (field, value, low, high) in [
             ("max_peers", self.max_peers, 1, 32),
             ("max_tracked_tasks", self.max_tracked_tasks, 1, 256),

@@ -11,6 +11,8 @@ mod acp;
 mod agent_api;
 mod api;
 mod chat;
+#[cfg(windows)]
+mod controllers;
 mod drain;
 mod inbound;
 mod telegram;
@@ -38,6 +40,10 @@ struct Args {
     /// Serve on a non-loopback address. Requires an explicit --bind.
     #[arg(long)]
     allow_remote: bool,
+    /// Separate TLS endpoint for registered controllers (IP:port). Requires a loopback admin API.
+    #[cfg(windows)]
+    #[arg(long)]
+    controller_bind: Option<SocketAddr>,
 }
 
 pub struct AppState {
@@ -433,6 +439,11 @@ async fn serve() -> Result<()> {
         );
     }
 
+    #[cfg(windows)]
+    if args.controller_bind.is_some() && !bind.is_loopback() {
+        anyhow::bail!("--controller-bind requires a loopback administrative --bind");
+    }
+
     let about = about(&rook);
     let restart_cli =
         std::env::current_exe()?.with_file_name(if cfg!(windows) { "rook.exe" } else { "rook" });
@@ -465,13 +476,18 @@ async fn serve() -> Result<()> {
         chat::trusted_authority,
     ));
 
+    let addr = SocketAddr::new(bind, port);
+    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+    #[cfg(windows)]
+    let controllers = match args.controller_bind {
+        Some(addr) => Some(controllers::start(state.clone(), addr).await?),
+        None => None,
+    };
     let maintenance = tokio::spawn(maintain(state.clone(), config.storage.maintenance_interval_hours));
     let work = tokio::spawn(work::supervise(state.clone()));
     let telegram = tokio::spawn(telegram::run(state.clone()));
     let drain = tokio::spawn(drain::supervise(state.clone()));
 
-    let addr = SocketAddr::new(bind, port);
-    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
     // Where it landed, not where it asked: `--port 0` means the OS chooses, and
     // an address file naming port 0 is one nothing can reach.
     let addr = listener.local_addr().unwrap_or(addr);
@@ -487,7 +503,18 @@ async fn serve() -> Result<()> {
     publish_address(&address_file, &format!("http://{addr}"));
     println!("rook API:     http://{addr}/api/health");
 
-    axum::serve(listener, app).with_graceful_shutdown(shutdown(state.clone())).await.context("serving")?;
+    let stopping = state.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown(stopping).await;
+            #[cfg(windows)]
+            if let Some(task) = controllers {
+                task.abort();
+                let _ = task.await;
+            }
+        })
+        .await
+        .context("serving")?;
     // The store's lock goes before the address file does. A window reads that
     // file as "there is a daemon"; with no file it opens the store itself, and
     // a daemon still holding the lock meets it with the error this ordering

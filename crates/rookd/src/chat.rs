@@ -143,6 +143,10 @@ async fn serve(
     let settings = Arc::new(Settings::new(&*engine.read().await));
     let _ = outbound.send(settings.describe()).await;
 
+    // A client can pipeline the model, effort and prompt without waiting for
+    // acknowledgements. A rejected alias must not fall through to the old route.
+    let mut rejected_model = false;
+
     // Which turn this window is watching, and the task carrying it here. The
     // turn itself is the daemon's; this is only the view of it.
     let mut watching: Option<Watching> = None;
@@ -181,6 +185,9 @@ async fn serve(
         let Message::Text(text) = message else { continue };
         let Ok(incoming) = serde_json::from_str::<ClientMessage>(&text) else { continue };
 
+        if matches!(&incoming, ClientMessage::Setting { name, .. } if name == "model") {
+            rejected_model = true;
+        }
         let permit = match &incoming {
             ClientMessage::Setting { .. } => Some(state.drain.request()),
             ClientMessage::Approval { .. }
@@ -262,14 +269,9 @@ async fn serve(
                                 report_window(&outbound, message).await;
                                 continue;
                             }
-                            report_window(
-                                &outbound,
-                                format!(
-                                    "Model {} saved as revision {}; applies at the next turn boundary",
-                                    receipt.model, receipt.revision
-                                ),
-                            )
-                            .await;
+                            if name == "model" {
+                                rejected_model = false;
+                            }
                             let _ = outbound.send(setting.describe()).await;
                         }
                         Err(error) => report_window(&outbound, error.to_string()).await,
@@ -279,6 +281,9 @@ async fn serve(
                 if let Err(message) = setting.set(&name, &value) {
                     let _ = outbound.send(ChatEvent::Error { message }).await;
                     continue;
+                }
+                if name == "model" {
+                    rejected_model = false;
                 }
                 let mut persistence_error = None;
                 if let Some(session) = watching.as_ref().map(|w| w.session) {
@@ -537,6 +542,15 @@ async fn serve(
                 target: submission_target,
                 options,
             } => {
+                if rejected_model {
+                    report_window(
+                        &outbound,
+                        "Prompt not sent. The model selection failed. Choose an available model and retry."
+                            .into(),
+                    )
+                    .await;
+                    continue;
+                }
                 if submission_id.as_ref().is_some_and(|id| {
                     id.is_empty()
                         || id.len() > 64
@@ -599,12 +613,13 @@ async fn serve(
                             report_window(&outbound, "a new session has no queue target".into()).await;
                             continue;
                         }
-                        rook_core::chat_submission::claim(
+                        let model = settings.model();
+                        rook_core::chat_submission::claim_new(
                             &*engine.read().await,
-                            None,
                             request,
                             &text,
                             &options,
+                            model.as_deref().map(|alias| (alias, settings.effort())),
                         )
                         .map(Some)
                     }

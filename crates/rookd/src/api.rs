@@ -62,6 +62,10 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions", get(sessions))
         .route("/api/attention", get(attention))
         .route("/api/history/recall", post(session_recall).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route(
+            "/api/sessions/{id}/tasks",
+            get(task_progress).post(edit_tasks).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        )
         .route("/api/sessions/{id}/recovery", get(execution).post(acknowledge_operation))
         .route(
             "/api/sessions/{parent}/worktrees/{child}",
@@ -141,6 +145,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/memory/history", get(memory_history))
         .route("/api/memory/diff", get(memory_diff))
         .route("/api/memory/since", get(memory_since))
+        .route("/api/models/offline", get(offline_models))
         .route("/api/models/recheck", post(recheck_models))
         .route("/api/models/prices", get(price_references))
         .route("/api/models/prices/refresh", post(refresh_prices))
@@ -342,9 +347,41 @@ async fn refs(State(s): State<Shared>, Query(q): Query<PrefixQuery>) -> ApiResul
     Ok(Json(Page::new(rook.store.ref_rows(&q.prefix).map_err(CoreError::from)?)))
 }
 
-/// Sessions with their goals folded in. The goal lives in the `kv` table rather
-/// than on `SessionMeta`, because adding a field to a postcard record breaks
-/// every one already written — so it is joined here instead.
+async fn edit_tasks(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    Json(edit): Json<rook_core::execution::TaskEdit>,
+) -> ApiResult<u64> {
+    let session = session_id(&id)?;
+    // Check the operator file at write time. Revocation must also work
+    // while a long-running turn elsewhere prevents the usual config reload.
+    if !rook_core::Config::load_from(s.config_path.clone())
+        .is_ok_and(|c| c.agent.allow_task_edits && c.agent.turn_checklist)
+    {
+        return Err(Fail(
+            StatusCode::FORBIDDEN,
+            ApiError::new("task_edits_disabled", "enable agent.turn_checklist and agent.allow_task_edits"),
+        ));
+    }
+    let revision = s.rook.read().await.edit_incomplete_tasks(session, edit).map_err(|_| {
+        Fail(
+            StatusCode::CONFLICT,
+            ApiError::new(
+                "task_conflict",
+                "requires enabled checklist, valid marks and matching idle incomplete execution",
+            ),
+        )
+    })?;
+    Ok(Json(revision))
+}
+
+async fn task_progress(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+) -> ApiResult<Option<rook_core::execution::TaskProgress>> {
+    Ok(Json(s.rook.read().await.task_progress(session_id(&id)?)?))
+}
+
 async fn execution(
     State(s): State<Shared>,
     Path(id): Path<String>,
@@ -869,6 +906,8 @@ async fn select_model(
     Json(request): Json<rook_core::model_selection::Request>,
 ) -> ApiResult<rook_core::model_selection::Receipt> {
     let session = session_id(&id)?;
+    // A confirmed picker edit may have added the selected alias on disk.
+    s.config_if_changed().await;
     let permit = MODEL_SELECTION_OPS.clone().try_acquire_owned().map_err(|_| {
         Fail(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1268,9 +1307,27 @@ async fn memory(
 /// this one: a terminal that rechecked on its own would clear its own empty
 /// set and leave the daemon believing what it believed a minute ago.
 async fn recheck_models(State(s): State<Shared>) -> ApiResult<Page<rook_core::models::Answered>> {
+    s.config_if_changed().await;
     let vault = rook_core::Vault::load().unwrap_or_else(|_| rook_core::Vault::empty());
     let config = s.rook.read().await.config.clone();
     Ok(Json(Page::new(rook_core::models::recheck(&config, &vault).await)))
+}
+
+async fn offline_models(State(s): State<Shared>) -> ApiResult<Page<rook_core::models::Answered>> {
+    s.config_if_changed().await;
+    let config = s.rook.read().await.config.clone();
+    tokio::task::spawn_blocking(move || {
+        let vault = rook_core::Vault::load().unwrap_or_else(|_| rook_core::Vault::empty());
+        Json(Page::new(rook_core::models::offline_catalog(
+            &config,
+            &vault,
+            &rook_core::paths::home().join("cache"),
+        )))
+    })
+    .await
+    .map_err(|_| {
+        Fail(StatusCode::INTERNAL_SERVER_ERROR, ApiError::new("offline_models", "model cache reader stopped"))
+    })
 }
 
 static PRICE_OPS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
@@ -2672,6 +2729,68 @@ mod tests {
     /// `[agent] model` — the setting people change most — took a restart, and
     /// the restart was something a person had to be told to do rather than
     /// something that happened.
+    #[tokio::test]
+    async fn task_edits_require_live_operator_opt_in_even_after_revocation() {
+        let f = fixture();
+        let path = format!("/api/sessions/{}/tasks", rook_store::format_session_id(f.session));
+        let edit = serde_json::json!({"turn":"old","revision":1,"marks":[{"index":1,"done":true}]});
+        for (setting, status) in [
+            ("false", StatusCode::FORBIDDEN),
+            ("true", StatusCode::CONFLICT),
+            ("false", StatusCode::FORBIDDEN),
+            ("bad", StatusCode::FORBIDDEN),
+        ] {
+            std::fs::write(
+                &f.state.config_path,
+                format!("[agent]\nturn_checklist=true\nallow_task_edits={setting}\n"),
+            )
+            .unwrap();
+            assert_eq!(post(&f, &path, edit.clone()).await.0, status);
+        }
+    }
+
+    #[tokio::test]
+    async fn task_progress_is_empty_before_admission_and_excludes_prompt_text() {
+        let f = fixture();
+        let path = format!("/api/sessions/{}/tasks", rook_store::format_session_id(f.session));
+        let (status, result) = get(&f, &path).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(result.is_null());
+        let (status, _) = get(&f, "/api/sessions/invalid/tasks").await;
+        assert!(status.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn offline_picker_returns_configured_prices_without_secrets_or_synthetic_models() {
+        let f = fixture();
+        let text = "[models.desk]\napi='openai'\nurl='http://127.0.0.1:8123/v1'\nkey='secret:missing'\nmodel='vendor/new'\ninput_usd_per_million=0.25\n";
+        std::fs::write(&f.state.config_path, text).unwrap();
+        let (status, result) = get(&f, "/api/models/offline").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let desk = &result["items"][0];
+        assert_eq!(desk["name"], "desk");
+        assert_eq!(desk["offline"], true);
+        assert_eq!(desk["input_usd_per_million"], 0.25);
+        assert_eq!(desk["serving"], serde_json::json!([]));
+        assert!(desk["refused"].is_null());
+        assert!(!result.to_string().contains("missing"));
+        assert!(!result.to_string().contains("8123"));
+    }
+
+    #[tokio::test]
+    async fn picker_can_select_a_new_alias_before_the_next_turn_starts() {
+        let f = fixture();
+        let path = format!("/api/sessions/{}/model-selection", rook_store::format_session_id(f.session));
+        let text = "[endpoints.lab]\napi='openai'\nurl='http://127.0.0.1:8080/v1'\n[models.added]\nendpoint='lab'\nmodel='vendor/new'\n";
+        std::fs::write(&f.state.config_path, text).unwrap();
+        let (status, result) =
+            post(&f, &path, serde_json::json!({"id":"picker","model":"added","expected_revision":0})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["revision"], 1);
+        assert_eq!(get(&f, &path).await.1["selected"], "added");
+        assert_eq!(f.state.rook.read().await.config.models["added"].model, "vendor/new");
+    }
+
     #[tokio::test]
     async fn a_changed_configuration_is_read_before_the_next_turn() {
         let f = fixture();

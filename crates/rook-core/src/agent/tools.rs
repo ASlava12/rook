@@ -332,6 +332,15 @@ impl<'a> AgentLoop<'a> {
             return (text, failed);
         }
 
+        if call.name == super::request_reader::TOOL {
+            let (text, failed) = match self.read_request(&call.arguments) {
+                Ok(text) => (text, false),
+                Err(error) => (self.vault.redact(&error.to_string()), true),
+            };
+            self.rook.log(self.session, EventKind::ToolResult, &call.name, &text).ok();
+            return (text, failed);
+        }
+
         if call.name == crate::results::READ_RESULT {
             let page_tokens = (self.budget.usable() / 4).max(128);
             match crate::results::read(self.rook, self.session, &call.arguments, page_tokens) {
@@ -479,6 +488,47 @@ impl<'a> AgentLoop<'a> {
         }
 
         if call.name == PLAN {
+            let revision = call.arguments.get("revision").and_then(|v| v.as_u64());
+            let mut active = None;
+            if self.turn_checklist {
+                let Some(journal) = self.execution.as_ref().and_then(std::sync::Weak::upgrade) else {
+                    return ("checklist execution is unavailable".into(), true);
+                };
+                if call.arguments.as_object().is_some_and(|obj| obj.is_empty()) {
+                    return match journal.checklist() {
+                        Ok(plan) => (plan.unwrap_or_else(|| "No plan yet. Supply steps.".into()), false),
+                        Err(error) => (error.to_string(), true),
+                    };
+                }
+                if let Some(value) = call.arguments.get("marks") {
+                    if call.arguments.get("steps").is_some() || revision.is_none() {
+                        return ("send marks with revision, without steps".into(), true);
+                    }
+                    let Ok(marks) = serde_json::from_value::<Vec<crate::execution::Mark>>(value.clone())
+                    else {
+                        return ("marks require index (1-based) and done (boolean)".into(), true);
+                    };
+                    let result = journal.change_checklist(revision, |current| {
+                        crate::execution::apply_marks(current.unwrap_or_default(), &marks)
+                    });
+                    let (rev, plan) = match result {
+                        Ok(saved) => saved,
+                        Err(error) => return (error.to_string(), true),
+                    };
+                    let left = plan.lines().filter(|l| l.starts_with("- [ ] ")).count();
+                    let changed = marks
+                        .iter()
+                        .map(|m| format!("{}={}", m.index, if m.done { "done" } else { "open" }))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let said = format!(
+                        "plan delta revision {rev}, {left} left: {changed}\nplan kept, {left} step(s) left:\n{plan}"
+                    );
+                    self.rook.log(self.session, EventKind::ToolResult, PLAN, &said).ok();
+                    return (said, false);
+                }
+                active = Some(journal);
+            }
             let Some(steps) = call
                 .arguments
                 .get("steps")
@@ -508,14 +558,28 @@ impl<'a> AgentLoop<'a> {
                 ));
             }
             let plan = self.vault.redact(&list.join("\n"));
-            if self.turn_checklist {
-                if plan.len() > 3800 {
-                    return ("shorten the checklist to 3800 UTF-8 bytes".into(), true);
+            let said = if let Some(journal) = active {
+                let saved = journal.change_checklist(revision, |current| {
+                    if let Some(old) = current {
+                        let mut new = plan.lines();
+                        for line in old.lines() {
+                            if new.next().and_then(|l| l.get(6..)) != line.get(6..) {
+                                return Err("preserve existing steps in order. Use marks for progress or append new steps".into());
+                            }
+                        }
+                    }
+                    Ok(plan.clone())
+                });
+                match saved {
+                    Ok((rev, _)) => format!("revision {rev}\nplan kept, {left} step(s) left:\n{plan}"),
+                    Err(error) => return (format!("could not save checklist: {error}"), true),
                 }
-            } else if let Err(e) = self.rook.set_plan(self.session, &plan) {
-                return (format!("could not keep the plan: {e}"), true);
-            }
-            let said = format!("plan kept, {left} step(s) left:\n{plan}");
+            } else {
+                if let Err(e) = self.rook.set_plan(self.session, &plan) {
+                    return (format!("could not keep the plan: {e}"), true);
+                }
+                format!("plan kept, {left} step(s) left:\n{plan}")
+            };
             self.rook.log(self.session, EventKind::ToolResult, PLAN, &said).ok();
             return (said, false);
         }

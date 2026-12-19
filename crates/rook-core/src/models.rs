@@ -557,7 +557,32 @@ pub(crate) fn catalog_scope(config: &Config, vault: &Vault, name: &str) -> Resul
 // A capability edit invalidates observations, not the user's durable model
 // selection. Endpoint/model/credential/proxy changes still require reselection.
 pub(crate) fn selection_scope(config: &Config, vault: &Vault, name: &str) -> Result<String, LlmError> {
-    source_scope(config, vault, name, false)
+    use sha2::{Digest, Sha256};
+
+    // Bind the ordered list actually available to the main provider. An
+    // unrelated catalog entry must not invalidate an existing selection.
+    let primary = source_scope(config, vault, name, false)?;
+    let endpoints = endpoints_for(config, vault, name)?;
+    let implementation = config
+        .models
+        .get(name.trim())
+        .map(|source| source.implementation_model.as_str())
+        .filter(|target| !target.is_empty());
+    if endpoints.len() == 1 && implementation.is_none() {
+        // Preserve the saved hash for existing single-source sessions.
+        return Ok(primary);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"rook-selection-routes-v1");
+    digest.update(primary);
+    for endpoint in endpoints.iter().skip(1) {
+        digest.update(source_scope(config, vault, &endpoint.name, false)?);
+    }
+    if let Some(target) = implementation {
+        digest.update(b"implementation");
+        digest.update(source_scope(config, vault, target, false)?);
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn source_scope(config: &Config, vault: &Vault, name: &str, capabilities: bool) -> Result<String, LlmError> {
@@ -627,17 +652,48 @@ pub struct Answered {
     /// `Duration`, because this crosses the daemon's api and a duration on the
     /// wire is two fields nobody reads.
     pub took_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_usd_per_million: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_usd_per_million: Option<f64>,
     /// The models it listed. Empty from an endpoint that answered but lists
     /// none, which some do, so it is not the same question as whether it is
     /// there.
     pub serving: Vec<String>,
+    /// Operator-defined endpoint alias only. Never return addresses or keys.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub configured_model: String,
+    /// Current alias only. Never serialize custom reasoning mappings into the picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_levels: Option<Vec<rook_llm::Effort>>,
+    /// Parallel to serving, with only explicit provider metadata. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<ModelDetails>,
     /// What went wrong, where something did.
     pub refused: Option<String>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModelDetails {
+    pub context: Option<usize>,
+    pub tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+}
+
 impl Answered {
     pub fn answering(&self) -> bool {
-        self.refused.is_none()
+        !self.offline && self.refused.is_none()
     }
 }
 
@@ -655,31 +711,86 @@ impl Answered {
 /// answer, and each of those costs the connect timeout. Four of them in a row
 /// is a minute of a person watching nothing.
 pub async fn recheck(config: &Config, vault: &Vault) -> Vec<Answered> {
+    refresh_catalog(config, vault, &crate::paths::home().join("cache")).await
+}
+
+pub async fn refresh_catalog(config: &Config, vault: &Vault, directory: &std::path::Path) -> Vec<Answered> {
     rook_llm::answering_again(None);
     let asking = config.models.keys().map(|name| async move {
         let started = std::time::Instant::now();
-        let built = endpoint_for(config, vault, name).and_then(|found| match found {
-            Some(endpoint) => rook_llm::from_endpoints_with(
-                vec![endpoint],
-                config.agent.stream_idle(),
-                rook_llm::Prefer::AsConfigured,
-            ),
-            None => Err(LlmError::Other(format!("{name} describes no endpoint"))),
-        });
-        let (serving, refused) = match built {
-            // Its models rather than `reachable`, because the list is the
-            // useful half of the answer: an endpoint that is up and serving
-            // something other than what the file names is a different problem
-            // from one that is down, and they look the same otherwise.
-            Ok(provider) => match provider.models_with(config.model_catalog.limits).await {
-                Ok(models) => (models.into_iter().map(|m| m.id).collect(), None),
-                Err(why) => (Vec::new(), Some(why.to_string())),
-            },
-            Err(why) => (Vec::new(), Some(why.to_string())),
-        };
-        Answered { name: name.clone(), took_ms: started.elapsed().as_millis() as u64, serving, refused }
+        let result = crate::model_catalog::discover(
+            config,
+            vault,
+            name,
+            crate::model_catalog::Mode::Refresh,
+            directory,
+        )
+        .await;
+        answer(config, name, result.map(Some), Some(started.elapsed().as_millis() as u64))
     });
     futures_util::future::join_all(asking).await
+}
+
+pub fn offline_catalog(config: &Config, vault: &Vault, directory: &std::path::Path) -> Vec<Answered> {
+    let lookup = crate::model_catalog::offline_listings(config, vault, directory);
+    config.models.keys().map(|name| answer(config, name, lookup(name), None)).collect()
+}
+
+fn answer(
+    config: &Config,
+    name: &str,
+    result: rook_llm::Result<Option<crate::model_catalog::Listing>>,
+    elapsed: Option<u64>,
+) -> Answered {
+    let source = &config.models[name];
+    let (listing, refused) = match result {
+        Ok(listing) => (listing, None),
+        Err(why) => (None, Some(why.to_string())),
+    };
+    let cache_age_secs = listing.as_ref().filter(|_| elapsed.is_none()).and_then(|l| l.age_secs);
+    let stale =
+        listing.as_ref().is_some_and(|l| matches!(l.origin, crate::model_catalog::Origin::StaleCache));
+    let models = listing.map(|l| l.models).unwrap_or_default();
+    // Match native model aliases just as generation does. A stale listing
+    // remains useful for browsing but must not constrain the user's choices.
+    let metadata = match checked_address(config, name, source) {
+        Ok((address, rook_llm::Api::OpenAi | rook_llm::Api::Responses)) => {
+            address.metadata_api.resolved(name)
+        }
+        _ => rook_llm::MetadataApi::None,
+    };
+    let mut facts = models
+        .iter()
+        .find(|m| !stale && metadata.matches_model(name, &m.id, source.model.trim()))
+        .map(|m| m.capabilities.clone())
+        .unwrap_or_default();
+    if let Some(settings) = &source.reasoning {
+        settings.apply(&mut facts);
+    }
+    let details = models
+        .iter()
+        .map(|m| ModelDetails {
+            context: m.context_window,
+            tools: m.capabilities.tools,
+            reasoning: m.capabilities.reasoning,
+        })
+        .collect();
+    Answered {
+        name: name.into(),
+        endpoint: source.endpoint.trim().to_owned(),
+        configured_model: source.model.trim().to_owned(),
+        configured_reasoning: facts.reasoning,
+        configured_levels: facts.effort_levels,
+        took_ms: elapsed.unwrap_or_default(),
+        offline: elapsed.is_none(),
+        cache_age_secs,
+        stale,
+        input_usd_per_million: source.input_usd_per_million,
+        output_usd_per_million: source.output_usd_per_million,
+        serving: models.into_iter().map(|m| m.id).collect(),
+        details,
+        refused,
+    }
 }
 
 /// The endpoints to offer where nobody has chosen one, and nothing otherwise.

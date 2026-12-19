@@ -1,5 +1,8 @@
 //! Authenticated event data, durable delivery receipts and ordinary task admission.
 mod auth;
+mod controller;
+use crate::remote_agents::devices::Registry;
+pub(crate) use controller::ResultSnapshot;
 mod peer;
 mod settings;
 use crate::{CoreError, Result, Rook, work::managed};
@@ -29,9 +32,22 @@ pub(crate) struct SourceRef {
     pub object: String,
     pub receipt: String,
 }
+// Set by the authenticated entry point, never by the event payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Ingress {
+    Webhook,
+    Peer,
+    AgentApi,
+    Controller { registration: [u8; 16], expires_at: u64 },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
+    // Older receipts did not record their transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ingress: Option<Ingress>,
     id: String,
     route: String,
     delivery: String,
@@ -101,6 +117,10 @@ fn view(rook: &Rook, receipt: &Receipt) -> Result<Value> {
 impl Rook {
     /// Verify exact request bytes before any delivery/session/task effect.
     pub fn receive_event(&self, request: Delivery<'_>, vault: &crate::Vault) -> Result<Value> {
+        self.receive_from(request, vault, Ingress::Webhook)
+    }
+
+    fn receive_from(&self, request: Delivery<'_>, vault: &crate::Vault, ingress: Ingress) -> Result<Value> {
         let Delivery { route, id: delivery, timestamp, signature, body } = request;
         let settings = &self.config.inbound;
         if !settings.enabled || !settings.errors().is_empty() {
@@ -120,9 +140,21 @@ impl Rook {
         let payload_utf8 = std::str::from_utf8(body).map_err(|_| bad("event body must be UTF-8 JSON"))?;
         let hash = ObjectId::of(body).to_hex();
         let _lock = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let _controller_lock = if let Ingress::Controller { registration, expires_at } = ingress {
+            let registry = Registry::operator();
+            let guard = registry.lock().map_err(|e| bad(e.to_string()))?;
+            registry.validate_task(&registration, route, &self.config).map_err(|e| bad(e.to_string()))?;
+            if managed::now() >= expires_at {
+                return Err(bad("controller request expired"));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let (old, mut book) = read(self)?;
         if let Some(saved) = book.receipts.iter().find(|r| r.route == route && r.delivery == delivery) {
-            if saved.body_hash != hash {
+            self.receipt_route(saved)?;
+            if saved.ingress.is_some_and(|origin| origin != ingress) || saved.body_hash != hash {
                 return Err(bad("delivery ID was already used with different bytes"));
             }
             return Ok(ack(saved, true));
@@ -146,6 +178,7 @@ impl Rook {
             SOURCE_BYTES,
         )?;
         let receipt = Receipt {
+            ingress: Some(ingress),
             id: id.clone(),
             route: route.into(),
             delivery: delivery.into(),
@@ -182,6 +215,10 @@ impl Rook {
     /// Durable inspection is available even while the ingress is disabled.
     pub fn event_request(&self, request: Request) -> Result<Value> {
         let _lock = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        self.event_request_locked(request)
+    }
+
+    fn event_request_locked(&self, request: Request) -> Result<Value> {
         let (old, mut book) = read(self)?;
         let forgetting = matches!(request, Request::Forget { .. });
         let result: Result<Value> = match request {
@@ -217,10 +254,21 @@ impl Rook {
                     json!({"id":id,"session":r.source.session,"object":r.source.object,"offset":offset,"total_bytes":raw.len(),"next_offset":(end<raw.len()).then_some(end),"bytes_base64":base64::engine::general_purpose::STANDARD.encode(&raw[offset..end])}),
                 )
             }
-            Request::Inspect { id } => view(
-                self,
-                book.receipts.iter().find(|r| r.id == id).ok_or_else(|| bad("event receipt not found"))?,
-            ),
+            Request::Inspect { id } => {
+                let receipt = book
+                    .receipts
+                    .iter()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| bad("event receipt not found"))?;
+                let mut details = view(self, receipt)?;
+                details["ingress"] = json!(receipt.ingress);
+                if receipt.state == "pending"
+                    && let Err(error) = self.receipt_route(receipt)
+                {
+                    details["route_error"] = json!(error.to_string());
+                }
+                Ok(details)
+            }
             Request::Cancel { id } | Request::Forget { id } => {
                 let index = book
                     .receipts
@@ -228,6 +276,11 @@ impl Rook {
                     .position(|r| r.id == id)
                     .ok_or_else(|| bad("event receipt not found"))?;
                 let receipt = &book.receipts[index];
+                if forgetting
+                    && matches!(receipt.ingress,Some(Ingress::Controller{expires_at,..}) if expires_at>managed::now())
+                {
+                    return Err(bad("controller replay window still open"));
+                }
                 if forgetting && receipt.state == "pending" {
                     return Err(bad("cancel a pending delivery before forgetting its deduplication receipt"));
                 }
@@ -267,17 +320,47 @@ impl Rook {
         let (_, book) = read(self)?;
         Ok(book.receipts.iter().filter(|r| r.state == "pending").map(|r| r.id.clone()).collect())
     }
-    /// The daemon supplies the trusted workspace engine; payload cannot select it.
+    // A route name can be reassigned. Compare the current canonical path
+    // directly to the admission snapshot: resolving the snapshot again
+    // could follow a replacement symlink into an unrelated workspace.
+    fn receipt_route(&self, receipt: &Receipt) -> Result<&Route> {
+        let settings = &self.config.inbound;
+        let remote = &self.config.remote_agents;
+        if let Some(Ingress::Controller { registration, .. }) = receipt.ingress {
+            Registry::operator()
+                .validate_task(&registration, &receipt.route, &self.config)
+                .map_err(|e| bad(e.to_string()))?;
+        }
+        if matches!(receipt.ingress, Some(Ingress::Peer | Ingress::AgentApi))
+            && (!remote.enabled
+                || !remote.routes.contains(&receipt.route)
+                || (receipt.ingress == Some(Ingress::AgentApi)
+                    && !remote.api_routes.contains(&receipt.route))
+                || !remote.errors().is_empty())
+        {
+            return Err(bad("remote task route disabled or invalid"));
+        }
+        let current = settings
+            .routes
+            .get(&receipt.route)
+            .filter(|route| settings.enabled && route.secret == receipt.handler.secret)
+            .ok_or_else(|| bad("inbound route disabled, removed or reassigned"))?;
+        let path = std::path::Path::new(&current.workspace)
+            .canonicalize()
+            .map_err(|_| bad("inbound route workspace unavailable"))?;
+        if path != std::path::Path::new(&receipt.handler.workspace) || !path.is_dir() {
+            return Err(bad("inbound route workspace changed or unavailable"));
+        }
+        Ok(current)
+    }
+
+    /// Check the route before the daemon opens a workspace engine.
     pub fn event_workspace(&self, id: &str) -> Result<String> {
         let (_, book) = read(self)?;
-        Ok(book
-            .receipts
-            .iter()
-            .find(|r| r.id == id)
-            .ok_or_else(|| bad("event receipt not found"))?
-            .handler
-            .workspace
-            .clone())
+        let receipt =
+            book.receipts.iter().find(|r| r.id == id).ok_or_else(|| bad("event receipt not found"))?;
+        self.receipt_route(receipt)?;
+        Ok(receipt.handler.workspace.clone())
     }
     pub fn launch_event(&self, id: &str) -> Result<Value> {
         if !self.config.inbound.errors().is_empty() {
@@ -291,17 +374,17 @@ impl Rook {
         if receipt.state != "pending" {
             return view(self, &receipt);
         }
-        if !self.config.inbound.enabled || !self.config.inbound.routes.contains_key(&receipt.route) {
-            return Err(bad("event handler is disabled or removed; pending delivery remains retained"));
-        }
-        if self.workspace.canonicalize().ok()
-            != std::path::Path::new(&receipt.handler.workspace).canonicalize().ok()
-        {
+        // Serialize the last authorization check and task transition with revocation.
+        let _guard = matches!(receipt.ingress, Some(Ingress::Controller { .. }))
+            .then(|| Registry::operator().lock())
+            .transpose()
+            .map_err(|e| bad(e.to_string()))?;
+        let current = self.receipt_route(&receipt)?;
+        let workspace = self.workspace.canonicalize().map_err(|_| bad("task workspace unavailable"))?;
+        if workspace != std::path::Path::new(&receipt.handler.workspace) {
             return Err(bad("event workspace does not match the configured task engine"));
         }
         source_bytes(self, &receipt.source)?;
-        let current =
-            self.config.inbound.routes.get(&receipt.route).ok_or_else(|| bad("event handler removed"))?;
         let config = &self.config.work;
         let tighten =
             |configured: u64, frozen: u64| if configured == 0 { frozen } else { configured.min(frozen) };

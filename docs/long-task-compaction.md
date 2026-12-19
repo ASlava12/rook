@@ -37,6 +37,46 @@ failed analysis and decisions against an approach. Continuing a task depends on
 those distinctions: an accepted correction supersedes the earlier plan, an
 unanswered question remains open, and a rejected approach keeps its reason.
 
+## Goal and tool evidence in bounded excerpts
+
+Compaction and goal checks share a transcript renderer. When the newest
+events displace the latest substantive user entry in the admitted span,
+the renderer reserves up to a quarter of its budget (at most 1,024 estimated
+tokens) for that entry, starting at budgets of 256 tokens. Plain continuation
+commands and their expanded reminder do not replace the instruction.
+The excerpt keeps source order, marks gaps and flags bodies already shortened
+during acquisition. The checker still has a bounded source window. An
+instruction outside that window must be recovered from session history.
+
+The goal checker reads up to 128 timing notes while scanning the captured
+stage backwards. It links a dispatch to its exact result sequence within
+the following 16 events, before the captured boundary. Only the failure
+flag enters the rendered record. Missing or cancelled measurements remain
+unknown. A completed dispatch alone cannot establish that a background job
+finished. File changes and current state still require their own evidence.
+
+## Checking an explicit continuation
+
+For an explicit `/continue`, Rook reopens the original user event using
+the saved sequence and body identity. The automatic goal check uses that
+event as the start of the task. Its coverage still caps the reverse scan at
+1,024 events and retains at most 128 entries. The checker receives a
+`session_recall` hint for the most recent prior tool result found while
+reading accepted corrections. It also receives the current turn boundary,
+so a lack of new writes does not erase previous work.
+
+An autonomous continuation can reach goal review even when the resumed
+model returns an answer without calling another tool. This applies when
+there is a prior tool result or the correction scan ended with an excerpt.
+Ordinary new requests continue to use their own admission boundary.
+A saved result records what happened earlier. The checker may still need
+to inspect current state to judge whether the user's goal is met.
+
+When its equipment allows `read_result`, the resuming agent also receives
+a pointer to the most recent saved result found in the same scan. The
+first page hint requests at most 1,024 bytes. No result body is copied
+into the reminder.
+
 ## Active requests across the compaction boundary
 
 A running or recovered turn uses the event number saved when its user message

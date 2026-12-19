@@ -1,6 +1,7 @@
 //! A bounded view of the current context estimate and a saved request attempt.
 
 use std::fmt::Write;
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -10,50 +11,126 @@ use rook_core::ContextUsage;
 
 use crate::source::Source;
 
+struct Snapshot {
+    text: String,
+    compaction_event: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct ContextPane {
-    session: Option<u128>,
+    owner: (u64, Option<u128>),
     window: Option<usize>,
     text: String,
-    scroll: u16,
+    scroll: super::ParagraphScroll,
+    compaction_event: Option<u64>,
+    pending: Option<Receiver<anyhow::Result<Snapshot>>>,
+    refresh: bool,
+}
+
+fn read(
+    source: &Source,
+    id: u128,
+    window: Option<usize>,
+) -> anyhow::Result<Receiver<anyhow::Result<Snapshot>>> {
+    let source = source.panel_reader()?;
+    let (send, receive) = sync_channel(1);
+    std::thread::Builder::new().name("rook-context".into()).spawn(move || {
+        let result = source
+            .context_usage(id, window, source.workspace())
+            .map(|usage| Snapshot { text: describe(&usage), compaction_event: usage.compaction_event });
+        let _ = send.send(result);
+    })?;
+    Ok(receive)
 }
 
 impl ContextPane {
-    pub(super) fn open(&mut self, source: &Source, session: Option<u128>, window: Option<usize>) {
-        self.session = session;
+    pub(super) fn open(&mut self, source: &Source, epoch: u64, session: Option<u128>, window: Option<usize>) {
+        self.owner = (epoch, session);
         self.window = window;
-        self.scroll = 0;
-        self.text = match session {
-            Some(session) => match source.context_usage(session, window, source.workspace()) {
-                Ok(usage) => describe(&usage),
-                Err(error) => format!("Could not read session context: {error}"),
-            },
-            None => "Start or resume a conversation to inspect its context.".into(),
+        self.scroll.jump(0);
+        self.compaction_event = None;
+        self.text = if session.is_some() {
+            "Reading context...".into()
+        } else {
+            "Start or resume a conversation to inspect its context.".into()
         };
+        self.refresh = true;
+        self.poll(source, epoch, session);
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, source: &Source) -> bool {
+    pub(super) fn poll(&mut self, source: &Source, epoch: u64, session: Option<u128>) {
+        if self.owner != (epoch, session) {
+            self.open(source, epoch, session, self.window);
+            return;
+        }
+        // Keep one in-flight read. A new open or refresh supersedes its
+        // result, even if the session ID is unchanged but the window changed.
+        if let Some(rx) = self.pending.take() {
+            let result = match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.pending = Some(rx);
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("context reader interrupted")),
+                Ok(result) => result,
+            };
+            if !self.refresh {
+                let snapshot = result.unwrap_or_else(|e| Snapshot {
+                    text: format!("Could not read session context. Press r to retry. {e}"),
+                    compaction_event: None,
+                });
+                self.text = snapshot.text;
+                self.compaction_event = snapshot.compaction_event;
+            }
+        }
+        if std::mem::take(&mut self.refresh)
+            && let Some(id) = session
+        {
+            self.compaction_event = None;
+            match read(source, id, self.window) {
+                Ok(rx) => self.pending = Some(rx),
+                Err(e) => self.text = format!("Could not start context reader. Press r to retry. {e}"),
+            }
+        }
+    }
+
+    pub(super) fn summary(&self, epoch: u64, session: Option<u128>) -> Option<u64> {
+        if self.owner != (epoch, session) || self.refresh || self.pending.is_some() {
+            return None;
+        }
+        self.compaction_event
+    }
+
+    pub(super) fn scroll(&mut self, by: i16) {
+        self.scroll.moves.push(by);
+    }
+
+    pub(super) fn key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return true,
-            KeyCode::Char('r') => self.open(source, self.session, self.window),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
-            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll = self.scroll.saturating_add(12),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(12),
-            KeyCode::Home => self.scroll = 0,
+            KeyCode::Char('r') => self.refresh = true,
+            KeyCode::Down | KeyCode::Char('j') => self.scroll(1),
+            KeyCode::Up | KeyCode::Char('k') => self.scroll(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll(12),
+            KeyCode::PageUp => self.scroll(-12),
+            KeyCode::Home => self.scroll.jump(0),
+            KeyCode::End => self.scroll.jump(u16::MAX),
             _ => {}
         }
         false
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
-        frame.render_widget(
-            Paragraph::new(self.text.as_str())
-                .block(super::bordered(" context · r refreshes the recorded request "))
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0)),
-            area,
-        );
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, epoch: u64, session: Option<u128>) {
+        let current = self.owner == (epoch, session);
+        let text = if current { self.text.as_str() } else { "Reading context..." };
+        let title = if self.pending.is_some() || self.refresh || !current {
+            " context · refreshing... "
+        } else {
+            " context · r refreshes the recorded request "
+        };
+        let body = Paragraph::new(text).wrap(Wrap { trim: false });
+        let offset = self.scroll.offset(&body, area);
+        frame.render_widget(body.block(super::bordered(title)).scroll((offset, 0)), area);
     }
 }
 
@@ -76,6 +153,9 @@ fn describe(usage: &ContextUsage) -> String {
     let _ = writeln!(text, "Logged over session: ~{} tokens", usage.logged_tokens);
     if usage.replay_from > 0 {
         let _ = writeln!(text, "Live replay starts at event #{} after the last summary", usage.replay_from);
+    }
+    if let Some(seq) = usage.compaction_event {
+        let _ = writeln!(text, "Press s to open the saved summary at event #{seq}.");
     }
     for (kind, row) in &usage.by_kind {
         let _ = writeln!(text, "  {kind:<16} {:>4} events · ~{} tokens", row.events, row.tokens);
@@ -158,6 +238,15 @@ fn describe(usage: &ContextUsage) -> String {
 mod tests {
     use super::*;
 
+    fn wait(pane: &mut ContextPane, source: &Source, session: u128) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while pane.pending.is_some() || pane.refresh {
+            pane.poll(source, 1, Some(session));
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn pane_reads_a_saved_request_with_deferred_tools_from_the_local_source() {
         let home = tempfile::tempdir().unwrap();
@@ -192,7 +281,8 @@ mod tests {
         let rook = std::sync::Arc::new(rook);
         let source = Source::Local(rook.clone());
         let mut pane = ContextPane::default();
-        pane.open(&source, Some(session), None);
+        pane.open(&source, 1, Some(session), None);
+        wait(&mut pane, &source, session);
         assert!(pane.text.contains("Last request attempt · event #0 · historical snapshot"));
         assert!(pane.text.contains("camera__shot"));
         assert!(pane.text.contains("1 deferred via mcp_tools / mcp_call"));
@@ -201,7 +291,8 @@ mod tests {
 
         let response = serde_json::json!({"selected":"analysis","phase":"implementation","dispatch":{"provider":"physical","model":"target","input_includes_cache":true},"reported_model":"echo","usage":{"input_tokens":200,"output_tokens":7,"cache_read_tokens":80,"cache_write_tokens":10},"complete":true,"elapsed_ms":120});
         rook.log(session, rook_store::EventKind::Note, "rook:model-route:v1", &response.to_string()).unwrap();
-        pane.key(KeyEvent::new(KeyCode::Char('r'), ratatui::crossterm::event::KeyModifiers::NONE), &source);
+        pane.key(KeyEvent::new(KeyCode::Char('r'), ratatui::crossterm::event::KeyModifiers::NONE));
+        wait(&mut pane, &source, session);
         assert!(pane.text.contains("Selected: analysis · phase implementation"));
         assert!(pane.text.contains("Dispatched: physical / target"));
         assert!(pane.text.contains("Reported model: echo"));
@@ -240,9 +331,137 @@ mod tests {
             &older_format.to_string(),
         )
         .unwrap();
-        pane.key(KeyEvent::new(KeyCode::Char('r'), ratatui::crossterm::event::KeyModifiers::NONE), &source);
+        pane.key(KeyEvent::new(KeyCode::Char('r'), ratatui::crossterm::event::KeyModifiers::NONE));
+        wait(&mut pane, &source, session);
         assert!(pane.text.contains("Last request attempt · event #2 · historical snapshot"));
         assert!(pane.text.contains("scripted/next"));
         assert!(!pane.text.contains("camera__shot"));
+        assert_eq!(pane.summary(1, Some(session)), None);
+    }
+    #[test]
+    fn context_pane_shows_error_then_recovers_on_retry() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let source = Source::panel_fixture(format!("http://{}", listener.local_addr().unwrap()));
+
+        let serve = |status: &str, body: &str| -> String {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "timed out waiting for context request");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.is_empty() || header == "\r\n" || header == "\n" {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+            request
+        };
+
+        let mut pane = ContextPane::default();
+        pane.open(&source, 1, Some(42), Some(8192));
+        assert!(pane.pending.is_some(), "open should start a pending request");
+
+        let id = rook_store::format_session_id(42);
+        let prefix = format!("GET /api/sessions/{id}/context?");
+
+        let request = serve("503 Service Unavailable", "{\"error\":\"unavailable\"}");
+        assert!(request.starts_with(&prefix), "unexpected request: {request}");
+        assert!(request.contains("workspace="), "unexpected request: {request}");
+        assert!(request.contains("window=8192"), "unexpected request: {request}");
+
+        wait(&mut pane, &source, 42);
+        assert!(pane.text.contains("Could not read"), "pane text: {}", pane.text);
+
+        pane.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        pane.poll(&source, 1, Some(42));
+
+        let body = "{\"window\":8192,\"usable\":6144,\"compact_at\":4096,\"logged_tokens\":777,\"live_tokens\":500,\"needs_compaction\":false,\"compactions\":0,\"replay_from\":0,\"by_kind\":[]}";
+        let request = serve("200 OK", body);
+        assert!(request.starts_with(&prefix), "unexpected request: {request}");
+        assert!(request.contains("workspace="), "unexpected request: {request}");
+        assert!(request.contains("window=8192"), "unexpected request: {request}");
+
+        wait(&mut pane, &source, 42);
+        assert!(pane.text.contains("Window 8192"), "pane text: {}", pane.text);
+
+        assert_eq!(pane.summary(1, Some(42)), None, "older daemon omitted the link");
+        pane.open(&source, 1, Some(42), None);
+        for _ in 0..50 {
+            pane.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+            pane.poll(&source, 1, Some(42));
+        }
+        pane.open(&source, 2, Some(43), Some(4096));
+        assert!(pane.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(serve("200 OK", body).starts_with(&prefix));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.refresh {
+            pane.poll(&source, 2, Some(43));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!pane.text.contains("Window 8192"));
+        let current = body.replace("8192", "4096").replace(
+            "\"compactions\":0,\"replay_from\":0",
+            "\"compactions\":2,\"replay_from\":7,\"compaction_event\":21",
+        );
+        let request = serve("200 OK", &current);
+        assert!(request.contains(&rook_store::format_session_id(43)));
+        assert!(request.contains("window=4096"));
+        while pane.pending.is_some() {
+            pane.poll(&source, 2, Some(43));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pane.text.contains("Window 4096"));
+        assert!(pane.text.contains("saved summary at event #21"));
+        assert_eq!(pane.summary(2, Some(43)), Some(21));
+        assert_eq!(pane.summary(1, Some(42)), None);
+        assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_last_rendered_row() {
+        let mut pane = ContextPane {
+            text: (1..=12).map(|i| format!("item {i}")).collect::<Vec<_>>().join("\n"),
+            ..Default::default()
+        };
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 6)).unwrap();
+        pane.scroll(300);
+        terminal.draw(|frame| pane.draw(frame, frame.area(), 0, None)).unwrap();
+        assert_eq!(pane.scroll.row, 8);
+        pane.scroll(300);
+        pane.scroll(-3);
+        terminal.draw(|frame| pane.draw(frame, frame.area(), 0, None)).unwrap();
+        assert_eq!(pane.scroll.row, 5);
+        pane.scroll(-300);
+        terminal.draw(|frame| pane.draw(frame, frame.area(), 0, None)).unwrap();
+        assert_eq!(pane.scroll.row, 0);
     }
 }

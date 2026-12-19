@@ -28,6 +28,22 @@ Configuration checking and model selection reject missing targets and chains
 before starting a request. An empty `implementation_model` preserves ordinary
 selection, including existing configuration files.
 
+## Reconfirming a saved session choice
+
+An explicit session selection records the primary source, the ordered
+available main fallbacks and the implementation target. When a later turn
+loads a different route, select the model again with F10 or `/model` to
+confirm the change. Review the configured targets before confirming.
+An existing selection made before this check may require one confirmation
+if it has fallbacks or a phase target. Single-source choices retain their
+original route fingerprint. Changes to unrelated aliases do not require
+confirmation.
+
+If a selection write fails or the daemon response does not match the
+request, the TUI holds the draft for that session. Open F10, check the
+current selection and explicitly choose the desired model. Send the draft
+after confirmation. The TUI does not retry the write automatically.
+
 ## Boundary and continuity
 
 The first successful top-level `write_file`, `edit_file`, `delete_file` or

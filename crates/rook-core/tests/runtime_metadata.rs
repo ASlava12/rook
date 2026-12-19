@@ -637,6 +637,53 @@ async fn first_request_budgets_the_tool_catalog_in_either_tool_mode() {
 }
 
 #[tokio::test]
+async fn live_reasoning_follows_lm_studio_reload_without_a_disk_cache() {
+    let compatible = || reply(json!({"data":[{"id":"gpt-5"}]}));
+    let loaded = |options: &[&str]| {
+        reply(json!({"models":[{
+            "key":"gpt-5",
+            "capabilities":{"reasoning":{"allowed_options":options}},
+            "loaded_instances":[{"id":"gpt-5","config":{"context_length":8192}}]
+        }]}))
+    };
+    let (url, seen, task) = server(vec![
+        compatible(),
+        loaded(&["off"]),
+        reply(chat("first")),
+        compatible(),
+        loaded(&["low", "off"]),
+        reply(chat("second")),
+    ])
+    .await;
+    let config = toml::from_str(&format!(
+        r#"
+[agent]
+model = "desk"
+[model_catalog]
+cache_enabled = false
+[models.desk]
+api = "openai"
+model = "gpt-5"
+url = "{url}"
+metadata_api = "lmstudio"
+"#
+    ))
+    .unwrap();
+    let provider = rook_core::models::provider_for(&config, &Vault::empty(), "desk").unwrap();
+    for _ in 0..2 {
+        assert_eq!(provider.discover_context_window(Default::default()).await.unwrap(), Some(8192));
+        let mut request = Request::new(vec![Message::user("test")]);
+        request.effort = Some(Effort::High);
+        provider.complete(request).await.unwrap();
+    }
+    task.await.unwrap();
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[2]["body"].get("reasoning_effort").is_none());
+    assert_eq!(requests[5]["body"]["reasoning_effort"], "low");
+}
+
+#[tokio::test]
 async fn agent_refreshes_loaded_lm_studio_context_and_caps_the_actual_wire_request() {
     let compatible = || reply(json!({"data":[{"id":"one","max_model_len":131072,"context_length":65536}]}));
     let loaded = |window| {

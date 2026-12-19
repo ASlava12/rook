@@ -8,9 +8,19 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn talk(workspace: &std::path::Path, home: &std::path::Path, lines: &[&str]) -> Vec<serde_json::Value> {
+    talk_with(workspace, home, &[], lines)
+}
+
+fn talk_with(
+    workspace: &std::path::Path,
+    home: &std::path::Path,
+    options: &[&str],
+    lines: &[&str],
+) -> Vec<serde_json::Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rook"))
         .env("ROOK_HOME", home)
         .args(["--workspace", workspace.to_str().unwrap(), "mcp", "serve"])
+        .args(options)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -131,4 +141,82 @@ fn the_client_and_the_server_understand_each_other() {
 
     let read = rook(&["mcp", "call", "self", "read_file", r#"{"path":"note.txt"}"#]);
     assert!(read.contains("loopback works"), "a call has to round-trip through both halves: {read}");
+}
+
+#[test]
+fn task_server_is_read_only_scoped_and_skips_unchanged_results() {
+    use std::io::BufRead;
+    let (workspace, home) = fixture();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::fs::write(home.path().join("rookd.addr"), format!("http://{}", listener.local_addr().unwrap()))
+        .unwrap();
+    let session = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            for path in ["/api/health".to_owned(), format!("/api/sessions/{session}/tasks")] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert_eq!(request, format!("GET {path} HTTP/1.1\r\n"));
+                let body = if path.ends_with("health") {
+                    r#"{"ok":true,"version":"test","api_version":1,"store_root":"","workspace":"","os":"windows","arch":"x86_64","uptime_secs":0}"#
+                } else {
+                    r#"{"turn":"t","revision":2,"status":"running","steps":[{"index":1,"step":"finished","done":true},{"index":2,"step":"verify","done":false}]}"#
+                };
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        }
+    });
+    let results = talk_with(
+        workspace.path(),
+        home.path(),
+        &["--tasks", session],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_progress","arguments":{"session":"elsewhere"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_progress","arguments":{"open_only":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_progress","arguments":{"open_only":true,"cursor":"t:2:running:true"}}}"#,
+        ],
+    );
+    let tools = results[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "task_progress");
+    assert_eq!(results[1]["result"]["isError"], true);
+    let read = |i: usize| -> serde_json::Value {
+        assert_eq!(results[i]["result"]["isError"], false, "{results:?}");
+        serde_json::from_str(results[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(read(2)["steps"], serde_json::json!([{"index":2,"step":"verify","done":false}]));
+    assert_eq!(read(3)["unchanged"], true);
+    server.join().unwrap();
+}
+
+#[test]
+fn task_code_and_writes_are_separately_scoped_to_the_session() {
+    let (ws, home) = fixture();
+    for (flags, code, write) in [
+        (vec!["--task-code"], true, false),
+        (vec!["--task-write"], false, true),
+        (vec!["--task-code", "--task-write"], true, true),
+    ] {
+        let mut options = vec!["--tasks", "01ARZ3NDEKTSV4RRFFQ69G5FAV"];
+        options.extend(flags);
+        let replies = talk_with(
+            ws.path(),
+            home.path(),
+            &options,
+            &[r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#],
+        );
+        let names = replies[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names.contains(&"task_code"), code);
+        assert_eq!(names.contains(&"task_apply"), write);
+        assert!(names.contains(&"task_progress"));
+        assert_eq!(names.len(), 1 + usize::from(code) + usize::from(write));
+    }
 }

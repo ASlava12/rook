@@ -1305,3 +1305,28 @@ fn grown_encoded_objects_refuse_whole_and_paged_reads_at_the_recorded_input_boun
         assert!(message.contains("encoded payload length differs"), "{message}");
     }
 }
+
+#[test]
+fn first_prompt_and_model_selection_commit_or_roll_back_together() {
+    let (_dir, store) = tmp_store();
+    let create = |id, key, field, limit| {
+        store.create_session_with_companion_once(
+            &SessionMeta::new(id, "new", "/workspace", 0),
+            key,
+            b"receipt",
+            7,
+            Some((field, b"choice", limit)),
+        )
+    };
+    assert!(create(1, "prompt", "selection", 5).is_err());
+    assert!(store.get_session(1).unwrap().is_none());
+    assert!(store.kv_get("prompt").unwrap().is_none());
+    assert!(store.kv_get("selection").unwrap().is_none());
+    assert_eq!(create(1, "prompt", "selection", 6).unwrap(), None);
+    assert_eq!(store.kv_get("selection").unwrap().unwrap(), b"choice");
+    assert_eq!(create(2, "prompt", "unused", 6).unwrap().unwrap(), b"receipt");
+    assert!(store.kv_get("unused").unwrap().is_none());
+    assert!(create(2, "other", "selection", 6).is_err());
+    assert!(store.kv_get("other").unwrap().is_none());
+    assert!(store.get_session(2).unwrap().is_none());
+}

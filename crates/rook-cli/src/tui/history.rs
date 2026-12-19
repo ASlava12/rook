@@ -11,6 +11,9 @@ pub(super) struct History {
     departed: Option<u128>,
     epoch: u64,
     pending: bool,
+    navigation: tokio::sync::watch::Sender<u64>,
+    replacement: Option<Command>,
+    reading_entry: bool,
     page: Option<Page>,
     turns: Option<rook_core::turns::Page>,
     tree: Option<rook_core::branches::Page>,
@@ -19,14 +22,14 @@ pub(super) struct History {
     navigation_draft: Option<rook_core::branches::Node>,
     review: Option<SummaryReview>,
     saved_summary: Option<String>,
-    forked: Option<rook_core::branches::Forked>,
+    forked: std::collections::VecDeque<(u64, rook_core::branches::Forked)>,
     renamed: Option<rook_core::branches::Node>,
     bookmarks: Option<rook_core::branches::Bookmarks>,
     show_bookmarks: bool,
     hits: Option<Matches>,
     entry: Option<EntryPage>,
     at: usize,
-    scroll: u16,
+    scroll: PanelScroll,
     input: Typing,
     editing: Option<bool>,
     rename_target: Option<u128>,
@@ -101,6 +104,20 @@ enum Update {
     Quote(String),
 }
 impl Command {
+    // Operations with side effects or model charges must always run to completion.
+    fn navigation(&self) -> bool {
+        matches!(
+            self,
+            Self::Page(..)
+                | Self::Search(..)
+                | Self::Entry(..)
+                | Self::Quote(..)
+                | Self::Turns(..)
+                | Self::Tree(..)
+                | Self::Bookmarks(..)
+        )
+    }
+
     fn read(self, source: &crate::source::Source) -> Result<Update> {
         Ok(match self {
             Self::ExportPreview(session, text) => {
@@ -187,18 +204,30 @@ impl History {
     pub(super) fn new(source: &crate::source::Source) -> Self {
         let (send, commands) = sync_channel::<(u64, Command)>(1);
         let (updates, receive) = sync_channel(1);
-        let reader = source.reader();
+        let (navigation, current) = tokio::sync::watch::channel(0u64);
+        let reader = source.reader().and_then(|reader| Ok((reader, source.panel_reader()?)));
         let (send, note) = match reader {
-            Ok(reader) => match std::thread::Builder::new().name("history-reader".into()).spawn(move || {
-                while let Ok((epoch, command)) = commands.recv() {
-                    if updates.send((epoch, command.read(&reader))).is_err() {
-                        break;
+            Ok((reader, mut panel)) => {
+                match std::thread::Builder::new().name("history-reader".into()).spawn(move || {
+                    while let Ok((epoch, command)) = commands.recv() {
+                        let source = if command.navigation() {
+                            if *current.borrow() != epoch {
+                                continue;
+                            }
+                            panel.navigation_epoch(epoch, current.clone());
+                            &panel
+                        } else {
+                            &reader
+                        };
+                        if updates.send((epoch, command.read(source))).is_err() {
+                            break;
+                        }
                     }
+                }) {
+                    Ok(_) => (Some(send), String::new()),
+                    Err(e) => (None, e.to_string()),
                 }
-            }) {
-                Ok(_) => (Some(send), String::new()),
-                Err(e) => (None, e.to_string()),
-            },
+            }
             Err(e) => (None, e.to_string()),
         };
         Self {
@@ -206,6 +235,9 @@ impl History {
             departed: None,
             epoch: 0,
             pending: false,
+            navigation,
+            replacement: None,
+            reading_entry: false,
             page: None,
             turns: None,
             tree: None,
@@ -214,14 +246,14 @@ impl History {
             navigation_draft: None,
             review: None,
             saved_summary: None,
-            forked: None,
+            forked: Default::default(),
             renamed: None,
             bookmarks: None,
             show_bookmarks: false,
             hits: None,
             entry: None,
             at: 0,
-            scroll: 0,
+            scroll: PanelScroll::default(),
             input: Typing::default(),
             editing: None,
             rename_target: None,
@@ -258,7 +290,7 @@ impl History {
     fn open_mode(&mut self, session: Option<u128>, command: impl FnOnce(u128) -> Command) {
         self.diff = None;
         self.diff_ready = false;
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.session = session;
         self.pending = false;
         self.page = None;
@@ -274,7 +306,7 @@ impl History {
         self.bookmarks = None;
         self.show_bookmarks = false;
         self.at = 0;
-        self.scroll = 0;
+        self.scroll = PanelScroll::default();
         self.quote = None;
         self.editing = None;
         self.rename_target = None;
@@ -285,32 +317,46 @@ impl History {
             self.note = "This conversation has no saved session yet.".into();
         }
     }
+    fn advance(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.replacement = None;
+        self.reading_entry = false;
+        self.navigation.send_replace(self.epoch);
+    }
+
     fn ask(&mut self, command: Command) -> bool {
         if self.pending {
             self.note = "Still reading; Esc closes the viewer.".into();
             return false;
         }
-        if self.send.as_ref().is_some_and(|s| s.try_send((self.epoch, command)).is_ok()) {
-            self.pending = true;
-            self.note = "Reading history…".into();
-            true
-        } else {
-            self.note = "History reader is busy or unavailable; try again.".into();
-            false
+        let reading_entry = matches!(command, Command::Entry(..));
+        match self.send.as_ref().map(|s| s.try_send((self.epoch, command))) {
+            Some(Ok(())) => {}
+            Some(Err(std::sync::mpsc::TrySendError::Full((_, command)))) if command.navigation() => {
+                self.replacement = Some(command);
+            }
+            _ => {
+                self.note = "History reader is busy or unavailable; try again.".into();
+                return false;
+            }
         }
+        self.reading_entry = reading_entry;
+        self.pending = true;
+        self.note = "Reading history…".into();
+        true
     }
     pub(super) fn recall(&mut self, request: rook_core::session_recall::Request) -> bool {
         if self.pending {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Recall(request))
     }
     pub(super) fn export_preview(&mut self, session: u128, text: &str) -> bool {
         if self.pending || text.len() > 4096 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::ExportPreview(session, text.into()))
     }
     pub(super) fn take_recall(&mut self) -> Option<String> {
@@ -320,7 +366,7 @@ impl History {
         if self.pending {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Suggest(source, target))
     }
     pub(super) fn export(
@@ -334,7 +380,7 @@ impl History {
         if self.pending {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Export(session, from, through, path, profile))
     }
     pub(super) fn background(
@@ -346,14 +392,14 @@ impl History {
         if self.pending || args.len() > 128 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Background(session, args.into(), jobs))
     }
     pub(super) fn worktree(&mut self, parent: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 256 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Worktree(parent, arguments.to_owned()))
     }
     pub(super) fn take_diff_ready(&mut self) -> Option<u128> {
@@ -371,59 +417,63 @@ impl History {
         if self.pending || arguments.len() > 8192 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Telegram(arguments.into()))
     }
     pub(super) fn events(&mut self, arguments: &str) -> bool {
         if self.pending || arguments.len() > 8192 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Events(arguments.into()))
     }
     pub(super) fn recipes(&mut self, owner: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 8192 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Recipes(owner, arguments.into()))
     }
     pub(super) fn environment(&mut self, owner: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 8192 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Environment(owner, arguments.into()))
     }
     pub(super) fn learning(&mut self, owner: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 65536 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Learning(owner, arguments.into()))
     }
     pub(super) fn experiment(&mut self, owner: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 65536 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Experiment(owner, arguments.into()))
     }
     pub(super) fn shell_undo(&mut self, owner: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 65536 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::ShellUndo(owner, arguments.into()))
     }
     pub(super) fn review_changes(&mut self, owner: u128, arguments: &str) -> bool {
         if self.pending || arguments.len() > 65536 {
             return false;
         }
-        self.epoch = self.epoch.wrapping_add(1);
+        self.advance();
         self.ask(Command::Review(owner, arguments.into()))
     }
     pub(super) fn poll(&mut self) {
+        if let Some(command) = self.replacement.take() {
+            self.pending = false;
+            self.ask(command);
+        }
         while let Ok((epoch, update)) = self.receive.try_recv() {
             let operation = match &update {
                 Ok(Update::Background(_, _)) => "Background work",
@@ -525,7 +575,7 @@ impl History {
             // A committed fork survives closing the viewer while it was being
             // created. The app decides whether it can still replace the draft.
             if let Ok(Update::Fork(forked)) = update {
-                self.forked = Some(forked);
+                self.forked.push_back((epoch, forked));
                 if epoch == self.epoch {
                     self.pending = false;
                 }
@@ -615,7 +665,7 @@ impl History {
                     self.page = None;
                     self.hits = None;
                     self.entry = None;
-                    self.scroll = 0;
+                    self.scroll = PanelScroll::default();
                     self.note = "Enter explores · c continues selected · h reads history · n scans children · u earlier ancestors".into();
                 }
                 Ok(Update::Turns(page)) => {
@@ -625,7 +675,7 @@ impl History {
                     self.hits = None;
                     self.entry = None;
                     self.at = 0;
-                    self.scroll = 0;
+                    self.scroll = PanelScroll::default();
                     self.note =
                         "t refreshes results · n scans older · h opens history · Enter reads full result"
                             .into();
@@ -638,7 +688,7 @@ impl History {
                     self.page = Some(page);
                     self.hits = None;
                     self.entry = None;
-                    self.scroll = 0;
+                    self.scroll = PanelScroll::default();
                 }
                 Ok(Update::Search(hits)) => {
                     self.tree = None;
@@ -652,12 +702,12 @@ impl History {
                     self.hits = Some(hits);
                     self.entry = None;
                     self.at = 0;
-                    self.scroll = 0;
+                    self.scroll = PanelScroll::default();
                 }
                 Ok(Update::Entry(entry)) => {
                     self.show_bookmarks = false;
                     self.entry = Some(entry);
-                    self.scroll = 0;
+                    self.scroll = PanelScroll::default();
                 }
                 Ok(Update::Quote(text)) => self.quote = Some(text),
                 Ok(Update::Suggested(target, result)) => {
@@ -695,8 +745,13 @@ impl History {
             }
         }
     }
-    pub(super) fn take_quote(&mut self) -> Option<String> {
-        self.quote.take()
+    pub(super) fn take_quote(&mut self, active: Option<u128>) -> Option<String> {
+        let quote = self.quote.take()?;
+        if self.departed != active {
+            self.note = "The active conversation changed. Reopen history to insert a quote.".into();
+            return None;
+        }
+        Some(quote)
     }
     pub(super) fn take_saved_summary(&mut self) -> Option<String> {
         self.saved_summary.take()
@@ -723,11 +778,22 @@ impl History {
     ) -> Option<(u128, Result<rook_core::branches::SummaryDraft, String>)> {
         self.suggestion.take()
     }
-    pub(super) fn take_session(&mut self) -> Option<rook_core::branches::Node> {
-        self.switch.take()
+    pub(super) fn take_session(&mut self, active: Option<u128>) -> Option<rook_core::branches::Node> {
+        let branch = self.switch.take()?;
+        if self.departed != active {
+            self.note = "The active conversation changed. Reopen history to continue this branch.".into();
+            return None;
+        }
+        Some(branch)
     }
-    pub(super) fn take_forked(&mut self) -> Option<rook_core::branches::Forked> {
-        self.forked.take()
+    /// A committed branch always deserves a receipt, but only the initiating
+    /// history view can transfer its draft to the original composer.
+    pub(super) fn take_forked(
+        &mut self,
+        active: Option<u128>,
+    ) -> Option<(rook_core::branches::Forked, bool)> {
+        let (epoch, forked) = self.forked.pop_front()?;
+        Some((forked, epoch == self.epoch && self.departed == active))
     }
     pub(super) fn take_renamed(&mut self) -> Option<rook_core::branches::Node> {
         self.renamed.take()
@@ -794,6 +860,25 @@ impl History {
             }
         }
     }
+    pub(super) fn wheel(&mut self, wheel: MouseEventKind) {
+        if self.editing.is_some() || self.review.is_some() || self.diff.is_some() {
+            return;
+        }
+        if wheel == MouseEventKind::ScrollUp {
+            self.scroll.shift(-3);
+        } else {
+            self.scroll.shift(3);
+        }
+    }
+
+    fn abandon_entry(&mut self) {
+        if self.pending && self.reading_entry {
+            self.advance();
+            self.pending = false;
+            self.note.clear();
+        }
+    }
+
     pub(super) fn key(&mut self, key: crossterm::event::KeyEvent) -> bool {
         if let Some(diff) = &mut self.diff {
             if key.code == KeyCode::Esc {
@@ -927,13 +1012,13 @@ impl History {
         }
         if key.code == KeyCode::Esc {
             if self.offered_switch.take().is_some() {
-                self.epoch = self.epoch.wrapping_add(1);
+                self.advance();
                 self.pending = false;
                 self.navigation_draft = None;
                 self.note = "Transfer cancelled · c chooses a branch to continue".into();
                 return false;
             }
-            self.epoch = self.epoch.wrapping_add(1);
+            self.advance();
             self.pending = false;
             self.quote = None;
             self.switch = None;
@@ -1038,6 +1123,10 @@ impl History {
             return false;
         }
         if self.show_bookmarks {
+            if matches!(key.code, KeyCode::Char('b' | 'l' | 'h')) {
+                self.abandon_entry();
+            }
+            let previous = self.at;
             match key.code {
                 KeyCode::Char('b') | KeyCode::Char('l') | KeyCode::Char('h') => {
                     self.show_bookmarks = false;
@@ -1076,6 +1165,9 @@ impl History {
                 }
                 KeyCode::Up | KeyCode::Char('k') => self.at = self.at.saturating_sub(1),
                 _ => {}
+            }
+            if self.at != previous {
+                self.abandon_entry();
             }
             return false;
         }
@@ -1135,11 +1227,13 @@ impl History {
                 }
             }
             KeyCode::Char('b') => {
+                self.abandon_entry();
                 self.entry = None;
                 self.hits = None;
-                self.scroll = 0;
+                self.scroll = PanelScroll::default();
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                let previous = self.at;
                 let len = self
                     .hits
                     .as_ref()
@@ -1152,11 +1246,14 @@ impl History {
                 } else {
                     self.at.saturating_sub(1)
                 };
+                if self.at != previous {
+                    self.abandon_entry();
+                }
                 self.entry = None;
-                self.scroll = 0;
+                self.scroll = PanelScroll::default();
             }
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(12),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(12),
+            KeyCode::PageDown => self.scroll.shift(12),
+            KeyCode::PageUp => self.scroll.shift(-12),
             KeyCode::Enter => {
                 if let Some((seq, offset)) = self.target() {
                     self.ask(Command::Entry(session, seq, offset));
@@ -1201,7 +1298,7 @@ impl History {
         }
         false
     }
-    pub(super) fn draw(&self, f: &mut Frame, area: Rect) {
+    pub(super) fn draw(&mut self, f: &mut Frame, area: Rect) {
         if let Some(diff) = &self.diff {
             diff.draw(f, area);
             return;
@@ -1459,13 +1556,8 @@ impl History {
                 })
                 .unwrap_or_else(|| "No events on this page.".into())
         };
-        f.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0))
-                .block(bordered("message")),
-            detail,
-        );
+        let body = self.scroll.panel(ratatui::text::Text::from(text).lines, detail);
+        f.render_widget(body.block(bordered("message")), detail);
         f.render_widget(Paragraph::new(self.note.as_str()).wrap(Wrap { trim: false }), note);
     }
 }
@@ -1515,6 +1607,176 @@ mod branch_offer_tests {
         (history, receive)
     }
 
+    #[test]
+    fn closing_a_stalled_history_body_frees_the_worker_for_the_next_session() {
+        use std::io::{BufRead, Write};
+        use std::time::Instant;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let source =
+            crate::source::Source::panel_fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let mut history = History::new(&source);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let accept = |history: &mut History, id| {
+            let socket = loop {
+                history.poll();
+                if let Ok((socket, _)) = listener.accept() {
+                    break socket;
+                }
+                assert!(Instant::now() < deadline, "no request for {id}: {}", history.note);
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut lines = std::io::BufReader::new(&socket).lines();
+            assert!(lines.next().unwrap().unwrap().contains(&rook_store::format_session_id(id)));
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            socket
+        };
+
+        history.open(Some(1), None);
+        let mut first = accept(&mut history, 1);
+        write!(first, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{{").unwrap();
+        assert!(history.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        history.open(Some(2), None);
+        let mut second = accept(&mut history, 2);
+        let marker = "session-two";
+        write!(
+            second,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{marker}",
+            marker.len()
+        )
+        .unwrap();
+        while history.pending {
+            assert!(Instant::now() < deadline, "{}", history.note);
+            history.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(history.session, Some(2));
+        assert!(history.note.contains(marker), "{}", history.note);
+        drop(first);
+    }
+
+    #[test]
+    fn a_full_queue_keeps_only_the_last_navigation_and_preserves_a_write() {
+        let (mut history, receive) = tree();
+        assert!(history.ask(Command::Rename(1, "keep".into())));
+        for id in 2..=100 {
+            history.open(Some(id), None);
+        }
+        assert!(matches!(receive.try_recv().unwrap().1,Command::Rename(1,title) if title=="keep"));
+        history.poll();
+        assert!(matches!(receive.try_recv().unwrap().1, Command::Page(100, _)));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn changing_search_result_discards_a_late_entry_without_cancelling_a_bookmark_write() {
+        let (mut history, requests) = tree();
+        history.tree = None;
+        history.at = 0;
+        history.hits = Some(Matches {
+            hits: (1..=2)
+                .map(|seq| rook_core::transcript::Hit {
+                    seq,
+                    kind: "user".into(),
+                    label: String::new(),
+                    offset: 0,
+                    snippet: format!("hit {seq}"),
+                })
+                .collect(),
+            next: None,
+            scanned_events: 2,
+            scanned_bytes: 10,
+        });
+        let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        history.key(enter);
+        let (old, Command::Entry(1, 1, 0)) = requests.try_recv().unwrap() else {
+            panic!("expected first hit")
+        };
+        history.key(key('j'));
+        history.key(enter);
+        let (new, Command::Entry(1, 2, 0)) = requests.try_recv().unwrap() else {
+            panic!("expected second hit")
+        };
+        assert_ne!(old, new);
+        let (send, receive) = sync_channel(1);
+        history.receive = receive;
+        send.send((old, Err(anyhow::anyhow!("obsolete")))).unwrap();
+        history.poll();
+        assert!(history.pending);
+        assert!(!history.note.contains("obsolete"));
+        history.key(key('b'));
+        assert!(history.ask(Command::Mark(1, 2, "label".into())));
+        history.key(key('b'));
+        assert!(history.pending);
+    }
+
+    #[test]
+    fn context_opens_the_displayed_summary_even_after_another_compaction() {
+        let (_home, mut app, rook, id) = super::super::tests::follow_up_window(4096);
+        app.chat.input.set("draft");
+        let store = |text| {
+            rook.log(
+                id,
+                rook_store::EventKind::Compaction,
+                "test",
+                &serde_json::json!({"through_seq":0,"summary":text}).to_string(),
+            )
+            .unwrap()
+        };
+        let first = store("first summary");
+        app.command("context");
+        let epoch = app.connection_epoch;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while app.context.summary(epoch, Some(id)).is_none() {
+            app.context.poll(&app.source, epoch, Some(id));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.context.summary(epoch, Some(id)), Some(first));
+        assert_eq!(app.context.summary(epoch + 1, Some(id)), None);
+        assert_eq!(app.context.summary(epoch, Some(id + 1)), None);
+        store("new summary");
+        app.on_key(crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app.overlay == Some(super::super::Overlay::History));
+        while app.history.entry.is_none() {
+            app.history.poll();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let entry = &app.history.entry.as_ref().unwrap().entry;
+        assert_eq!(entry.seq, first);
+        assert!(entry.body.contains("first summary"));
+        assert_eq!(app.chat.input.as_str(), "draft");
+        assert!(!app.context.key(crossterm::event::KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)));
+        assert_eq!(app.context.summary(epoch, Some(id)), None);
+    }
+
+    #[test]
+    fn history_reverses_at_the_bottom_before_the_next_render() {
+        let (mut history, _requests) = tree();
+        history.tree = None;
+        let body = vec![Line::from("x"); 40];
+        let _ = history.scroll.panel(body, Rect::new(0, 0, 12, 12));
+        for _ in 0..180 {
+            history.wheel(MouseEventKind::ScrollDown);
+        }
+        let bottom = history.scroll.row;
+        assert!(bottom > 12 && bottom < 42);
+        history.wheel(MouseEventKind::ScrollUp);
+        assert_eq!(history.scroll.row, bottom - 3);
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            history.key(event::KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        assert_eq!(history.scroll.row, bottom - 12);
+    }
+
     fn key(char: char) -> crossterm::event::KeyEvent {
         crossterm::event::KeyEvent::new(KeyCode::Char(char), KeyModifiers::NONE)
     }
@@ -1533,7 +1795,7 @@ mod branch_offer_tests {
 
         history.key(key('c'));
         history.key(key('c'));
-        assert_eq!(history.take_session().unwrap().id, rook_store::format_session_id(2));
+        assert_eq!(history.take_session(Some(1)).unwrap().id, rook_store::format_session_id(2));
         assert!(receive.try_recv().is_err(), "skip must not request or save a summary");
     }
 
@@ -1609,7 +1871,7 @@ mod branch_offer_tests {
         assert!(history.switch.is_none());
         deliver(&mut history, Update::Carried(review, Ok(12)));
         assert!(history.review.is_none());
-        assert_eq!(history.take_session().unwrap().next_seq, 13);
+        assert_eq!(history.take_session(Some(1)).unwrap().next_seq, 13);
         assert!(history.take_saved_summary().unwrap().contains("through #7"));
     }
 
@@ -1678,6 +1940,92 @@ mod branch_offer_tests {
         history.poll();
         assert!(history.take_saved_summary().is_some());
         assert!(history.switch.is_none(), "a stale save reply cannot select another conversation");
+    }
+
+    #[test]
+    fn only_the_initiating_view_can_load_a_committed_fork() {
+        for case in ["current", "reopened", "changed", "draft", "output", "unsent"] {
+            let (_home, mut app, rook, owner) = super::super::tests::follow_up_window(4096);
+            let source = rook.start_session("browsed session").unwrap();
+            let seq = rook.log(source, rook_store::EventKind::UserMessage, "", "historical draft").unwrap();
+            let fork = rook_core::branches::from_event(&rook, source, seq).unwrap();
+            let child = rook_store::parse_session_id(&fork.node.id).unwrap();
+            let (mut history, commands) = tree();
+            history.open(Some(source), Some(owner));
+            commands.try_recv().unwrap();
+            let epoch = history.epoch;
+            match case {
+                "reopened" => {
+                    history.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                    history.open(Some(source), Some(owner));
+                    commands.try_recv().unwrap();
+                }
+                "changed" => app.chat.session = Some(source),
+                "draft" => app.chat.input.set("new input"),
+                "output" => app.shared.output.borrow_mut().output = Some("keep.txt".into()),
+                "unsent" => {
+                    app.chat.unsent =
+                        Some(UnsentDraft { session: Some(owner), prompt: "keep".into(), attachments: vec![] })
+                }
+                _ => {}
+            }
+            let active = app.chat.session;
+            let (send, receive) = sync_channel(1);
+            history.receive = receive;
+            send.send((epoch, Ok(Update::Fork(fork)))).unwrap();
+            app.history = history;
+            app.overlay = Some(Overlay::History);
+            app.history.poll();
+            app.apply_history_actions();
+            assert!(rook.store.get_session(child).unwrap().is_some());
+            if case == "current" {
+                assert_eq!(app.chat.session, Some(child));
+                assert_eq!(app.chat.input.as_str(), "historical draft");
+                assert!(app.overlay.is_none());
+            } else {
+                assert_eq!(app.chat.session, active, "{case}");
+                assert!(app.overlay == Some(Overlay::History), "{case}");
+                assert_eq!(app.chat.input.as_str(), if case == "draft" { "new input" } else { "" });
+                assert!(app.chat.log.last().unwrap().1.contains(&rook_store::format_session_id(child)));
+                if case == "reopened" {
+                    assert!(app.history.pending);
+                }
+                if case == "output" {
+                    assert_eq!(app.shared.output.borrow().output.as_deref(), Some("keep.txt"));
+                }
+                if case == "unsent" {
+                    assert_eq!(app.chat.unsent.as_ref().unwrap().prompt, "keep");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_cannot_cross_composers_and_can_be_undone_in_one_step() {
+        let (_home, mut app, _rook, owner) = super::super::tests::follow_up_window(4096);
+        app.overlay = Some(Overlay::History);
+        app.chat.input.set("draft");
+        app.history.departed = None;
+        deliver(&mut app.history, Update::Quote("old".into()));
+        app.apply_history_actions();
+        assert_eq!(app.chat.input.as_str(), "draft");
+        assert!(app.overlay == Some(Overlay::History));
+        app.history.departed = Some(owner);
+        deliver(&mut app.history, Update::Quote("same".into()));
+        app.apply_history_actions();
+        assert_eq!(app.chat.input.as_str(), "draft\n\nsame");
+        app.chat.input.undo();
+        assert_eq!(app.chat.input.as_str(), "draft");
+    }
+
+    #[test]
+    fn late_summary_save_keeps_its_receipt_without_switching_a_different_chat() {
+        let (mut history, _commands) = review();
+        let review = history.review.take().unwrap();
+        deliver(&mut history, Update::Carried(review, Ok(29)));
+        assert!(history.take_saved_summary().is_some());
+        assert!(history.take_session(Some(5)).is_none());
+        assert!(history.take_session(Some(1)).is_none());
     }
 
     #[test]

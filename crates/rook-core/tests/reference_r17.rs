@@ -125,6 +125,8 @@ fn last_answer_follows_the_saved_branch_and_internal_summary_is_an_explicit_sele
     let summary = rook
         .log(fork.id, EventKind::Compaction, "", r#"{"through_seq":0,"summary":"internal summary"}"#)
         .unwrap();
+    let draft = rook.log(fork.id, EventKind::AssistantMessage, "", "rejected draft").unwrap();
+    rook.log(fork.id, EventKind::Note, "rook:progress-draft:v1", &draft.to_string()).unwrap();
     let answer = rook.last_answer(fork.id, false).unwrap();
     assert_eq!(answer.text, "first answer");
     assert_eq!(answer.seq, first);
@@ -765,4 +767,138 @@ async fn check_google_fault(finish: &'static str, recover: bool, earlier_call: b
             .count(),
         usize::from(recover)
     );
+}
+
+#[test]
+fn r17_invalid_compactions_never_displace_valid_one() {
+    let root = tempfile::tempdir().unwrap();
+    let rook = open(root.path(), config());
+    let session = rook.start_session("test").unwrap();
+
+    let answer = rook.log(session, EventKind::UserMessage, "", "first").unwrap();
+    assert_eq!(answer, 0);
+
+    let valid = rook
+        .log(
+            session,
+            EventKind::Compaction,
+            "",
+            &serde_json::json!({ "through_seq": 0, "summary": "valid" }).to_string(),
+        )
+        .unwrap();
+    assert_eq!(valid, 1);
+
+    let mut next = valid + 1;
+    let bad = [
+        // malformed JSON
+        "{not json".to_string(),
+        // missing summary
+        serde_json::json!({ "through_seq": 0 }).to_string(),
+        // zero-width-only summary
+        serde_json::json!({ "through_seq": 0, "summary": "\u{200b}\u{200c}\u{200d}\u{feff}" }).to_string(),
+        // future through_seq
+        serde_json::json!({ "through_seq": 999, "summary": "future" }).to_string(),
+        // self-referential through_seq (this record's own seq)
+        serde_json::json!({ "through_seq": next + 4, "summary": "self" }).to_string(),
+    ];
+
+    for payload in bad {
+        let event = rook.log(session, EventKind::Compaction, "", &payload).unwrap();
+        assert_eq!(event, next);
+        next += 1;
+
+        assert_eq!(rook.last_compaction(session).unwrap(), (1, Some("valid".into())));
+        assert_eq!(rook.last_answer(session, true).unwrap().seq, valid);
+    }
+}
+
+#[test]
+fn damaged_summary_cannot_hide_followups_across_page_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let rook = open(root.path(), config());
+    let session = rook.start_session("recover").unwrap();
+    rook.log(session, EventKind::UserMessage, "", "original goal").unwrap();
+    let bad = r#"{"through_seq":18446744073709551615,"summary":"future"}"#;
+    rook.log(session, EventKind::Compaction, "", bad).unwrap();
+    assert_eq!(rook.last_compaction(session).unwrap(), (0, None));
+    assert!(rook.last_answer(session, true).is_err());
+    let valid =
+        rook.log(session, EventKind::Compaction, "", r#"{"through_seq":0,"summary":"goal"}"#).unwrap();
+    for _ in 0..128 {
+        rook.log(session, EventKind::Note, "", "event").unwrap();
+    }
+    rook.log(session, EventKind::Compaction, "", bad).unwrap();
+    rook.log(session, EventKind::UserMessage, "", "additional constraint").unwrap();
+    let saved = rook.log(session, EventKind::AssistantMessage, "", "actual result").unwrap();
+    rook.log(session, EventKind::AssistantMessage, "", "\u{200b}").unwrap();
+    let usage = rook.context_usage(session, Some(8192)).unwrap();
+    assert_eq!((usage.replay_from, usage.compaction_event), (1, Some(valid)));
+    assert_eq!(rook.last_answer(session, true).unwrap().seq, valid);
+    assert_eq!(rook.last_answer(session, false).unwrap().seq, saved);
+}
+
+#[test]
+fn start_session_with_selection_persists_view_and_acknowledges_on_first_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let rook = open(root.path(), config());
+
+    // An alias that is not in the config must be rejected before anything is written.
+    assert!(rook.start_session_with_selection("bogus alias", "NO_SUCH_ALIAS", None).is_err());
+    assert!(rook.store.list_sessions().unwrap().is_empty());
+
+    // A valid alias plus an explicit effort is stored as a pending selection at revision 1.
+    let id = rook.start_session_with_selection("picked B", "B", Some(rook_llm::Effort::Low)).unwrap();
+
+    let view = rook.model_selection(id).unwrap();
+    assert_eq!(view.revision, 1);
+    assert!(view.pending);
+    assert_eq!(view.selected.as_deref(), Some("B"));
+    assert_eq!(view.selected_effort, Some(rook_llm::Effort::Low));
+
+    // Resolving the provider for the first turn acknowledges the pending choice.
+    let turn = rook.provider_for_turn(id, None).unwrap();
+    assert_eq!(turn.configured_source(), Some("B"));
+    assert_eq!(turn.turn_effort(), Some(rook_llm::Effort::Low));
+    assert_eq!(rook.store.get_session(id).unwrap().unwrap().model, "B");
+
+    let view = rook.model_selection(id).unwrap();
+    assert!(!view.pending);
+    assert_eq!(view.selected.as_deref(), Some("B"));
+    assert_eq!(view.selected_effort, Some(rook_llm::Effort::Low));
+    assert_eq!(view.last_effective.as_deref(), Some("B"));
+    assert_eq!(view.last_effective_effort, Some(rook_llm::Effort::Low));
+}
+
+#[test]
+fn retrying_a_first_socket_prompt_never_replaces_the_session_choice() {
+    use rook_core::chat_submission::{Status, claim_new};
+    use rook_llm::Effort;
+    let root = tempfile::tempdir().unwrap();
+    let rook = open(root.path(), config());
+    let options = Default::default();
+    let claim = |text, alias| claim_new(&rook, "socket-init", text, &options, Some((alias, Effort::High)));
+    let first = claim("task", "B").unwrap();
+    assert_eq!(first.status, Status::Created);
+    let view = rook.model_selection(first.session).unwrap();
+    assert_eq!(view.selected.as_deref(), Some("B"));
+    assert_eq!(view.selected_effort, Some(Effort::High));
+    assert_eq!(claim("task", "A").unwrap().session, first.session);
+    assert_eq!(rook.model_selection(first.session).unwrap().selected.as_deref(), Some("B"));
+    rook.select_model(
+        first.session,
+        &Pick {
+            id: "other-window".into(),
+            expected_revision: 1,
+            model: "A".into(),
+            effort: Some(Effort::Low),
+        },
+    )
+    .unwrap();
+    assert_eq!(claim("task", "B").unwrap().status, Status::Pending);
+    assert!(claim("different", "B").is_err());
+    let now = rook.model_selection(first.session).unwrap();
+    assert_eq!(now.revision, 2);
+    assert_eq!(now.selected.as_deref(), Some("A"));
+    assert_eq!(now.selected_effort, Some(Effort::Low));
+    assert_eq!(rook.store.list_sessions().unwrap().len(), 1);
 }

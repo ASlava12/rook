@@ -95,15 +95,43 @@ pub(super) fn mask_result(mut text: String, secrets: &[String]) -> String {
     text
 }
 
-// The engine renders committed plan results in a single canonical format.
-// Omit malformed or oversized lists instead of advertising partial progress.
-fn checklist(text: &str) -> Option<serde_json::Value> {
-    if text.len() > 4096 {
+// A delta can list all 32 changes before the saved snapshot. Bound this
+// header separately from the rows and the human-readable result preview.
+fn checklist(text: &str) -> Option<(Option<u64>, serde_json::Value)> {
+    let (version, snapshot, read) =
+        if text.starts_with("revision ") || text.starts_with("plan delta revision ") {
+            let (header, snapshot) = text.split_once('\n')?;
+            if header.len() > 384 {
+                return None;
+            }
+            let revision = header
+                .strip_prefix("revision ")
+                .or_else(|| header.strip_prefix("plan delta revision ")?.split_once(", ").map(|(r, _)| r))?;
+            (
+                Some(revision.parse::<u64>().ok()?),
+                snapshot,
+                header.starts_with("revision ") && snapshot.starts_with("- ["),
+            )
+        } else {
+            (None, text, false)
+        };
+    if snapshot.len() > 4096 {
         return None;
     }
-    let mut lines = text.lines();
-    let left =
-        lines.next()?.strip_prefix("plan kept, ")?.strip_suffix(" step(s) left:")?.parse::<usize>().ok()?;
+    let mut lines = snapshot.lines();
+    // plan {} returns the saved revision and rows without a write receipt.
+    let left = if read {
+        None
+    } else {
+        Some(
+            lines
+                .next()?
+                .strip_prefix("plan kept, ")?
+                .strip_suffix(" step(s) left:")?
+                .parse::<usize>()
+                .ok()?,
+        )
+    };
     let mut remaining = 0;
     let mut rows = Vec::new();
     for line in lines {
@@ -118,7 +146,7 @@ fn checklist(text: &str) -> Option<serde_json::Value> {
         }
         rows.push(serde_json::json!({"done":done,"step":step}));
     }
-    (!rows.is_empty() && left == remaining).then_some(rows.into())
+    (!rows.is_empty() && left.is_none_or(|n| n == remaining)).then_some((version, rows.into()))
 }
 
 // Keep both the start of the response and diagnostics at the end. Only
@@ -145,9 +173,13 @@ pub(super) fn attach_result(
     }
     if tool == rook_core::agent::PLAN
         && update["update"]["status"] == "completed"
-        && let Some(steps) = checklist(&safe)
+        && let Some((revision, steps)) = checklist(&safe)
     {
-        update["update"]["_meta"]["rook"]["checklist"] = steps;
+        let meta = &mut update["update"]["_meta"]["rook"];
+        meta["checklist"] = steps;
+        if let Some(revision) = revision {
+            meta["checklistRevision"] = revision.into();
+        }
     }
     let meta = &mut update["update"]["_meta"]["rook"];
     meta["resultSeq"] = seq.into();
@@ -838,6 +870,34 @@ mod tests {
         assert!(meta["resultPreview"].as_str().unwrap().len() <= 4096);
     }
     #[test]
+    fn large_plan_delta_keeps_all_rows_under_the_preview_cap() {
+        let steps: Vec<_> = (0..32)
+            .map(|i| {
+                let width = 111 + usize::from(i < 25);
+                let name = if i == 0 { "secret123".to_owned() } else { format!("step{i}") };
+                format!("{name:.<width$}")
+            })
+            .collect();
+        let body = steps.iter().map(|s| format!("- [x] {s}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(body.len(), 3800);
+        let marks = (1..=32).map(|i| format!("{i}=done")).collect::<Vec<_>>().join(", ");
+        let result = format!("plan delta revision 2, 0 left: {marks}\nplan kept, 0 step(s) left:\n{body}");
+        assert!(result.len() > 4096);
+        let mut u = protocol::tool_call_done("s", "c", false);
+        attach_result(&mut u, 2, "plan", &result, &["secret123".into()]);
+        let meta = &u["update"]["_meta"]["rook"];
+        let rows = meta["checklist"].as_array().expect("missing plan snapshot");
+        assert_eq!(rows.len(), 32);
+        assert_eq!(meta["checklistRevision"], 2);
+        for (row, step) in rows.iter().zip(steps) {
+            assert_eq!(row["step"], step.replace("secret123", "[redacted]"));
+            assert_eq!(row["done"], true);
+        }
+        assert!(meta["resultPreview"].as_str().unwrap().len() <= 4096);
+        assert!(!u.to_string().contains("secret123"));
+    }
+
+    #[test]
     fn only_a_saved_successful_plan_can_publish_progress() {
         let list = "plan kept, 1 step(s) left:\n- [x] done\n- [ ] secret123";
         for (name, failed) in [("plan", true), ("run_command", false), ("plan", false)] {
@@ -847,6 +907,18 @@ mod tests {
             assert_eq!(rows.is_array(), name == "plan" && !failed);
             assert!(!u.to_string().contains("secret123"));
         }
+        let (version, rows) = checklist(list).unwrap();
+        assert_eq!(version, None);
+        for text in [
+            format!("revision 1\n{list}"),
+            format!("plan delta revision 1, 1 left: 1=done\n{list}"),
+            "revision 1\n- [x] done\n- [ ] secret123".into(),
+        ] {
+            assert_eq!(checklist(&text), Some((Some(1), rows.clone())));
+        }
+        assert!(checklist("revision 1\n- [x] done\nbad").is_none());
+        assert!(checklist(&format!("plan delta revision 1, {}\n{list}", "x".repeat(385))).is_none());
+        assert!(checklist(&format!("revision 1\n- [ ] {}", "a".repeat(4096))).is_none());
         assert!(checklist(&list.replace("1 step", "2 step")).is_none());
         assert!(checklist(&format!("{list}\ntruncated")).is_none());
     }

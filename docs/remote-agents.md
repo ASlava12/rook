@@ -44,6 +44,20 @@ computer: the route credential is the boundary around that peer's task receipts.
 Only routes explicitly named in `remote_agents.routes` expose A2A operations;
 existing webhook routes do not gain status or control access automatically.
 
+After the worker loads an updated configuration, it rechecks the route
+before dispatching queued submissions. Removing a peer route holds its
+queued peer submissions. Removing only its
+`api_routes` entry holds queued HTTP API and MCP submissions while leaving
+the signed peer route available. These transport checks apply to receipts
+created by versions that record the ingress. See [retained events](inbound-events.md)
+for older receipts and local cancellation.
+
+A route cannot take over an earlier receipt after changing its canonical
+workspace or vault entry name. This applies to duplicate submissions, status,
+messages, results and cancellation. Rotating a value under the same vault name
+preserves the route identity. Assign a new route and vault name to a different
+device. Already running tasks require separate local cancellation.
+
 Start the worker:
 
 ```sh
@@ -181,3 +195,246 @@ message limits. Text is capped at 16 KiB and escaped JSON must fit request_bytes
 Responses are bounded while arriving. Domain network containment currently
 excludes this direct HTTP transport.
 
+
+## Mainline bootstrap diagnostics
+
+The optional `rook discovery` command checks bootstrap configuration
+independently of `remote_agents.enabled`. It reads the operator config only.
+A project's `.rook/config.toml` cannot enable probing. The default mode is
+`off`. For a test server running on the same machine, use this configuration.
+
+```toml
+[remote_agents.discovery]
+mode = "custom"
+bootstrap = ["127.0.0.1:6881"]
+allowed_peers = ["127.0.0.1:6882", "127.0.0.1:6883"]
+```
+
+- `custom` requires one to eight addresses. Supply a hostname or IPv4 address
+  with a port, or use `[IPv6]:port`. No public fallback is added, even if all
+  checks fail. Hostnames may still require DNS.
+- `public` adds three [libtorrent bootstrap hosts](https://raw.githubusercontent.com/arvidn/libtorrent/RC_2_0/include/libtorrent/settings_pack.hpp)
+  to any configured addresses. Run the offline preview to see the list.
+
+`rook config check --offline` validates the settings. `rook discovery --json`
+previews the effective targets without DNS or UDP. Only `rook discovery --probe`
+sends [BEP 5](https://www.bittorrent.org/beps/bep_0005.html) UDP pings.
+Add `--json` for per-target statuses. Each target gets three seconds including
+resolution, using its first usable address. The command fails if disabled or
+if no valid reply arrives.
+
+Run `rook discovery --lookup` to test routing toward a fresh random
+target using [BEP 5 find_node](https://www.bittorrent.org/beps/bep_0005.html)
+and [BEP 32 IPv6 contacts](https://www.bittorrent.org/beps/bep_0032.html).
+This is a routing diagnostic. It does not locate a paired computer.
+Use either `--lookup` or `--probe` per invocation.
+
+The lookup contacts the configured seeds, then follows at most three
+unqueried addresses per round for five more rounds. The nearest node IDs
+by XOR distance take priority. Each contacted address sees your source
+IP and timing. A valid reply from a seed suffices for a successful exit.
+Check `lookup.referral_replies` in JSON to see how many additional nodes
+answered with their advertised IDs. `lookup.filtered` counts excluded
+referrals, including repeated mentions by different nodes.
+
+In custom mode, only exact entries in `allowed_peers` can be followed
+after the initial round. Supply up to 32 literal IP and port pairs.
+An empty list limits the check to bootstrap addresses. In public mode
+the lookup may also follow public addresses on ports 1024 and above,
+excluding local and selected reserved ranges. For a private overlay
+use custom mode with literal addresses to avoid DNS.
+
+A probe exposes your source IP and timing to each contacted host. It uses
+a fresh random node ID for the run and includes no Rook credentials or task
+data. A reply indicates reachability only. This command does not announce a
+worker, pair a device, start a control service or authorize any commands.
+See the [phone controller proposal](research/phone-controller-20261219.md).
+
+## Local controller registry
+
+On Windows, run `rook devices identity --init` once to create the
+computer's TLS identity. Repeat without `--init` to read the SHA-256
+fingerprint of its public certificate. Add `--json` to get a single
+`pin` field. Initialization leaves an existing identity untouched. It
+does not pair a phone, enable discovery or open any ports.
+
+Rook stores the certificate and private key together in
+`ROOK_HOME/controllers/identity.dpapi` using
+[Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+under the current user. This protects the saved key from other accounts.
+Processes running as the same user may also decrypt it. Keep the operator
+home private and use the same Windows account when running Rook.
+An unreadable existing file stops initialization. Restore the original
+file if possible. Generating a different identity changes the pin and
+requires pairing devices again. Other platforms have no identity command
+or plaintext fallback.
+
+Run `rook devices list` to see registration IDs, local routes and public
+device pins. Use `rook devices revoke <id>` with the complete 32-character
+registration ID to remove one entry. Both commands accept `--json`.
+They work offline even if the operator config is invalid. The list shows
+registrations only. It does not test connectivity or current permissions.
+
+The registry uses `ROOK_HOME/controllers/devices.json`, with at most
+32 distinct phones and one route per phone. Changes use a nonblocking
+writer lock and atomic replacement. Keep the operator home separate
+from untrusted workspaces. Restoring an old backup can restore revoked
+registrations. Review the list after restoring a backup.
+
+Enrollment requires an enabled
+operator inbound route listed under `remote_agents.routes` with both
+services enabled. The registered policy includes the canonical workspace,
+task, vault entry name, approval mode and limits. Authorization fails while
+those settings differ. Revoke the registration for permanent removal.
+Pairing again generates a fresh ID. The CLI has no direct grant command.
+The core library can pair two identities over TLS and accept task submissions
+through an explicitly enabled [controller channel](research/phone-controller-20261219.md#task-admission).
+Revoking a registration prevents its pending deliveries from starting.
+A paired controller can inspect its own task, read completed results
+in pages and request cancellation. Other registrations on the same route
+cannot access those receipts. After device revocation, already started
+tasks remain under the local supervisor.
+The phone application, scanner and rendezvous service remain under development.
+
+## Interactive enrollment on Windows
+
+On a second Windows computer with its own operator home, run
+`rook devices identity --init --export-cert .\phone.der`. This creates a
+new public certificate file and refuses to overwrite an existing file.
+Transfer only this DER file to the host. A phone client implementing
+`Identity::pair` can also export its public certificate (up to 4096 bytes).
+Choose the computer's specific trusted interface address
+and an approved route. For a client on this same machine, run
+
+```powershell
+rook devices pair --route review --bind 127.0.0.1:0 --phone-cert .\phone.der
+```
+
+On the controlling computer, run `rook devices join --connect IP:PORT`
+using the temporary address printed by the host. Type the invitation at
+the hidden prompt. A scanner can instead pipe it to stdin and close the
+pipe. The command prints a host handle after approval. Keep the handle
+for future connections. The controller stores the public host certificate
+under its operator home in `controllers/host-<handle>.der`.
+
+The temporary listener accepts one connection. Enter the displayed address
+and invitation on the client within five minutes. Keep the token out of
+logs, shell history and screen recordings. The enrollment port closes
+after accepting one connection. A failed handshake requires a fresh offer.
+Compare the complete SHA-256 fingerprint with the one on your device,
+then enter its last eight hex digits on the computer and press Enter.
+Escape cancels. Redirection and JSON output are disabled for pairing.
+The registration is saved before sending the receipt. If delivery fails,
+check `rook devices list` and revoke the registration before retrying.
+A running daemon reads the updated registry on the next connection.
+
+## Windows controller listener
+
+After identity initialization and enrollment, start the Windows daemon
+with a dedicated IP and TCP port. For a local test use
+`rookd --bind 127.0.0.1 --controller-bind 127.0.0.1:0`. The line
+`rook controller:` reports the assigned socket. Without the controller
+flag the daemon opens no controller socket. For a separate device on a
+trusted network, choose the host's specific interface IP and a fixed port
+for `--controller-bind`. This exposes that port to reachable clients.
+The administrative HTTP API must stay on loopback. Wildcard binds for
+the controller and remote binds for the administrative API are refused
+in this mode.
+
+The controller port accepts at most eight simultaneous clients and only
+serves registered devices over mutual TLS. It has no pairing endpoint
+or HTTP routes. The registry stores the scanned public certificate with
+the registration. Earlier entries without a certificate require fresh
+pairing. To revoke access while the daemon is running, use
+`rook devices revoke <id>`. Use the existing daemon shutdown command
+to close both ports.
+
+## Windows controller client
+
+Use the permanent controller address from the daemon and the handle
+from `join`. These examples use a sample LAN address. In PowerShell
+set the pipeline encoding to UTF-8 before sending non-ASCII input.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$target = @('devices', 'control', '--connect', '192.168.1.10:9030', '--host', '<handle>')
+rook @target probe
+$receipt = 'Review the latest changes' | rook @target submit
+rook @target status $receipt
+rook --json @target result $receipt
+```
+
+Use `rook @target cancel $receipt` to stop a pending or running task.
+A submission accepts up to 16384 UTF-8 bytes from stdin. After a lost
+acknowledgement the CLI retries once with the same submission ID.
+If delivery remains uncertain, inspect the host before resubmitting.
+A fresh command creates a new ID. Download completed replies up to
+8 MiB. The client opens a fresh authenticated channel after every
+31 pages. Each channel permits 32 commands including the initial probe.
+These planned connections preserve the verified host, receipt and page
+cursor. The client also retries one transport interruption per download.
+Plain output escapes terminal controls. Use the JSON result field to
+recover the exact redacted text.
+
+### Storage for large replies
+
+Rook keeps the original inline format whenever the full JSON record
+fits within 8 MiB, including metadata and escaped characters. If the
+record exceeds that bound for a completed inbound task, Rook saves
+the UTF-8 reply and metadata as separate values in one transaction.
+Each value must still fit within 8 MiB. Older binaries can read all
+inline replies. Export any replies stored separately before downgrading.
+
+If the separate value is missing or damaged, reading the run fails.
+An explicit forget operation on a finished run can still remove both
+values when its metadata is intact.
+
+The server caches one masked reply per connection while paging. It checks
+the registration, current receipt, run generation, completion status,
+reply digest and route credential before reusing a page source. A changed
+result requires a fresh download. Forgetting the run deletes the companion
+value alongside the metadata.
+
+## Finding a paired Windows host
+
+Both operators must configure Mainline discovery in their operator config.
+The default is off. Use the same private overlay on both sides or explicitly
+enable public mode. Check addresses with the offline preview first. The DHT
+can observe IP addresses, timing and a stable lookup key for each registration.
+The encrypted hint contains only the address and port. It cannot provide NAT
+traversal. The controller must be able to reach the advertised TCP address.
+
+After pairing and starting the controller listener, run this on the host.
+Use the registration ID shown by `rook devices list` and replace the example
+address with the reachable controller socket. Keep administrative HTTP local.
+
+```powershell
+rook devices publish --id $registrationId --address 192.168.1.10:9030 --refresh
+```
+
+Without `--refresh` this publishes once. With it, leave the foreground
+process running. It refreshes after 120 seconds, reloading settings and
+checking authorization each time. If no node supplies a write token or
+acknowledges the write, it logs to stderr and retries after 5, 10, 20,
+40 and then 60 seconds between attempts. Success resets the delay.
+Ctrl+C also works during a retry wait. Configuration errors, a conflicting
+authenticated record or a revoked device stop publication. The host checks
+registration again after the token lookup, before sending the write batch.
+Revocation cannot recall writes already in flight.
+A record expires after five minutes. Revocation prevents new connections
+and future refreshes. Previously published hints may remain on DHT nodes.
+
+After the first publication, run these commands on the controlling computer.
+Use the full handle printed by `join`. Provision once over a known direct
+connection. Subsequent commands can use `--discover` instead of `--connect`.
+
+```powershell
+rook devices control --host $hostHandle --connect 192.168.1.10:9030 provision
+rook devices control --host $hostHandle --discover probe
+```
+
+The host sends only the reader material over the existing authenticated
+controller channel. Each side stores its own keys and last sequence in a
+Windows DPAPI file under `ROOK_HOME/controllers`. Keep the clock accurate.
+If the stored material no longer matches, revoke and pair again. Discovery
+does not bypass certificate checks or fall back to an unverified endpoint.

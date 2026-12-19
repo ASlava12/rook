@@ -12,6 +12,9 @@
 //! The network is not restrained by this: an integrity level is about objects
 //! on the machine. The result of every command says so.
 
+#[cfg(windows)]
+pub mod user_protection;
+
 mod capture;
 pub use capture::{CapturedCommand, captured_with_cleanup, captured_within, probed_within};
 

@@ -57,7 +57,20 @@ pub struct Message {
     pub reasoning: Vec<serde_json::Value>,
 }
 
+/// Whitespace, controls and common invisible formatting marks alone
+/// cannot serve as a final answer. Preserve them inside real text.
+pub fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|ch| {
+            !ch.is_whitespace() && !ch.is_control()
+                && !matches!(ch, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 impl Message {
+    pub fn has_visible_text(&self) -> bool {
+        has_visible_text(&self.content)
+    }
+
     pub fn system(text: impl Into<String>) -> Self {
         Self::of(Role::System, text)
     }

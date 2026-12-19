@@ -444,6 +444,12 @@ mod tests {
         // delivery regardless of how quickly the daemon answers the worker.
         assert!(app.sessions.is_empty());
         app.command(&format!("session {}", rook_store::format_session_id(requested)));
+        assert!(app.switching());
+        until(|| {
+            app.poll_chat_reads();
+            !app.switching()
+        });
+        assert!(app.sessions.is_empty());
         assert_eq!(app.chat.session, Some(requested), "{:?}", app.chat.log);
         assert!(app.chat.log.iter().any(|(_, text)| text.contains("continuing")));
         until(|| {

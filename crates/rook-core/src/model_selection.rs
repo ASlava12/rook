@@ -102,6 +102,54 @@ impl Rook {
         Ok(read(self, session)?.1.view())
     }
 
+    /// Commit the first explicit picker choice with the new conversation.
+    /// No other window should observe a session with the wrong default.
+    pub fn start_session_with_selection(
+        &self,
+        title: &str,
+        alias: &str,
+        effort: Option<rook_llm::Effort>,
+    ) -> Result<u128> {
+        if !valid_name(alias) || !self.config.models.contains_key(alias) {
+            return Err(bad("choose a configured model alias for the new session"));
+        }
+        let mut meta = self.new_session_meta(title);
+        let (name, bytes, limit) = self.initial_selection(&mut meta, alias, effort)?;
+        if self.store.create_session_with_value_once(&meta, &name, &bytes, limit)?.is_some() {
+            return Err(bad("new session already has a model selection"));
+        }
+        Ok(meta.id)
+    }
+
+    pub(crate) fn initial_selection(
+        &self,
+        meta: &mut rook_store::SessionMeta,
+        alias: &str,
+        effort: Option<rook_llm::Effort>,
+    ) -> Result<(String, Vec<u8>, usize)> {
+        if !valid_name(alias) {
+            return Err(bad("invalid initial model name"));
+        }
+        let route = self.selection_route(alias)?;
+        meta.model = alias.to_owned();
+        let state = State {
+            version: 2,
+            revision: 1,
+            selected: Some(alias.to_owned()),
+            selected_effort: effort,
+            route: Some(route),
+            ..State::default()
+        };
+        let bytes = crate::persistence::encode_with_limit(&state, MAX_BYTES)?;
+        Ok((key(meta.id), bytes, MAX_BYTES))
+    }
+
+    fn selection_route(&self, name: &str) -> Result<String> {
+        crate::models::usable(&self.config, name).map_err(CoreError::Other)?;
+        let vault = crate::Vault::load().unwrap_or_else(|_| crate::Vault::empty());
+        Ok(crate::models::selection_scope(&self.config, &vault, name)?)
+    }
+
     /// Exact retries return their original result before checking today's revision/configuration.
     pub fn select_model(&self, session: u128, request: &Request) -> Result<Receipt> {
         if request.id.is_empty()
@@ -127,9 +175,7 @@ impl Rook {
             if state.revision != request.expected_revision {
                 return Err(bad("model selection changed; refresh its revision before choosing again"));
             }
-            crate::models::usable(&self.config, &request.model).map_err(CoreError::Other)?;
-            let vault = crate::Vault::load().unwrap_or_else(|_| crate::Vault::empty());
-            let route = crate::models::selection_scope(&self.config, &vault, &request.model)?;
+            let route = self.selection_route(&request.model)?;
             state.revision =
                 state.revision.checked_add(1).ok_or_else(|| bad("model selection revision exhausted"))?;
             state.selected = Some(request.model.clone());

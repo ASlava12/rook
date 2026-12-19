@@ -2139,6 +2139,53 @@ fn goal_correction_retry_keeps_its_receipt_across_daemon_restart() {
 }
 
 #[test]
+fn rejected_socket_model_blocks_prompts_until_an_explicit_replacement() {
+    rook_llm::init_tls();
+    let rook = Rook::new();
+    let model = Model::new();
+    rook.write_config(&config(&model.url, "initial", "ask", rook.workspace.path()));
+    let daemon = Daemon::start(&rook);
+    let address = format!("{}/api/chat", daemon.address.replacen("http", "ws", 1));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let prompt = json!({"type":"prompt","session":null,"text":"ONLY_FOLLOWUP","id":"same-request"});
+    let mut socket = runtime.block_on(async {
+        let (mut socket, _) = tokio_tungstenite::connect_async(&address).await.unwrap();
+        for frame in [
+            json!({"type":"setting","name":"model","value":"missing-alias"}),
+            json!({"type":"setting","name":"effort","value":"low"}),
+            prompt.clone(),
+            prompt.clone(),
+        ] {
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let failed = socket_event(&mut socket, "failed").await;
+            assert!(failed["message"].as_str().unwrap().contains("model selection failed"), "{failed}");
+        }
+        assert!(model.requests.try_recv().is_err());
+        for frame in [json!({"type":"setting","name":"model","value":"followup"}), prompt] {
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        socket
+    });
+    let started = runtime.block_on(socket_event(&mut socket, "started"));
+    assert_eq!(model.next()["model"], "followup-model");
+    model.release.store(16, Ordering::SeqCst);
+    let session = started["session"].as_str().unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let view =
+        runtime.block_on(get(&client, &format!("{}/api/sessions/{session}/model-selection", daemon.address)));
+    assert_eq!(view["selected"], "followup");
+    assert_eq!(view["selected_effort"], "low");
+}
+
+#[test]
 fn first_socket_prompt_retries_join_then_acknowledge_without_another_session_or_turn() {
     rook_llm::init_tls();
     let rook = Rook::new();

@@ -1052,14 +1052,19 @@ impl Rook {
         Ok(moved.then(|| self.for_workspace(theirs)))
     }
 
-    pub fn start_session(&self, title: &str) -> Result<u128> {
+    pub(crate) fn new_session_meta(&self, title: &str) -> SessionMeta {
         let id = rook_store::new_session_id();
         let mut meta =
             SessionMeta::new(id, title, self.workspace.display().to_string(), rook_store::now_unix());
         meta.model = self.config.agent.model.clone();
         meta.agent = format!("rook {AGENT_VERSION}");
+        meta
+    }
+
+    pub fn start_session(&self, title: &str) -> Result<u128> {
+        let meta = self.new_session_meta(title);
         self.store.create_session(&meta)?;
-        Ok(id)
+        Ok(meta.id)
     }
 
     /// A child session for a delegated task, linked to its parent.
@@ -1094,60 +1099,75 @@ impl Rook {
     /// Where replay should start, and the summary standing in for what came
     /// before it.
     pub fn last_compaction(&self, session: u128) -> Result<(u64, Option<String>)> {
-        let (from, record) = self.last_compaction_record(session)?;
-        let summary = record.as_ref().and_then(|record| {
-            record.get("summary").and_then(|value| value.as_str()).map(|summary| {
-                let files = crate::compaction_files::Files::from_record(
-                    record,
-                    crate::compaction_files::Files::budget(self.config.agent.max_compaction_summary_bytes),
-                );
-                format!("{summary}{}", files.render())
-            })
-        });
+        let (from, summary, _) = self.compaction_snapshot(session)?;
         Ok((from, summary))
     }
 
-    pub(crate) fn last_compaction_record(&self, session: u128) -> Result<(u64, Option<serde_json::Value>)> {
+    fn compaction_snapshot(&self, session: u128) -> Result<(u64, Option<String>, Option<u64>)> {
+        let (from, record, event) = self.last_compaction_record(session)?;
+        let summary = record.as_ref().and_then(|record| self.render_compaction(record));
+        Ok((from, summary, event))
+    }
+
+    pub(crate) fn render_compaction(&self, record: &serde_json::Value) -> Option<String> {
+        let summary = record.get("summary")?.as_str()?;
+        let files = crate::compaction_files::Files::from_record(
+            record,
+            crate::compaction_files::Files::budget(self.config.agent.max_compaction_summary_bytes),
+        );
+        Some(format!("{summary}{}", files.render()))
+    }
+
+    pub(crate) fn last_compaction_record(
+        &self,
+        session: u128,
+    ) -> Result<(u64, Option<serde_json::Value>, Option<u64>)> {
         if let Some(seq) = self.read_mark(COMPACTED, session)?
-            && let Some(found) = self.compaction_at(session, seq)?
+            && let Some((from, record)) = self.compaction_at(session, seq)?
         {
-            return Ok(found);
+            return Ok((from, Some(record), Some(seq)));
         }
-        // No mark, or one left dangling by a fork that cut past it: read the log
-        // once and record what it says, so the next turn does not read it again.
-        let mut found = None;
-        for event in self.store.events(session, 0, usize::MAX)? {
-            if event.record.kind == EventKind::Compaction
-                && let Some(parsed) = self.compaction_body(&event)
-            {
-                found = Some((event.seq, parsed));
+        // A fork can leave a stale mark. Walk backwards in bounded pages
+        // and stop at the newest usable summary.
+        let mut before = u64::MAX;
+        loop {
+            let page = self.store.events_before(session, before, 128)?;
+            let Some(first) = page.first() else { return Ok((0, None, None)) };
+            before = first.seq;
+            for event in page.iter().rev() {
+                if event.record.kind == EventKind::Compaction
+                    && let Some((from, record)) = self.compaction_body(event)
+                {
+                    self.set_mark(COMPACTED, session, event.seq)?;
+                    return Ok((from, Some(record), Some(event.seq)));
+                }
             }
-        }
-        match found {
-            Some((seq, parsed)) => {
-                self.set_mark(COMPACTED, session, seq)?;
-                Ok((parsed.0, Some(parsed.1)))
-            }
-            None => Ok((0, None)),
         }
     }
 
-    fn compaction_at(&self, session: u128, seq: u64) -> Result<Option<(u64, Option<serde_json::Value>)>> {
+    fn compaction_at(&self, session: u128, seq: u64) -> Result<Option<(u64, serde_json::Value)>> {
         let Some(event) = self.store.events(session, seq, 1)?.into_iter().next() else {
             return Ok(None);
         };
         if event.seq != seq || event.record.kind != EventKind::Compaction {
             return Ok(None);
         }
-        Ok(self.compaction_body(&event).map(|(from, record)| (from, Some(record))))
+        Ok(self.compaction_body(&event))
     }
 
     /// Where replay resumes, and the summary standing in for what came before.
     fn compaction_body(&self, event: &Event) -> Option<(u64, serde_json::Value)> {
         let body = self.store.get(&event.record.body).ok()?;
         let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok()?;
-        let through = parsed.get("through_seq")?.as_u64()?;
-        Some((through.checked_add(1)?, parsed))
+        let (from, _) = Self::valid_compaction(event.seq, &parsed)?;
+        Some((from, parsed))
+    }
+
+    /// A summary can only replace messages that preceded its own event.
+    pub(crate) fn valid_compaction(seq: u64, record: &serde_json::Value) -> Option<(u64, &str)> {
+        let through = record.get("through_seq")?.as_u64()?;
+        let text = record.get("summary")?.as_str()?;
+        (through < seq && rook_llm::has_visible_text(text)).then(|| (through + 1, text))
     }
 
     /// Render a session's log with bodies resolved. `max_body` bounds how much of
@@ -1231,7 +1251,9 @@ impl Rook {
     /// session's selected model and its learned window. `window` overrides it
     /// for asking how the same session would sit in a different model.
     pub fn context_usage(&self, session: u128, window: Option<usize>) -> Result<ContextUsage> {
-        let replay = crate::agent::history::replay(self, session)?;
+        // Bind the token estimate and the history link to the same checkpoint.
+        let (replay_from, summary, compaction_event) = self.compaction_snapshot(session)?;
+        let replay = crate::agent::history::replay_from(self, session, (replay_from, summary))?;
         let mut policy_name = self
             .store
             .get_session(session)?
@@ -1325,7 +1347,8 @@ impl Rook {
             live_tokens: live,
             needs_compaction: budget.needs_compaction(live),
             compactions,
-            replay_from: self.last_compaction(session)?.0,
+            replay_from,
+            compaction_event,
             by_kind: by_kind.into_iter().collect(),
             last_request,
             last_response,
@@ -2450,6 +2473,9 @@ pub struct ContextUsage {
     /// The event a fresh turn starts replaying from — everything before it is
     /// represented by the last compaction's summary.
     pub replay_from: u64,
+    /// The checkpoint itself may have been appended well after the span it summarizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_event: Option<u64>,
     pub by_kind: Vec<(String, KindUsage)>,
     /// Catalog offered on the last recorded request attempt, if this Rook
     /// version saw one. It says nothing about the current filesystem or tools.

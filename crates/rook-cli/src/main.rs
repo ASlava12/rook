@@ -80,10 +80,12 @@ fn main() -> Result<()> {
             tui::run(source, cli.yes, started, session.as_deref(), explicit_workspace)
         }
         Some(Command::CheckShell { stance }) => ask::check_command(stance, cli.json),
-        Some(Command::Ask { instruction, prompt, mcp_stdio, model }) => {
-            ask::run(instruction, prompt, cli.json, mcp_stdio, model)
+        Some(Command::Ask { instruction, prompt, mcp_stdio, model, max_output_tokens }) => {
+            ask::run(instruction, prompt, cli.json, mcp_stdio, model, max_output_tokens)
         }
         Some(Command::Init) => commands::config::cmd_init(cli.workspace),
+        Some(Command::Devices(command)) => commands::devices::run(command, cli.json),
+        Some(Command::Discovery { probe, lookup }) => commands::discovery::run(probe, lookup, cli.json),
         Some(Command::Doctor) => commands::doctor::cmd_doctor(&workspace_of(&cli.workspace), cli.json),
         Some(Command::Update { check, force, rollback, json }) => {
             commands::update::cmd_update(check, force, rollback, json || cli.json)

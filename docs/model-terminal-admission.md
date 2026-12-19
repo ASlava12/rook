@@ -53,3 +53,13 @@ tool, partial-text and forced-final-answer failures through ordinary chat socket
 using an extracted package. Its twelve checks also verify stored incomplete
 receipts and bind the result to the daemon's SHA256. Native HTTP tests separately
 cover compaction fallback; run these when the admission boundary changes.
+
+## Output files and saved replies
+
+Rook checks the turn status before applying a file output contract. A blocked
+or unchecked reply can explain what happened without creating or replacing
+the requested file. This guard covers the harness write to `--output`.
+It cannot undo an earlier workspace edit made by a tool.
+
+Saved-answer selection skips prose marked as a rejected progress or checklist
+draft in the current branch. The transcript still contains the original events.

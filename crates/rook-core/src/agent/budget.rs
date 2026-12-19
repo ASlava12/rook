@@ -66,6 +66,14 @@ pub(super) fn reported_input(usage: &Usage, dispatch: Option<&Dispatch>) -> usiz
     }
 }
 
+/// Estimate a stateless request after any MCP calls. Preserve all messages
+/// and reject an exhausted window before sending the next generation.
+pub fn stateless_output_limit(request: &Request, window: usize, cap: u32) -> crate::Result<u32> {
+    let schemas =
+        if request.tools.is_empty() { 0 } else { crate::context::json_bytes(&request.tools).div_ceil(4) };
+    cap_output(window, measure(&request.messages).saturating_add(schemas), cap)
+}
+
 pub(super) fn cap_output(window: usize, used: usize, cap: u32) -> crate::Result<u32> {
     let remaining = window.saturating_sub(used);
     if remaining == 0 {

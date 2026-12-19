@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{CoreError, Result, Rook};
 
-const TIMING_LABEL: &str = "rook:timing:v1";
+pub(crate) const TIMING_LABEL: &str = "rook:timing:v1";
 const MAX_REPORT: usize = 1024 * 1024;
 const MAX_TIMING: u64 = 1024;
 /// Per-session raw metadata admission for support readers, including API routing.
@@ -106,6 +106,42 @@ impl Drop for Timer {
     }
 }
 
+pub(crate) const DISPATCH_LOOKAHEAD: usize = 16;
+
+/// Decode an already scanned timing record. Never derive a dispatch
+/// status from tool output or include trace data in model evidence.
+pub(crate) fn dispatch_sample(
+    rook: &Rook,
+    event: &rook_store::Event,
+) -> Result<Option<(u64, crate::transcript::ToolMeasurement)>> {
+    if event.record.kind != EventKind::Note || event.record.label != TIMING_LABEL {
+        return Ok(None);
+    }
+    let Some(meta) = rook.store.stat_object(&event.record.body)? else { return Ok(None) };
+    if meta.size_raw > MAX_TIMING || meta.size_stored > MAX_TIMING * 2 {
+        return Ok(None);
+    }
+    let bytes = rook.store.get_range(&event.record.body, 0, MAX_TIMING as usize)?;
+    let Ok(sample) = serde_json::from_slice::<Timing>(&bytes) else { return Ok(None) };
+    let Some(seq) = sample.result_seq else { return Ok(None) };
+    if !sample.valid()
+        || !matches!(sample.phase, Phase::ToolDispatch)
+        || seq >= event.seq
+        || event.seq - seq > DISPATCH_LOOKAHEAD as u64
+    {
+        return Ok(None);
+    }
+    let failed = match sample.status {
+        Status::Completed => false,
+        Status::Failed => true,
+        Status::Cancelled => return Ok(None),
+    };
+    Ok(Some((
+        seq,
+        crate::transcript::ToolMeasurement { failed, duration_ms: sample.duration_ms, timing_seq: event.seq },
+    )))
+}
+
 /// Read existing v1 timing notes without another storage format or index.
 /// Concurrent input receipts can appear between the result and its timing;
 /// inspect at most sixteen following records, and match the exact result seq.
@@ -128,35 +164,21 @@ pub(crate) fn tool_measurement_bounded(
     }
     let Some(from) = result.seq.checked_add(1) else { return Ok(None) };
     let events = match before {
-        Some(before) => rook.store.events_range_bounded(result.session, from, before, 16, metadata_bytes)?,
-        None => rook.store.events_bounded(result.session, from, 16, metadata_bytes)?,
+        Some(before) => rook.store.events_range_bounded(
+            result.session,
+            from,
+            before,
+            DISPATCH_LOOKAHEAD,
+            metadata_bytes,
+        )?,
+        None => rook.store.events_bounded(result.session, from, DISPATCH_LOOKAHEAD, metadata_bytes)?,
     };
     for event in events {
-        if event.record.kind != EventKind::Note || event.record.label != TIMING_LABEL {
-            continue;
-        }
-        let size = rook.store.stat_object(&event.record.body)?.map(|m| m.size_raw).unwrap_or(0);
-        if size > MAX_TIMING {
-            continue;
-        }
-        let bytes = rook.store.get_range(&event.record.body, 0, MAX_TIMING as usize)?;
-        let Ok(sample) = serde_json::from_slice::<Timing>(&bytes) else { continue };
-        if !sample.valid()
-            || !matches!(sample.phase, Phase::ToolDispatch)
-            || sample.result_seq != Some(result.seq)
+        if let Some((seq, measurement)) = dispatch_sample(rook, &event)?
+            && seq == result.seq
         {
-            continue;
+            return Ok(Some(measurement));
         }
-        let failed = match sample.status {
-            Status::Completed => false,
-            Status::Failed => true,
-            Status::Cancelled => continue,
-        };
-        return Ok(Some(crate::transcript::ToolMeasurement {
-            failed,
-            duration_ms: sample.duration_ms,
-            timing_seq: event.seq,
-        }));
     }
     Ok(None)
 }

@@ -814,6 +814,19 @@ impl Store {
         value: &[u8],
         maximum: usize,
     ) -> Result<Option<Vec<u8>>> {
+        self.create_session_with_companion_once(meta, key, value, maximum, None)
+    }
+
+    /// The optional session companion is written only on the first claim.
+    /// A retry must never replace a newer choice made in another window.
+    pub fn create_session_with_companion_once(
+        &self,
+        meta: &SessionMeta,
+        key: &str,
+        value: &[u8],
+        maximum: usize,
+        companion: Option<(&str, &[u8], usize)>,
+    ) -> Result<Option<Vec<u8>>> {
         if value.len() > maximum {
             return Err(StoreError::Encoding("session request receipt exceeds its limit".into()));
         }
@@ -839,6 +852,13 @@ impl Store {
                 }
                 let encoded = postcard::to_stdvec(meta)?;
                 sessions.insert(id.as_slice(), encoded.as_slice())?;
+            }
+            if let Some((name, data, cap)) = companion {
+                let mut kv = txn.open_table(schema::KV)?;
+                if name == key || data.len() > cap || kv.get(name)?.is_some() {
+                    return Err(StoreError::Encoding("invalid or conflicting new session companion".into()));
+                }
+                kv.insert(name, data)?;
             }
             txn.open_table(schema::KV)?.insert(key, value)?;
         }

@@ -21,6 +21,7 @@ pub(super) struct Excerpt {
     body_bytes: usize,
     partial_payloads: usize,
     companion_reads: usize,
+    timing_reads: usize,
     change_lookups: usize,
     issues: Vec<String>,
 }
@@ -37,6 +38,7 @@ impl Excerpt {
             body_bytes: 0,
             partial_payloads: 0,
             companion_reads: 0,
+            timing_reads: 0,
             change_lookups: 0,
             issues: Vec::new(),
         }
@@ -58,6 +60,7 @@ impl Excerpt {
             "entry_limit":KEEP_ENTRIES, "body_reads":self.body_reads,
             "body_bytes":self.body_bytes, "body_byte_limit":KEEP_ENTRIES * BODY_BYTES,
             "partial_payloads":self.partial_payloads, "companion_reads":self.companion_reads,
+            "timing_reads":self.timing_reads, "timing_read_limit":KEEP_ENTRIES,
             "change_lookups":self.change_lookups, "change_lookup_limit":CHANGE_LOOKUPS,
             "payload_raw_byte_limit":PAYLOAD_BYTES, "payload_stored_byte_limit":PAYLOAD_BYTES,
             "issues":self.issues
@@ -104,6 +107,10 @@ fn read_at(rook: &Rook, session: u128, floor: u64, through: u64) -> Excerpt {
         out.issue("Stage floor is beyond the captured history boundary".into());
         return out;
     }
+    // Use the same frozen reverse scan for both results and timing notes.
+    // The nearest valid following note wins, as in the forward transcript.
+    let mut measurements = std::collections::BTreeMap::new();
+    let mut timing_limit_reported = false;
     let mut before = through;
     while before > floor && out.metadata_steps < SCAN_EVENTS && out.entries.len() < KEEP_ENTRIES {
         out.metadata_steps += 1;
@@ -124,6 +131,25 @@ fn read_at(rook: &Rook, session: u128, floor: u64, through: u64) -> Excerpt {
         };
         before = event.seq;
         out.scanned += 1;
+        if event.record.kind == EventKind::Note && event.record.label == crate::diagnostics::TIMING_LABEL {
+            if out.timing_reads == KEEP_ENTRIES {
+                if !timing_limit_reported {
+                    timing_limit_reported = true;
+                    measurements.clear();
+                    out.issue("Timing read limit reached. Older dispatch outcomes are unknown.".into());
+                }
+                continue;
+            }
+            out.timing_reads += 1;
+            match crate::diagnostics::dispatch_sample(rook, &event) {
+                Ok(Some((seq, measurement))) if seq >= floor => {
+                    measurements.insert(seq, measurement);
+                }
+                Ok(_) => {}
+                Err(error) => out.issue(format!("Timing unavailable at #{}: {error}", event.seq)),
+            }
+            continue;
+        }
         // Checkpoint object ids are not file hashes. Showing bookkeeping to
         // a checker once turned an unchanged rename into a false finding.
         if !crate::context::reaches_the_model(event.record.kind)
@@ -250,7 +276,9 @@ fn read_at(rook: &Rook, session: u128, floor: u64, through: u64) -> Excerpt {
             truncated: cut,
             body,
             doing: String::new(),
-            tool_measurement: None,
+            tool_measurement: (event.record.kind == EventKind::ToolResult)
+                .then(|| measurements.remove(&event.seq))
+                .flatten(),
             change_note: None,
             tool_details: None,
             image_note,
@@ -274,6 +302,59 @@ mod tests {
             rook_skills::SkillIndex::default(),
             root.into(),
         )
+    }
+
+    #[test]
+    fn timing_note_resolves_only_its_own_result_within_the_frozen_stage() {
+        let root = tempfile::tempdir().unwrap();
+        let rook = engine(root.path());
+        let session = rook.start_session("test").unwrap();
+        let seq = rook.log(session, EventKind::ToolResult, "run_command", "claimed success").unwrap();
+        let other = rook.log(session, EventKind::ToolResult, "run_command", "unrelated").unwrap();
+        let payload = serde_json::json!({
+            "phase":"tool_dispatch", "status":"failed", "duration_ms":42, "result_seq":seq
+        })
+        .to_string();
+        let timing_seq =
+            rook.log(session, EventKind::Note, crate::diagnostics::TIMING_LABEL, &payload).unwrap();
+        let before = read_at(&rook, session, seq, timing_seq);
+        assert!(before.entries.iter().all(|e| e.tool_measurement.is_none()));
+        let after = read_at(&rook, session, seq, timing_seq + 1);
+        assert_eq!(after.entries.len(), 2);
+        assert_eq!(after.entries[1].seq, other);
+        assert!(after.entries[1].tool_measurement.is_none());
+        let measurement = after.entries[0].tool_measurement.unwrap();
+        assert!(measurement.failed);
+        assert_eq!(measurement.timing_seq, timing_seq);
+        let rendered = super::super::compaction::render_span(&after.entries, 512);
+        assert!(rendered.contains(r#""dispatch_failed":true"#));
+        assert!(!rendered.contains("duration_ms"));
+    }
+
+    #[test]
+    fn dispatch_evidence_is_bounded_and_never_treats_late_or_cancelled_notes_as_success() {
+        let root = tempfile::tempdir().unwrap();
+        let rook = engine(root.path());
+        let session = rook.start_session("timing bounds").unwrap();
+        let seq = rook.log(session, EventKind::ToolResult, "run_command", "ok").unwrap();
+        let note = |status: &str| {
+            let payload = serde_json::json!({"phase":"tool_dispatch","status":status,
+                "duration_ms":0,"result_seq":seq})
+            .to_string();
+            rook.log(session, EventKind::Note, crate::diagnostics::TIMING_LABEL, &payload).unwrap();
+        };
+        for _ in 0..crate::diagnostics::DISPATCH_LOOKAHEAD {
+            note("cancelled");
+        }
+        note("completed");
+        assert!(read(&rook, session, seq).entries[0].tool_measurement.is_none());
+        for _ in 0..KEEP_ENTRIES {
+            note("failed");
+        }
+        let excerpt = read(&rook, session, seq);
+        assert_eq!(excerpt.timing_reads, KEEP_ENTRIES);
+        assert!(excerpt.entries[0].tool_measurement.is_none());
+        assert!(excerpt.notice(session, seq).contains("Timing read limit"));
     }
 
     #[test]

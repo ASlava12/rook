@@ -57,6 +57,14 @@ pub struct Execution {
     /// own execution and prompt receipts. Missing means this turn starts it.
     #[serde(default)]
     pub continuation: Option<String>,
+    /// Original admission for this chain of explicit continuations. Never store
+    /// another copy of the user's attachments or hook context here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<(u64, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checklist: Option<String>,
+    #[serde(default)]
+    pub checklist_revision: u64,
     pub completed_operations: u64,
     pub last_result_seq: Option<u64>,
     pub pending: Option<Operation>,
@@ -86,6 +94,23 @@ pub struct PromptAdmission {
 }
 
 impl Execution {
+    // Revisions identify checklist contents. Callers must still validate
+    // ownership and the expected revision before accepting an identical edit.
+    fn replace_checklist(&mut self, plan: String) -> Result<bool> {
+        if self.checklist.as_ref() == Some(&plan) {
+            return Ok(false);
+        }
+        if plan.len() > 3800 {
+            return Err(CoreError::Other("shorten the checklist to 3800 UTF-8 bytes".into()));
+        }
+        self.checklist_revision = self
+            .checklist_revision
+            .checked_add(1)
+            .ok_or_else(|| CoreError::Other("checklist revision exhausted".into()))?;
+        self.checklist = Some(plan);
+        Ok(true)
+    }
+
     pub(crate) fn completion_boundary(&self) -> &str {
         self.continuation.as_deref().unwrap_or(&self.turn)
     }
@@ -312,6 +337,9 @@ pub(crate) fn inherit(rook: &Rook, parent: u128, child: u128) -> Result<()> {
         prompt: None,
         follow_up: None,
         continuation: None,
+        objective: None,
+        checklist: None,
+        checklist_revision: 0,
         completed_operations: 0,
         last_result_seq: None,
         pending: None,
@@ -330,6 +358,19 @@ pub(crate) struct Journal {
     turn: String,
     resumed: bool,
     submission_key: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ContinuedRequest {
+    /// Verified original user event. Only an explicit continuation inherits it.
+    pub first_seq: u64,
+    pub last_tool_result: Option<u64>,
+    pub activity: crate::completion::Activity,
+    pub first_update: Option<u64>,
+    pub before: u64,
+    pub task: String,
+    pub corrections: Vec<String>,
+    pub excerpt: bool,
 }
 
 impl Journal {
@@ -389,6 +430,17 @@ impl Journal {
             start_seq: meta.next_seq,
             prompt: None,
             follow_up: None,
+            objective: previous.as_ref().filter(|_| continuation.is_some()).and_then(|state| {
+                state.objective.clone().or_else(|| state.prompt.as_ref().map(|p| (p.seq, p.body.clone())))
+            }),
+            checklist_revision: previous
+                .as_ref()
+                .filter(|_| continuation.is_some())
+                .map_or(0, |s| s.checklist_revision),
+            checklist: previous
+                .as_ref()
+                .filter(|_| continuation.is_some())
+                .and_then(|state| state.checklist.clone()),
             continuation,
             completed_operations: 0,
             last_result_seq: None,
@@ -482,6 +534,9 @@ impl Journal {
             prompt: None,
             follow_up: Some(message.id.clone()),
             continuation: None,
+            objective: None,
+            checklist: None,
+            checklist_revision: 0,
             completed_operations: 0,
             last_result_seq: None,
             pending: None,
@@ -528,6 +583,166 @@ impl Journal {
             return Ok(None);
         };
         Ok((turn == self.turn).then_some(outcome))
+    }
+
+    pub(crate) fn change_checklist(
+        &self,
+        revision: Option<u64>,
+        change: impl FnOnce(Option<&str>) -> std::result::Result<String, String>,
+    ) -> Result<(u64, String)> {
+        let mut saved = None;
+        self.update(|state| {
+            if revision != Some(state.checklist_revision) && (revision.is_some() || state.checklist.is_some())
+            {
+                return Err(CoreError::Other(
+                    "checklist changed or missing revision. Call plan with {} to read it first".into(),
+                ));
+            }
+            let plan = change(state.checklist.as_deref()).map_err(CoreError::Other)?;
+            state.replace_checklist(plan.clone())?;
+            saved = Some((state.checklist_revision, plan));
+            Ok(())
+        })?;
+        saved.ok_or_else(|| CoreError::Other("checklist unavailable".into()))
+    }
+
+    pub(crate) fn checklist(&self) -> Result<Option<String>> {
+        Ok(load(&self.store, self.session)?
+            .filter(|s| s.turn == self.turn)
+            .and_then(|s| s.checklist.map(|plan| format!("revision {}\n{plan}", s.checklist_revision))))
+    }
+
+    pub(crate) fn original_request(&self, replay_from: Option<u64>) -> Result<Option<ContinuedRequest>> {
+        let Some(state) = load(&self.store, self.session)?.filter(|s| s.turn == self.turn) else {
+            return Ok(None);
+        };
+        // The work loop stops at the replay boundary. A checker can instead
+        // freeze all accepted instructions through the start of its review.
+        let cutoff = replay_from.unwrap_or(state.start_seq).max(state.start_seq);
+        let Some((seq, identity)) =
+            state.objective.or_else(|| state.prompt.filter(|p| p.seq < cutoff).map(|p| (p.seq, p.body)))
+        else {
+            return Ok(None);
+        };
+        let event = self
+            .store
+            .events_range_bounded(
+                self.session,
+                seq,
+                seq.saturating_add(1),
+                1,
+                crate::transcript::EVENT_METADATA_BYTES,
+            )?
+            .into_iter()
+            .next()
+            .filter(|event| {
+                event.record.kind == EventKind::UserMessage && event.record.body.to_string() == identity
+            })
+            .ok_or_else(|| {
+                CoreError::Other("the original request for this continuation is unavailable".into())
+            })?;
+        let body = self.store.get(&event.record.body)?;
+        let text = if event.record.label == crate::attachments::LABEL {
+            crate::attachments::edit(&body, usize::MAX)?.text
+        } else {
+            String::from_utf8(body).map_err(|_| CoreError::Other("invalid original request".into()))?
+        };
+        if text.trim().is_empty() || crate::agent::carrying_on(&text) || text == crate::agent::CARRY_ON {
+            return Ok(None);
+        }
+
+        // Acceptance and the user event commit together, even if a crash
+        // prevents delivery. Read only those events within this request chain.
+        // Never reconstruct corrections from a model summary or queue drafts.
+        let mut before = cutoff;
+        let mut last_tool_result = None;
+        let mut activity = crate::completion::Activity::NoAction;
+        let mut corrections = Vec::new();
+        let mut remaining = 4096usize;
+        let mut excerpt = false;
+        let mut first_update = None;
+        while before > seq.saturating_add(1) {
+            let page = self.store.events_before_bounded(
+                self.session,
+                seq.saturating_add(1),
+                before,
+                128,
+                crate::transcript::EVENT_METADATA_BYTES,
+            )?;
+            let Some(first) = page.first() else { break };
+            before = first.seq;
+            for entry in page.into_iter().rev() {
+                // Current-turn activity is already tracked by the live loop.
+                // Its results must not become evidence of prior work.
+                if entry.seq >= state.start_seq && entry.record.kind != EventKind::UserMessage {
+                    continue;
+                }
+                // Reuse the metadata scan. Account for an interrupted call
+                // without a result as well as automatically saved output.
+                match entry.record.kind {
+                    EventKind::ToolCall | EventKind::ToolResult => {
+                        activity = activity.observe(&entry.record.label);
+                    }
+                    EventKind::Checkpoint => activity = crate::completion::Activity::Unknown,
+                    EventKind::Note if entry.record.label == "output" => {
+                        activity = crate::completion::Activity::Unknown;
+                    }
+                    _ => {}
+                }
+                // Reading an excerpt must not displace the earlier work
+                // receipt on the next /continue.
+                if entry.record.kind == EventKind::ToolResult
+                    && entry.record.label != crate::agent::request_reader::TOOL
+                {
+                    last_tool_result.get_or_insert(entry.seq);
+                }
+                if entry.record.kind != EventKind::UserMessage || entry.record.label != "while running" {
+                    continue;
+                }
+                // Keep scanning metadata for the last result and the earliest
+                // accepted update even after the reminder budget runs out.
+                first_update = Some(entry.seq);
+                if excerpt || corrections.len() == 8 || remaining < 128 {
+                    excerpt = true;
+                    continue;
+                }
+                let id = &entry.record.body;
+                let size = self
+                    .store
+                    .stat_object(id)?
+                    .ok_or_else(|| CoreError::Other("saved user correction is unavailable".into()))?
+                    .size_raw;
+                if size > remaining as u64 {
+                    let part = (remaining - 80) / 2;
+                    let (head, tail) = self.store.get_ends(id, part + 1, part)?;
+                    let end = crate::context::floor_char_boundary(&head, part);
+                    let start = crate::context::ceil_char_boundary(&tail, 0);
+                    corrections.push(format!(
+                        "{}\n[... excerpt of user event #{} ...]\n{}",
+                        String::from_utf8_lossy(&head[..end]),
+                        entry.seq,
+                        String::from_utf8_lossy(&tail[start..])
+                    ));
+                    excerpt = true;
+                    continue;
+                }
+                let correction = String::from_utf8(self.store.get(id)?)
+                    .map_err(|_| CoreError::Other("invalid saved user correction".into()))?;
+                remaining = remaining.saturating_sub(correction.len() + 2);
+                corrections.push(correction);
+            }
+        }
+        corrections.reverse();
+        Ok(Some(ContinuedRequest {
+            first_seq: seq,
+            last_tool_result,
+            activity,
+            first_update,
+            before: cutoff,
+            task: text,
+            corrections,
+            excerpt,
+        }))
     }
 
     pub(crate) fn recovered_prompt(&self, body: &str) -> Result<Option<PromptAdmission>> {
@@ -1081,6 +1296,113 @@ struct CachedCheck {
 fn witness_hash(workspace: &std::path::Path, card: &crate::evaluation::Scorecard) -> Result<String> {
     Ok(rook_store::ObjectId::of(&crate::persistence::encode(&crate::evaluation::witness(workspace, card))?)
         .to_string())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub index: usize,
+    pub done: bool,
+}
+
+pub(crate) fn apply_marks(plan: &str, marks: &[Mark]) -> std::result::Result<String, String> {
+    let mut lines: Vec<_> = plan.lines().map(str::to_owned).collect();
+    if lines.is_empty() || lines.len() > 32 || marks.is_empty() || marks.len() > lines.len() {
+        return Err("supply one mark per changed step, numbered from 1".into());
+    }
+    let mut seen = [false; 32];
+    for mark in marks {
+        if mark.index == 0 || mark.index > lines.len() || seen[mark.index - 1] {
+            return Err(format!("invalid or duplicate mark index {}", mark.index));
+        }
+        seen[mark.index - 1] = true;
+        let line = &mut lines[mark.index - 1];
+        if !line.starts_with("- [ ] ") && !line.starts_with("- [x] ") {
+            return Err("malformed checklist line".into());
+        }
+        line.replace_range(3..4, if mark.done { "x" } else { " " });
+    }
+    Ok(lines.join("\n"))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEdit {
+    pub turn: String,
+    pub revision: u64,
+    pub marks: Vec<Mark>,
+}
+
+/// Deliberately excludes prompt bodies, tool arguments, owners and child sessions.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TaskProgress {
+    pub turn: String,
+    pub status: String,
+    pub revision: u64,
+    pub steps: Vec<TaskStep>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub index: usize,
+    pub step: String,
+    pub done: bool,
+}
+
+impl Rook {
+    /// Serialize with admission. An observer can annotate an incomplete
+    /// turn, but cannot move the completion boundary or edit a live plan.
+    pub fn edit_incomplete_tasks(&self, session: u128, edit: TaskEdit) -> Result<u64> {
+        if !self.config.agent.turn_checklist {
+            return Err(CoreError::Other("enable agent.turn_checklist before editing tasks".into()));
+        }
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state =
+            load(&self.store, session)?.ok_or_else(|| CoreError::Other("no task execution".into()))?;
+        if active.contains_key(&(self.store.root().to_path_buf(), session))
+            || state.status != "incomplete"
+            || state.turn != edit.turn
+            || state.checklist_revision != edit.revision
+            || state.pending.is_some()
+            || !state.background.is_empty()
+            || !state.unknown.is_empty()
+        {
+            return Err(CoreError::Other(
+                "task changed or is not idle and incomplete. Read task_progress again".into(),
+            ));
+        }
+        let plan = apply_marks(state.checklist.as_deref().unwrap_or_default(), &edit.marks)
+            .map_err(CoreError::Other)?;
+        if state.replace_checklist(plan)? {
+            save(&self.store, session, &mut state)?;
+        }
+        Ok(state.checklist_revision)
+    }
+
+    pub fn task_progress(&self, session: u128) -> Result<Option<TaskProgress>> {
+        if self.store.get_session(session)?.is_none() {
+            return Err(CoreError::NoSession(rook_store::format_session_id(session)));
+        }
+        let Some(state) = load(&self.store, session)? else { return Ok(None) };
+        let mut steps = Vec::new();
+        if let Some(plan) = state.checklist {
+            for line in plan.lines() {
+                let (done, step) = if let Some(text) = line.strip_prefix("- [x] ") {
+                    (true, text)
+                } else if let Some(text) = line.strip_prefix("- [ ] ") {
+                    (false, text)
+                } else {
+                    return Err(CoreError::Other("invalid checklist line".into()));
+                };
+                steps.push(TaskStep { index: steps.len() + 1, step: step.into(), done });
+            }
+        }
+        Ok(Some(TaskProgress {
+            turn: state.turn,
+            status: state.status,
+            revision: state.checklist_revision,
+            steps,
+        }))
+    }
 }
 
 impl Rook {

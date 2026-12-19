@@ -65,7 +65,63 @@ struct Verdict {
 // 512 repeatedly exhausted the budget before producing even the JSON verdict.
 pub(crate) const MAX_OUTPUT_TOKENS: u32 = 4096;
 
-pub(crate) fn request(task: &str, latest: &str, reply: &str, window: usize, output_limit: u32) -> Request {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Activity {
+    Unknown,
+    NoAction,
+    Inspection,
+}
+
+impl Activity {
+    /// Unknown is sticky. A read after a write (or in reverse journal
+    /// order, before a write) cannot prove the whole task was read-only.
+    pub(crate) fn observe(self, call: &str) -> Self {
+        match call {
+            crate::agent::PLAN => self,
+            "read_file"
+            | "list_dir"
+            | "search"
+            | "read_pdf"
+            | crate::results::READ_RESULT
+            | crate::session_recall::TOOL
+            | crate::agent::request_reader::TOOL
+            | rook_tools::project_graph::NAME
+            | crate::review::READ_TOOL
+                if self != Self::Unknown =>
+            {
+                Self::Inspection
+            }
+            // Commands, extensions and unknown tools may have side effects.
+            _ => Self::Unknown,
+        }
+    }
+}
+
+pub(crate) fn request(
+    task: &str,
+    latest: &str,
+    reply: &str,
+    window: usize,
+    output_limit: u32,
+    activity: Activity,
+) -> Request {
+    let observation = match activity {
+        Activity::Unknown => "",
+        Activity::NoAction => "Rook recorded no tool action beyond possible planning since this task began.",
+        Activity::Inspection => {
+            "Rook recorded only inspection calls and possibly planning since this task began. Reading can satisfy a review but cannot apply edits."
+        }
+    };
+    let instructions = if observation.is_empty() {
+        INSTRUCTION.into()
+    } else {
+        format!(
+            "{INSTRUCTION} {observation} Use continue if the reply claims to have just performed \
+            a required file edit, command or external action without a corresponding call. Preserve \
+            blocked replies, answers delivered directly in chat and reports of earlier work. Never \
+            request a repeated side effect."
+        )
+    };
     const MAX_QUOTED_BYTES: usize = 8192;
     const MIN_REPLY_BYTES: usize = 128;
     let mut kept = reply.len().min(MAX_QUOTED_BYTES);
@@ -81,13 +137,13 @@ pub(crate) fn request(task: &str, latest: &str, reply: &str, window: usize, outp
     let reserve = (window / 4).min(1024).min(output_limit as usize);
     // Two messages with four tokens of framing each. Price the JSON after
     // escaping, and leave the task and latest instruction intact.
-    let user_limit = (window - reserve).saturating_sub(estimate_tokens(INSTRUCTION) + 8);
+    let user_limit = (window - reserve).saturating_sub(estimate_tokens(&instructions) + 8);
     while estimate_tokens(&content) > user_limit && kept > MIN_REPLY_BYTES {
         kept = (kept / 2).max(MIN_REPLY_BYTES);
         quoted["reply"] = serde_json::Value::String(bounded(reply, kept));
         content = quoted.to_string();
     }
-    let mut request = Request::new(vec![Message::system(INSTRUCTION), Message::user(content)]);
+    let mut request = Request::new(vec![Message::system(instructions), Message::user(content)]);
     request.max_output_tokens = output_limit;
     request.effort = Some(Effort::Low);
     request
@@ -104,6 +160,20 @@ pub(crate) fn verdict(response: &Response) -> Option<Action> {
         .and_then(|s| s.trim().strip_suffix("```"))
         .unwrap_or(text);
     serde_json::from_str::<Verdict>(text.trim()).ok().map(|v| v.action)
+}
+
+/// Later input refines the request. Do not lose earlier constraints when
+/// a new batch arrives while a completion or goal check is running.
+pub(crate) fn remember_instruction(latest: &mut Option<String>, instruction: String) {
+    let combined = match latest.take() {
+        Some(mut previous) => {
+            previous.push_str("\n\n");
+            previous.push_str(&instruction);
+            previous
+        }
+        None => instruction,
+    };
+    *latest = Some(if combined.len() > 8192 { bounded(&combined, 8160) } else { combined });
 }
 
 // Keep both the task and the end of a long answer without copying a whole
@@ -131,7 +201,14 @@ mod tests {
     #[test]
     fn classification_keeps_the_ends_of_unicode_input_and_has_no_tools() {
         let long = format!("начало{}конец", "я🙂".repeat(10_000));
-        let request = request(&long, "New instruction: only give a plan", &long, 32_768, MAX_OUTPUT_TOKENS);
+        let request = request(
+            &long,
+            "New instruction: only give a plan",
+            &long,
+            32_768,
+            MAX_OUTPUT_TOKENS,
+            Activity::Unknown,
+        );
         assert!(request.tools.is_empty());
         let quoted: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();
         for key in ["task", "reply"] {
@@ -146,7 +223,14 @@ mod tests {
     #[test]
     fn reducing_a_long_quoted_reply_preserves_both_user_instructions() {
         let reply = format!("Opening{}Ending", "я\n\\\"".repeat(2000));
-        let request = request("Initial task.", "Latest instruction.", &reply, 960, MAX_OUTPUT_TOKENS);
+        let request = request(
+            "Initial task.",
+            "Latest instruction.",
+            &reply,
+            960,
+            MAX_OUTPUT_TOKENS,
+            Activity::Unknown,
+        );
         let input: usize = request.messages.iter().map(|message| estimate_tokens(&message.content) + 4).sum();
         assert!(input <= 720);
         let quoted: serde_json::Value = serde_json::from_str(&request.messages[1].content).unwrap();

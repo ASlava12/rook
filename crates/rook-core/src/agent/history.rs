@@ -150,6 +150,7 @@ impl<'a> AgentLoop<'a> {
         replay_inner(
             self.rook,
             self.session,
+            self.rook.last_compaction(self.session)?,
             None,
             self.provider.id(),
             self.provider.dispatch_identity().as_ref(),
@@ -160,22 +161,32 @@ impl<'a> AgentLoop<'a> {
     pub(super) fn history_with_sources(
         &self,
         sources: &mut crate::context::SourceManifest,
-    ) -> Result<Vec<Message>> {
+        snapshot: (u64, Option<String>),
+    ) -> Result<Vec<ReplayMessage>> {
         replay_inner(
             self.rook,
             self.session,
+            snapshot,
             Some(sources),
             self.provider.id(),
             self.provider.dispatch_identity().as_ref(),
             Some(self.began_at_seq),
         )
-        .map(into_messages)
     }
 }
 
 /// The same replay feeds requests and context reports, including provider state,
 /// interrupted calls and image/result pruning.
+#[cfg(test)]
 pub(crate) fn replay(rook: &crate::Rook, session: u128) -> Result<Vec<Message>> {
+    replay_from(rook, session, rook.last_compaction(session)?)
+}
+
+pub(crate) fn replay_from(
+    rook: &crate::Rook,
+    session: u128,
+    start: (u64, Option<String>),
+) -> Result<Vec<Message>> {
     // Context inspection must not run credential helpers or construct a live provider.
     let selected = &rook.config.agent.model;
     let model = rook.config.models.get(selected).map(|source| source.model.clone()).or_else(|| {
@@ -184,19 +195,19 @@ pub(crate) fn replay(rook: &crate::Rook, session: u128) -> Result<Vec<Message>> 
             .map(|endpoint| endpoint.model)
     });
     let dispatch = model.as_ref().and_then(|model| rook_llm::Dispatch::bounded(selected, model, false));
-    replay_inner(rook, session, None, selected, dispatch.as_ref(), None).map(into_messages)
+    replay_inner(rook, session, start, None, selected, dispatch.as_ref(), None).map(into_messages)
 }
 
 fn replay_inner(
     rook: &crate::Rook,
     session: u128,
+    (from_seq, summary): (u64, Option<String>),
     mut sources: Option<&mut crate::context::SourceManifest>,
     selected: &str,
     dispatch: Option<&rook_llm::Dispatch>,
     required_prompt: Option<u64>,
 ) -> Result<Vec<ReplayMessage>> {
     let identity = reasoning_identity(rook, selected, dispatch);
-    let (from_seq, summary) = rook.last_compaction(session)?;
     let mut required_prompt = required_prompt;
     let events = rook.store.events(session, from_seq, usize::MAX)?;
     let mut messages = Vec::with_capacity(events.len() + 1);

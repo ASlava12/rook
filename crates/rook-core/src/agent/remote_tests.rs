@@ -556,3 +556,34 @@ fn reply_authentication_cannot_be_replayed_for_a_different_operation_body() {
         .is_err()
     );
 }
+
+#[test]
+fn replacing_a_route_credential_alias_does_not_transfer_old_receipts() {
+    let (_root, mut rook, mut vault) = fixture();
+    let submit = Operation::Submit { text: "original".into() };
+    let receipt = send(&rook, &vault, "alpha", "first", submit.clone()).unwrap();
+    let id = receipt["id"].as_str().unwrap().to_owned();
+    // Same value deliberately isolates the alias check from authentication.
+    vault.keep("replacement", SECRET).unwrap();
+    rook.config.inbound.routes.get_mut("alpha").unwrap().secret = "replacement".into();
+    send(&rook, &vault, "alpha", "info", Operation::Info).unwrap();
+    assert!(send(&rook, &vault, "alpha", "first", submit).is_err());
+    assert!(send(&rook, &vault, "alpha", "inspect", Operation::Status { id: id.clone() }).is_err());
+    assert!(rook.event_workspace(&id).is_err());
+    assert!(rook.launch_event(&id).is_err());
+    assert_eq!(rook.pending_events().unwrap(), vec![id]);
+}
+
+#[test]
+fn pending_peer_work_requires_the_peer_route_at_dispatch() {
+    let (_root, mut rook, vault) = fixture();
+    let receipt =
+        send(&rook, &vault, "alpha", "first", Operation::Submit { text: "original".into() }).unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    rook.config.remote_agents.routes.remove("alpha");
+    assert!(rook.event_workspace(id).is_err());
+    assert!(rook.launch_event(id).is_err());
+    assert_eq!(rook.pending_events().unwrap(), vec![id]);
+    rook.config.remote_agents.routes.insert("alpha".into());
+    rook.launch_event(id).unwrap();
+}

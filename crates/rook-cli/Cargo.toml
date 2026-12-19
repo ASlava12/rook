@@ -8,6 +8,8 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+hex = "0.4.3"
+sha2 = "0.10.9"
 rook-contain = { path = "../rook-contain" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
@@ -16,11 +18,11 @@ crossterm = "0.29.0"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 unicode-segmentation = "1.13.3"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "json"] }
-rook-acp = { version = "0.23.2", path = "../rook-acp" }
+rook-acp = { version = "0.24.0", path = "../rook-acp" }
 rook-core.workspace = true
 rook-llm.workspace = true
-rook-lsp = { version = "0.23.2", path = "../rook-lsp" }
-rook-mcp = { version = "0.23.2", path = "../rook-mcp" }
+rook-lsp = { version = "0.24.0", path = "../rook-lsp" }
+rook-mcp = { version = "0.24.0", path = "../rook-mcp" }
 rook-proto.workspace = true
 rook-skills.workspace = true
 rook-store.workspace = true
@@ -38,6 +40,7 @@ tokio-tungstenite = "0.29.0"
 futures-util = "0.3.34"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+rhai = { version = "1.27.0", features = ["no_module", "no_custom_syntax", "no_function", "no_index", "no_object", "no_time", "no_optimize", "no_float", "only_i64"] }
 
 [[bin]]
 name = "rook"
@@ -45,6 +48,4 @@ path = "src/main.rs"
 
 [dev-dependencies]
 hmac = "0.12.1"
-sha2 = "0.10.9"
-hex = "0.4.3"
 libc = "0.2.180"

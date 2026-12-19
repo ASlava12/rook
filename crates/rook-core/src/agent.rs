@@ -49,6 +49,7 @@ mod private_input;
 mod prompt;
 mod remote;
 mod repetition;
+pub(crate) mod request_reader;
 mod review;
 mod routing;
 mod setup;
@@ -58,6 +59,7 @@ mod tool_catalog;
 mod tool_cycles;
 mod tools;
 
+pub use budget::stateless_output_limit;
 use budget::{cacheable, fit_tool_results, images_in, measure, prepare_request};
 use compaction::TOO_MUCH_COMPACTION;
 use delegation::{Nursery, drain_uncollected};
@@ -509,7 +511,7 @@ pub const REMEMBER: &str = "remember";
 pub const FORGET: &str = "forget";
 pub const RECALL: &str = "recall";
 pub const DELEGATE: &str = "delegate";
-/// Only under `[agent] todo_tool`, which is off: the default is a line in the
+/// Available for per-request and session plans. The default is a line in the
 /// prompt and no bookkeeping (ADR-0010).
 pub const PLAN: &str = "plan";
 pub const STANCE: &str = "stance";
@@ -645,6 +647,7 @@ pub struct AgentLoop<'a> {
     /// then, which is a whole session and is what a loop that has not run yet
     /// should say.
     began_at_seq: u64,
+    continued_request: Option<std::sync::Arc<crate::execution::ContinuedRequest>>,
     /// A language server being fetched while the turn runs. It is a minute of
     /// npm or a release download, it serves from the next session on, and it
     /// used to be paid for before the first request — a person's first turn in
@@ -887,6 +890,7 @@ impl<'a> AgentLoop<'a> {
             session_context: std::sync::Mutex::new(None),
             prompt_context: None,
             began_at_seq: 0,
+            continued_request: None,
             problems_before: Default::default(),
             installing: Default::default(),
             wrote_paths: Default::default(),
@@ -1283,7 +1287,9 @@ impl<'a> AgentLoop<'a> {
             }
         };
         let unpriced = self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire);
+        // Keep the diagnostic reply visible without publishing it as the requested file.
         let finalised = if rejected_final_answer
+            || (contract.path.is_some() && !finished(&outcome.stopped))
             || unpriced
             || matches!(outcome.stopped.as_str(), "work_deferred" | "work_blocked")
         {
@@ -1339,7 +1345,25 @@ impl<'a> AgentLoop<'a> {
         mut on_progress: F,
     ) -> Result<(TurnOutcome, bool)> {
         self.unconfirmed_live_window = false;
+        self.turn_checklist = (self.turn_checklist || self.rook.config.agent.turn_checklist)
+            && self.depth == 0
+            && !self.checking
+            && !self.review_only
+            && self.equipment.allows(PLAN);
         let loaded_recipe_skill = self.begin_turn(prompt, &mut on_progress).await?;
+        self.continued_request = if carrying_on(prompt) || prompt == CARRY_ON {
+            self.execution
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|journal| journal.original_request(None))
+                .transpose()?
+                .flatten()
+                .map(std::sync::Arc::new)
+        } else {
+            None
+        };
+        let original = self.continued_request.clone();
+        let task = original.as_ref().map_or(prompt, |request| request.task.as_str());
         self.init_tool_cycles()?;
         let (mut messages, mut source_manifest) = self.request_messages(prompt)?;
         let mut saved_checker_evidence = None;
@@ -1414,6 +1438,8 @@ impl<'a> AgentLoop<'a> {
 
         let mut asked_for_one_script = false;
         let mut asked_to_say = false;
+        let mut reminded_missing_plan = false;
+        let mut reminded_checklist = false;
         let mut asked_to_go_on = false;
         let mut handed_left = false;
         let mut cycle_warning_reported = false;
@@ -1421,13 +1447,17 @@ impl<'a> AgentLoop<'a> {
         let mut stuck = false;
         let mut checked_goal = false;
         let mut open_goal_check: Option<checks::GoalRejection> = None;
-        let mut latest_user_instruction = None;
+        let mut latest_user_instruction = original
+            .as_ref()
+            .filter(|request| !request.corrections.is_empty())
+            .map(|request| request.corrections.join("\n\n"));
         let mut completion_retries = 0;
         let mut worth_compacting = true;
         // Once per turn: an endpoint that refuses the length twice is not
         // refusing an assumption, and summarising again would spend a call to
         // meet the same wall.
         let mut shrunk = false;
+        let mut retried_output = false;
         let mut checked_window = false;
         let mut needs_live_window_refresh = false;
         // How much the last trustworthy provider count exceeded our estimate
@@ -1480,7 +1510,7 @@ impl<'a> AgentLoop<'a> {
             let incoming = self.incoming()?;
             if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
                 reads = crate::results::ReadWindow::default();
-                latest_user_instruction = Some(instruction);
+                crate::completion::remember_instruction(&mut latest_user_instruction, instruction);
                 checked_goal = false;
                 open_goal_check = None;
                 completion_retries = 0;
@@ -1526,11 +1556,14 @@ impl<'a> AgentLoop<'a> {
             let mut advertised = self.tool_specs();
             let live_window = self.provider.live_context_window();
             // Prompt-encoded schemas are already part of the messages above.
-            let tool_tokens = if native_tools && !advertised.is_empty() {
-                crate::context::json_bytes(&advertised).div_ceil(4)
-            } else {
-                0
+            let schema_cost = |tools: &Vec<_>| {
+                if native_tools && !tools.is_empty() {
+                    crate::context::json_bytes(tools).div_ceil(4)
+                } else {
+                    0
+                }
             };
+            let mut tool_tokens = schema_cost(&advertised);
             if live_window && !checked_window {
                 self.ask_the_window().await;
                 checked_window = true;
@@ -1576,6 +1609,9 @@ impl<'a> AgentLoop<'a> {
                 // recalled — vanished at the first compaction. It also made the
                 // guard below believe the summary had shrunk something.
                 (messages, source_manifest) = self.request_messages(prompt)?;
+                // Compaction can make the read_request paging tool available.
+                advertised = self.tool_specs();
+                tool_tokens = schema_cost(&advertised);
                 if completion_retries > 0 {
                     crate::completion::remind(&mut messages);
                 }
@@ -1812,6 +1848,33 @@ impl<'a> AgentLoop<'a> {
                 },
                 None,
             );
+            if self.options.output.is_some()
+                && let Err(CoreError::Llm(e)) = &assembled
+                && let Some(usage) = rook_llm::openai::unfinished_answer(e)
+            {
+                outcome.input_tokens += usage.input_tokens;
+                outcome.output_tokens += usage.output_tokens;
+                outcome.cached_tokens += usage.cache_read_tokens;
+                on_progress(Progress::Spent {
+                    input: outcome.input_tokens,
+                    output: outcome.output_tokens,
+                    cached: outcome.cached_tokens,
+                });
+                let reason = self.vault.redact(&e.to_string());
+                if retried_output
+                    || outcome.steps >= self.max_steps
+                    || self.overspent(&outcome)
+                    || self.out_of_time()
+                {
+                    self.rook.log(self.session, EventKind::Note, "failed", &reason).ok();
+                    return Err(CoreError::Other(reason));
+                }
+                retried_output = true;
+                let note = format!("{reason}. Retrying once before writing the output file.");
+                self.rook.log(self.session, EventKind::Note, "output retry", &note)?;
+                self.report(Reported::Open(note));
+                continue;
+            }
             let assembler = match assembled {
                 Ok(assembler) => assembler,
                 // The window was an assumption and the endpoint has just
@@ -1998,7 +2061,8 @@ impl<'a> AgentLoop<'a> {
                     return Err(error);
                 }
             };
-            if !response.message.content.is_empty() {
+            let has_answer = response.message.has_visible_text();
+            if has_answer {
                 outcome.reply = response.message.content.clone();
             }
 
@@ -2131,14 +2195,19 @@ impl<'a> AgentLoop<'a> {
                     // says what it found; asked twice, it had nothing to say.
                     if !cut
                         && response.stop_reason.allows_tool_calls()
-                        && did_something
+                        && (did_something || (self.depth == 0 && !self.checking))
+                        && outcome.steps < self.max_steps
+                        && !self.overspent(&outcome)
+                        && !self.out_of_time()
                         && completion_retries == 0
-                        && response.message.content.trim().is_empty()
+                        && !has_answer
                         && !asked_to_say
                     {
                         asked_to_say = true;
                         self.rook.log(self.session, EventKind::Note, "say it", SAY_IT).ok();
-                        messages.push(carried.clone());
+                        if did_something {
+                            messages.push(carried.clone());
+                        }
                         messages.push(Message::user(SAY_IT));
                         continue;
                     }
@@ -2146,6 +2215,18 @@ impl<'a> AgentLoop<'a> {
                         cut || !finished(response.stop_reason.as_str())
                             || rejection.needs_revision(&response.message.content)
                     });
+                    // Take this from the same execution that produced the candidate.
+                    // A later managed-work retry must not certify a different plan.
+                    let checklist_gap = if self.turn_checklist
+                        && !cut
+                        && !unfinished_goal_reply
+                        && response.stop_reason == rook_llm::StopReason::EndTurn
+                        && has_answer
+                    {
+                        checks::ChecklistGap::from_plan(self.active_checklist()?)
+                    } else {
+                        None
+                    };
                     // EndTurn closes a model message, including a progress-only
                     // "Let me delegate three sweeps". Check its intent before
                     // treating it as the end of the user's task. Checkers already
@@ -2154,13 +2235,13 @@ impl<'a> AgentLoop<'a> {
                         && !cut
                         && !unfinished_goal_reply
                         && response.stop_reason == rook_llm::StopReason::EndTurn
-                        && !response.message.content.trim().is_empty()
+                        && has_answer
                     {
                         let window = self.budget.window;
                         let decision = self
                             .completion_check(
-                                prompt,
-                                latest_user_instruction.as_deref().unwrap_or(prompt),
+                                task,
+                                latest_user_instruction.as_deref().unwrap_or(task),
                                 &response.message.content,
                                 &mut outcome,
                                 did_something,
@@ -2177,7 +2258,10 @@ impl<'a> AgentLoop<'a> {
                         if !said.is_empty() {
                             messages.push(carried.clone());
                             if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
-                                latest_user_instruction = Some(instruction);
+                                crate::completion::remember_instruction(
+                                    &mut latest_user_instruction,
+                                    instruction,
+                                );
                                 checked_goal = false;
                                 open_goal_check = None;
                                 completion_retries = 0;
@@ -2232,6 +2316,9 @@ impl<'a> AgentLoop<'a> {
                                     ),
                                 };
                                 outcome.stopped = stopped.into();
+                                if stopped == "completion_unchecked" && checklist_gap.is_some() {
+                                    outcome.open_questions.push(checks::UNCHECKED_PLAN.into());
+                                }
                                 self.rook.log(self.session, EventKind::Note, stopped, &note)?;
                                 if progress_only {
                                     outcome.reply.clone_from(&note);
@@ -2244,6 +2331,34 @@ impl<'a> AgentLoop<'a> {
                                 return Ok((outcome, progress_only));
                             }
                         }
+                    }
+                    // Skip the rejected draft when replaying the session. Planning
+                    // and finishing an existing list each get one bounded reminder.
+                    if let Some(gap) = checklist_gap {
+                        let reminded =
+                            if gap.missing { &mut reminded_missing_plan } else { &mut reminded_checklist };
+                        self.rook.log(
+                            self.session,
+                            EventKind::Note,
+                            crate::completion::PROGRESS_DRAFT,
+                            &recorded.seq.to_string(),
+                        )?;
+                        self.rook.log(self.session, EventKind::Note, "open checklist", &gap.open)?;
+                        if !*reminded
+                            && outcome.steps < self.max_steps
+                            && !self.overspent(&outcome)
+                            && !self.out_of_time()
+                        {
+                            *reminded = true;
+                            completion_retries = 0;
+                            outcome.reply.clear();
+                            messages.push(Message::user(gap.reminder));
+                            continue;
+                        }
+                        outcome.stopped = "incomplete".into();
+                        outcome.open_questions.push(gap.open.clone());
+                        outcome.reply = format!("Task incomplete. Use /continue to resume.\n\n{}", gap.open);
+                        return Ok((outcome, true));
                     }
                     // Review the candidate only after completion classification.
                     // A progress update may precede the action the checker needs
@@ -2260,7 +2375,11 @@ impl<'a> AgentLoop<'a> {
                         && self.depth == 0
                         && !self.checking
                         && !checked_goal
-                        && did_something
+                        // A continuation can report earlier work without a new
+                        // tool call. An excerpt can also hide earlier results.
+                        && (did_something || original.as_ref().is_some_and(|request| {
+                            request.last_tool_result.is_some() || request.excerpt
+                        }))
                     {
                         checked_goal = true;
                         // Autonomy is a task and its boundaries; with no goal
@@ -2269,8 +2388,8 @@ impl<'a> AgentLoop<'a> {
                         // nothing, which is the stance with nobody else to.
                         let goal = self.rook.goal(self.session).ok().flatten();
                         let review = checks::GoalReview {
-                            goal: goal.as_deref().unwrap_or(prompt),
-                            turn: goal.as_ref().map(|_| prompt),
+                            goal: goal.as_deref().unwrap_or(task),
+                            turn: goal.as_ref().map(|_| task),
                             latest: latest_user_instruction.as_deref(),
                             reply: Some(&response.message.content),
                         };
@@ -2282,7 +2401,10 @@ impl<'a> AgentLoop<'a> {
                                 self.rook
                                     .log(self.session, EventKind::Note, "goal check superseded", &report)
                                     .ok();
-                                latest_user_instruction = Some(instruction);
+                                crate::completion::remember_instruction(
+                                    &mut latest_user_instruction,
+                                    instruction,
+                                );
                                 checked_goal = false;
                                 open_goal_check = None;
                                 completion_retries = 0;
@@ -2353,7 +2475,7 @@ impl<'a> AgentLoop<'a> {
                     // said which number to change.
                     if outcome.stopped == "max_tokens" {
                         let output_budget = receipt.completed_output_limit().unwrap_or(output_budget);
-                        let detail = if !response.message.content.trim().is_empty() {
+                        let detail = if has_answer {
                             "The model's answer ended at the output limit."
                         } else if !thinking.trim().is_empty() {
                             "The model reached its output limit after emitting reasoning and before returning an answer."
@@ -2373,13 +2495,20 @@ impl<'a> AgentLoop<'a> {
                         rejection.explain(&mut outcome);
                         return Ok((outcome, true));
                     }
-                    let unfinished_progress = completion_retries > 0
-                        && (cut || !finished(&outcome.stopped) || response.message.content.trim().is_empty());
+                    let unfinished_progress =
+                        completion_retries > 0 && (cut || !finished(&outcome.stopped) || !has_answer);
                     if unfinished_progress && finished(&outcome.stopped) {
                         outcome.stopped = "incomplete".into();
                         outcome.reply = crate::completion::UNFINISHED.into();
                         self.rook.log(self.session, EventKind::Note, "incomplete", &outcome.reply)?;
                         self.report(Reported::Open(outcome.reply.clone()));
+                    }
+                    if self.depth == 0 && !self.checking && finished(&outcome.stopped) && !has_answer {
+                        outcome.stopped = "incomplete".into();
+                        outcome.reply = "The model ended the turn without saying anything. The task is incomplete. Use /continue to resume.".into();
+                        self.rook.log(self.session, EventKind::Note, "incomplete", &outcome.reply)?;
+                        self.report(Reported::Open(outcome.reply.clone()));
+                        return Ok((outcome, true));
                     }
                     // A turn that said nothing at any step ends in silence every
                     // front end renders as a hang. Set here rather than logged:
@@ -2395,7 +2524,7 @@ impl<'a> AgentLoop<'a> {
                 }
                 messages.push(carried.clone());
                 if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
-                    latest_user_instruction = Some(instruction);
+                    crate::completion::remember_instruction(&mut latest_user_instruction, instruction);
                     checked_goal = false;
                     open_goal_check = None;
                     completion_retries = 0;
@@ -2680,7 +2809,7 @@ impl<'a> AgentLoop<'a> {
             outcome.input_tokens += response.usage.input_tokens;
             outcome.output_tokens += response.usage.output_tokens;
             outcome.cached_tokens += response.usage.cache_read_tokens;
-            let carrier = if response.message.content.is_empty() {
+            let carrier = if !response.message.has_visible_text() {
                 rook_store::NewEvent::new(
                     EventKind::Note,
                     rook_store::Kind::Message,
@@ -2709,7 +2838,7 @@ impl<'a> AgentLoop<'a> {
                 self.rook.log(self.session, EventKind::Note, "model incomplete", &note)?;
                 return Err(CoreError::Other(note));
             }
-            if !response.message.content.is_empty() {
+            if response.message.has_visible_text() {
                 outcome.reply = completed.response.message.content;
             }
         } else if let Some(left) = &left {

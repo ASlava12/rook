@@ -22,14 +22,17 @@ ignore = "0.4.33"
 # publisher listed, and opening the one archive shape rust-analyzer ships.
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider", "charset", "http2", "gzip", "socks"] }
 flate2 = "1.1.9"
+ring = "0.17.14"
 sha2 = "0.10.9"
 hmac = "0.12.1"
+subtle = "2.6.1"
+zeroize = "1.9.0"
 # The release archives: a gzipped tar everywhere but Windows.
 tar = { version = "0.4.44", default-features = false }
 hex = "0.4.3"
 rook-llm.workspace = true
-rook-lsp = { version = "0.23.2", path = "../rook-lsp" }
-rook-mcp = { version = "0.23.2", path = "../rook-mcp" }
+rook-lsp = { version = "0.24.0", path = "../rook-lsp" }
+rook-mcp = { version = "0.24.0", path = "../rook-mcp" }
 rook-proto.workspace = true
 rook-skills.workspace = true
 rook-store.workspace = true
@@ -39,7 +42,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 similar = { version = "3.2.0", default-features = false, features = ["text", "std"] }
 thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-std"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-std", "net"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 toml = "1.1.4"
 toml_edit = { version = "0.25.15", default-features = false, features = ["parse", "display"] }
 tracing = "0.1.44"
@@ -51,7 +55,11 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 
 tempfile = "3.27.0"
 
+[target.'cfg(windows)'.dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+
 [dev-dependencies]
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 async-trait = "0.1.92"
 flate2 = "1.1.9"
 hex = "0.4.3"

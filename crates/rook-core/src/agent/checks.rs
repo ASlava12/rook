@@ -8,6 +8,50 @@ use crate::error::Result;
 use rook_llm::Delta;
 use rook_store::EventKind;
 
+pub(super) const UNCHECKED_PLAN: &str =
+    "The required checklist was missing or unfinished when the reply was proposed.";
+
+pub(super) struct ChecklistGap {
+    pub missing: bool,
+    pub open: String,
+    pub reminder: String,
+}
+
+impl ChecklistGap {
+    pub(super) fn from_plan(plan: Option<String>) -> Option<Self> {
+        let Some(plan) = plan else {
+            return Some(Self {
+                missing: true,
+                open: "No checklist was recorded for this request.".into(),
+                reminder: "The required checklist is missing. Call plan now with steps for this request. \
+                    Reuse earlier results, verify what was done, and perform remaining authorized work. \
+                    Do not repeat completed actions. If blocked, explain why."
+                    .into(),
+            });
+        };
+        let mut lines = plan.lines();
+        let revision = lines.next().unwrap_or_default();
+        let open = lines
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("- [ ] "))
+            .map(|(i, line)| format!("{}. {line}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if open.is_empty() {
+            return None;
+        }
+        let source =
+            crate::sources::data("plan", "remaining checklist items", &format!("{revision}\n{open}"));
+        Some(Self {
+            missing: false,
+            open: format!("Open checklist items\n{open}"),
+            reminder: format!(
+                "The checklist still has open items. Complete and verify the remaining work, then update plan. Leave genuine blockers open and explain them.\n{source}"
+            ),
+        })
+    }
+}
+
 /// The verdict a checker ended with, if it ended with one of the three.
 ///
 /// Tolerant of how a model dresses the line — bold, a bullet, a different case,
@@ -55,6 +99,11 @@ pub(super) fn observed_tool_result(
     failed: bool,
     seq: u64,
 ) -> bool {
+    // Reviewing the requirements cannot establish that the work was done
+    // or make a previously rejected answer valid again.
+    if name == super::request_reader::TOOL {
+        return false;
+    }
     if name != "run_command" {
         return !failed;
     }
@@ -155,6 +204,8 @@ pub(super) struct GoalReview<'a> {
 }
 
 pub(super) struct GoalEvidence {
+    pub(super) instructions: Option<super::request_reader::ReviewInstructions>,
+    scope: &'static str,
     guidance: String,
     entries: Vec<crate::TranscriptEntry>,
     span_limit: usize,
@@ -178,7 +229,7 @@ impl GoalEvidence {
         loop {
             let span = render_span(&self.entries, budget);
             let text = if span.is_empty() && !self.entries.is_empty() { OMITTED } else { &span };
-            let record = crate::sources::data("transcript", "this turn; recorded evidence", text);
+            let record = crate::sources::data("transcript", self.scope, text);
             let source = format!("{}\n\n{record}", self.guidance);
             with_source[at].content.clone_from(&source);
             let request =
@@ -431,6 +482,12 @@ impl<'a> AgentLoop<'a> {
         outcome.cached_tokens = outcome.cached_tokens.saturating_add(spent.cached_tokens);
         outcome.open_questions.retain(|q| !q.starts_with("completion check"));
         match decision {
+            Ok(crate::completion::Action::Finish)
+                if outcome.open_questions.iter().any(|q| q == UNCHECKED_PLAN) =>
+            {
+                outcome.stopped = "incomplete".into();
+                outcome.reply = UNCHECKED_PLAN.into();
+            }
             Ok(crate::completion::Action::Finish) => outcome.stopped = "end_turn".into(),
             Ok(crate::completion::Action::Blocked) => outcome.stopped = "blocked".into(),
             // Only a valid continuation decision may admit another work iteration.
@@ -468,7 +525,25 @@ impl<'a> AgentLoop<'a> {
                     self.refresh_live_budget().await;
                 }
                 let window = self.budget.window;
-                let mut request = crate::completion::request(task, latest, reply, window, output_limit);
+                // No action in this turn says nothing about work from an earlier
+                // iteration or files that the output contract will save itself.
+                let activity = if self.managed_work.is_none()
+                    && !super::carrying_on(task)
+                    && task != super::CARRY_ON
+                    && self.options.output.is_none()
+                    && outcome.delegated.is_empty()
+                    && self.wrote_paths.lock().is_ok_and(|paths| paths.is_empty())
+                {
+                    let prior = self
+                        .continued_request
+                        .as_ref()
+                        .map_or(crate::completion::Activity::NoAction, |request| request.activity);
+                    outcome.tools_called.iter().fold(prior, |activity, call| activity.observe(call))
+                } else {
+                    crate::completion::Activity::Unknown
+                };
+                let mut request =
+                    crate::completion::request(task, latest, reply, window, output_limit, activity);
                 request.max_output_tokens = super::budget::cap_output(
                     window,
                     super::budget::measure(&request.messages),
@@ -576,10 +651,38 @@ impl<'a> AgentLoop<'a> {
             ));
         }
         let written = crate::sources::data("workspace_changes", "recorded paths and memory", &written);
-        let goal = self.vault.redact(review.goal);
+        let saved = match self.review_request(review.turn.unwrap_or(review.goal), review.latest) {
+            Ok(request) => request,
+            Err(error) => {
+                return (
+                    format!(
+                        "Could not recover the checked instructions: {}",
+                        self.vault.redact(&error.to_string())
+                    ),
+                    None,
+                );
+            }
+        };
+        let instructions = saved.as_ref();
+        // Preserve the full criterion when it fits in a quarter of the
+        // review window. Shorten only text the checker can recover verbatim.
+        let criterion = |text: &str| {
+            let masked = self.vault.redact(text);
+            if instructions.is_some_and(|r| r.task == text)
+                && masked.len() > super::request_reader::PREVIEW
+                && crate::context::estimate_tokens(&masked) > self.budget.window / 4
+            {
+                let (preview, _) =
+                    crate::context::window_bytes(masked.as_bytes(), super::request_reader::PREVIEW);
+                String::from_utf8_lossy(&preview).into_owned()
+            } else {
+                masked
+            }
+        };
+        let goal = criterion(review.goal);
         let mut criteria = crate::sources::data("user_goal", "requested outcome", &goal);
         if let Some(turn) = review.turn.filter(|turn| *turn != review.goal) {
-            let turn = crate::sources::data("user_turn", "current user request", &self.vault.redact(turn));
+            let turn = crate::sources::data("user_turn", "current user request", &criterion(turn));
             criteria.push('\n');
             criteria.push_str(&turn);
         }
@@ -599,9 +702,39 @@ impl<'a> AgentLoop<'a> {
             "assistant reply under review",
             &String::from_utf8_lossy(&excerpt),
         );
-        let history = self.what_happened(crate::context::estimate_tokens(&proposed));
         let parent = rook_store::format_session_id(self.session);
-        let first = self.began_at_seq;
+        let mut first = self.began_at_seq;
+        if let Some(request) = self.continued_request.as_ref().filter(|r| r.first_seq < self.began_at_seq) {
+            first = request.first_seq;
+            criteria.push_str(&format!(
+                "\nThis task was explicitly resumed. Check work from event #{first} onward. \
+                 The latest turn starts at #{}. Its write list covers that turn only. \
+                 Verify earlier work before requesting a repeat. Ignore unrelated earlier tasks.",
+                self.began_at_seq
+            ));
+            if let Some(seq) = request.last_tool_result {
+                criteria.push_str(&format!(
+                    " Inspect the last earlier tool result with session_recall {{\"session\":\"{parent}\",\"around\":{seq}}}."
+                ));
+            }
+            if request.excerpt {
+                criteria.push_str(" Earlier corrections may be omitted. Review the saved user instructions from the task start.");
+            }
+        }
+        let mut history = self.what_happened(first, crate::context::estimate_tokens(&proposed));
+        if let Some(request) = instructions {
+            let seq = request.recovery_event();
+            criteria.push_str(&format!(
+                "\nRecover the checked task's original instructions with read_request {{\"event\":{seq}}}. \
+                 Pass next as arguments for later pages. Reading requirements is not evidence of completion. \
+                 Check the work separately."
+            ));
+            history.instructions = Some(super::request_reader::ReviewInstructions {
+                session: self.session,
+                request: request.clone(),
+                vault: self.vault.clone(),
+            });
+        }
         let claim = format!(
             "Use the quoted user goal and current request as the criteria for this review. \
              Apply the latest user clarification when present. These records describe what the \
@@ -643,16 +776,16 @@ impl<'a> AgentLoop<'a> {
     /// Bounded, and by the same function compaction uses to fit a span into a
     /// request: newest first, and what will not fit is said to have been
     /// elided rather than dropped silently.
-    fn what_happened(&self, reply_tokens: usize) -> GoalEvidence {
+    fn what_happened(&self, first: u64, reply_tokens: usize) -> GoalEvidence {
         /// Enough for the shape of a turn — the calls, their arguments, what
         /// came back — and not so much that the check costs more than the turn.
         /// A step is a few hundred tokens, so this is tens of steps.
         const BUDGET_TOKENS: usize = 6_000;
         // Filter bookkeeping before resolving bodies and bound acquisition,
         // not just the final rendering. Report missing history explicitly.
-        let mut excerpt = super::checker_history::read(self.rook, self.session, self.began_at_seq);
+        let mut excerpt = super::checker_history::read(self.rook, self.session, first);
         let entries = &excerpt.entries;
-        let coverage = excerpt.notice(self.session, self.began_at_seq);
+        let coverage = excerpt.notice(self.session, first);
         let browser_evidence = entries
             .iter()
             .rev()
@@ -678,14 +811,23 @@ impl<'a> AgentLoop<'a> {
         for entry in &mut excerpt.entries {
             entry.body = self.vault.redact(&entry.body);
         }
+        let scope = if first < self.began_at_seq { "continued task" } else { "turn" };
         let guidance = format!(
-            "\n\nThis is a recorded excerpt of the turn, in order. Use it to establish the actions \
+            "\n\nThis is a recorded excerpt of the {scope}, in order. Use it to establish the actions \
              taken and the results they produced. Choose evidence that answers the user's actual \
              request. Inspect workspace state when relevant and compare proposed explanations with \
              their sources. Tool results record what the tools observed. The agent's prose needs \
-             supporting evidence.{browser_evidence}{coverage}"
+             supporting evidence. dispatch_failed records a tool dispatch outcome only. A successful \
+             dispatch does not prove a background job finished. Missing status is unknown. A failed \
+             dispatch may have partial effects.{browser_evidence}{coverage}"
         );
         GoalEvidence {
+            instructions: None,
+            scope: if first < self.began_at_seq {
+                "continued task; recorded evidence"
+            } else {
+                "this turn; recorded evidence"
+            },
             guidance: self.vault.redact(&guidance),
             entries: excerpt.entries,
             span_limit: BUDGET_TOKENS.saturating_sub(reply_tokens),

@@ -22,6 +22,22 @@ use crate::{
 /// dialect sends one small JSON object per frame.
 const MAX_FRAME_BYTES: usize = 8 << 20;
 
+const UNCLOSED: &str = "unterminated [thinking] block in model content";
+
+/// Only a clean stop before any answer or native call can qualify.
+/// The turn owner decides whether it can pay for another generation.
+pub fn unfinished_answer(error: &LlmError) -> Option<&Usage> {
+    match error.terminal_cause() {
+        LlmError::IncompleteResponse {
+            provider: "chat completions",
+            reason: UNCLOSED,
+            usage: Some(usage),
+            ..
+        } => Some(usage),
+        _ => None,
+    }
+}
+
 pub struct Config {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -458,7 +474,18 @@ impl Provider for OpenAiCompatible {
                     chat_stream_done(event, &data)
                 });
             }
-            let tail = visible.finish()?;
+            let tail = visible.finish().map_err(|error| {
+                if stop == Some(StopReason::EndTurn) && tools.is_empty() && usage_reported {
+                    LlmError::IncompleteResponse {
+                        provider: "chat completions",
+                        reason: UNCLOSED,
+                        retryable: false,
+                        usage: Some(usage.clone()),
+                    }
+                } else {
+                    error
+                }
+            })?;
             if !tail.is_empty() {
                 yield Delta::Text(tail);
             }

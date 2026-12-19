@@ -44,6 +44,20 @@ workspace and ceilings are retained. Disabling or removing a handler leaves
 pending deliveries available for inspection/cancellation. Invalid updated
 settings refuse dispatch. Already admitted tasks use ordinary work controls.
 
+Before preparing a workspace and again before launch, Rook compares the
+configured workspace's canonical path and vault entry name with the original
+receipt. Reassignment holds the delivery for local review. Restoring the
+original settings can make it runnable again. Cancel unwanted pending work
+before restoring access.
+
+New receipts record the authenticated entry point (`webhook`, `peer` or
+`agent_api`). Removing an entry point from the active configuration holds
+its pending work. Existing receipts without this field retain inbound route
+checks only. Review or cancel those pending receipts locally when disabling
+a transport. The body cannot set the entry point.
+Local receipt inspection returns `ingress` (null for older receipts) and
+`route_error` when the current route blocks a pending delivery.
+
 ## Signed requests
 
 POST exact UTF-8 JSON bytes to `/api/inbound/<route>`, with:

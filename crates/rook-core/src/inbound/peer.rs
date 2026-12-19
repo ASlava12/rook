@@ -33,6 +33,15 @@ impl Rook {
     }
     /// Dedicated HMAC domain separates peer requests from ordinary event delivery.
     pub fn receive_agent_request(&self, request: Delivery<'_>, vault: &crate::Vault) -> Result<Value> {
+        self.receive_agent_from(request, vault, Ingress::Peer)
+    }
+
+    pub(crate) fn receive_agent_from(
+        &self,
+        request: Delivery<'_>,
+        vault: &crate::Vault,
+        ingress: Ingress,
+    ) -> Result<Value> {
         let Delivery { route, id: delivery, timestamp, signature: signed, body } = request;
         if !self.config.remote_agents.enabled
             || !self.config.remote_agents.routes.contains(route)
@@ -97,9 +106,10 @@ impl Rook {
                     &redacted,
                     secret.as_bytes(),
                 )?;
-                self.receive_event(
+                self.receive_from(
                     Delivery { route, id: delivery, timestamp, signature: &local, body: &redacted },
                     vault,
+                    ingress,
                 )?
             }
             operation => self.scoped_agent_operation(route, delivery, &envelope.sender, operation, vault)?,
@@ -129,8 +139,13 @@ impl Rook {
         let receipt = book
             .receipts
             .iter()
-            .find(|receipt| receipt.route == route && receipt.id == *id)
+            .find(|receipt| {
+                receipt.route == route
+                    && receipt.id == *id
+                    && !matches!(receipt.ingress, Some(Ingress::Controller { .. }))
+            })
             .ok_or_else(|| bad("remote task receipt is not owned by this route"))?;
+        self.receipt_route(receipt).map_err(|_| bad("remote task receipt is not owned by this route"))?;
         if matches!(operation, Operation::Status { .. }) {
             let mut result = view(self, receipt)?;
             if let Some(identity) = &receipt.run {
@@ -189,23 +204,17 @@ impl Rook {
             }
             Operation::Result { offset, source, .. } => {
                 let reply = vault.redact(&saved.run.reply);
-                let digest = ObjectId::of(reply.as_bytes()).to_hex();
-                if *offset > reply.len()
-                    || !reply.is_char_boundary(*offset)
-                    || (*offset > 0 && source.as_deref() != Some(&digest))
-                    || source.as_ref().is_some_and(|source| source != &digest)
-                {
-                    return Err(bad(
-                        "remote result changed or cursor is invalid; restart at offset 0 without source",
-                    ));
-                }
-                let mut end = offset.saturating_add(4096).min(reply.len());
-                while !reply.is_char_boundary(end) {
-                    end -= 1;
-                }
-                Ok(json!({"id":id,"run":identity,"status":saved.run.status,"source":digest,
-                    "offset":offset,"total_bytes":reply.len(),"text":&reply[*offset..end],
-                    "next_offset":(end<reply.len()).then_some(end)}))
+                let page = crate::remote_agents::channel::request::ResultPage::from_redacted(
+                    &reply,
+                    *offset,
+                    source.as_deref(),
+                )
+                .ok_or_else(|| {
+                    bad("remote result changed or cursor is invalid; restart at offset 0 without source")
+                })?;
+                Ok(json!({"id":id,"run":identity,"status":saved.run.status,"source":page.source,
+                    "offset":page.offset,"total_bytes":page.total_bytes,"text":page.text,
+                    "next_offset":page.next_offset}))
             }
             _ => Err(bad("invalid remote operation")),
         }

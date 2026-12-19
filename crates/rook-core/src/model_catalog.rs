@@ -246,7 +246,7 @@ async fn discover_observed(
 ) -> rook_llm::Result<Listing> {
     let settings = config.model_catalog.bounded();
     let scope = crate::models::catalog_scope(config, vault, name)?;
-    let mut cached = if settings.cache_enabled {
+    let mut cached = if mode != Mode::Refresh && settings.cache_enabled {
         read(directory, settings)
             .ok()
             .and_then(|entries| entries.into_iter().find(|entry| entry.scope == scope && entry.complete))
@@ -388,6 +388,27 @@ fn decode_cache(
             vec!["offline: endpoint and current credentials were not checked".into()]
         },
     })
+}
+
+/// Read the bounded file once for the entire picker, even with many aliases.
+/// A missing observation must never produce a synthetic advertised model.
+pub(crate) fn offline_listings(
+    config: &Config,
+    vault: &Vault,
+    directory: &Path,
+) -> impl Fn(&str) -> rook_llm::Result<Option<Listing>> {
+    let settings = config.model_catalog.bounded();
+    let entries =
+        if settings.cache_enabled { read(directory, settings).unwrap_or_default() } else { Vec::new() };
+    let current = now();
+    move |name| {
+        let scope = crate::models::catalog_scope(config, vault, name)?;
+        entries
+            .iter()
+            .find(|e| e.complete && e.scope == scope && e.observed_at <= current)
+            .map(|e| decode_cache(e, current, settings, false))
+            .transpose()
+    }
 }
 
 fn read(directory: &Path, settings: Settings) -> io::Result<Vec<Entry>> {

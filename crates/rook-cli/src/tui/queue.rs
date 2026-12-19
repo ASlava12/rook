@@ -4,6 +4,12 @@ use rook_proto::queue::{Change, Entry, Page, Query};
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
+fn oversized(bytes: usize, limit: usize) -> String {
+    format!(
+        "{bytes} UTF-8 bytes exceed work.max_message_bytes ({limit}). For a new turn use /attach-context <path>."
+    )
+}
+
 enum Command {
     Prepare(bool),
     Submit(Change),
@@ -186,11 +192,8 @@ impl Queue {
             (!self.pending || self.pending_peek) && self.attempt.is_none() && !self.editing,
             "queue request pending; /queue opens it (u retries a failed send); your new draft is retained"
         );
-        anyhow::ensure!(
-            !text.trim().is_empty() && text.len() <= self.max_text,
-            "message must fit work.max_message_bytes ({})",
-            self.max_text
-        );
+        anyhow::ensure!(!text.trim().is_empty(), "Queue message is empty.");
+        anyhow::ensure!(text.len() <= self.max_text, "{}", oversized(text.len(), self.max_text));
         let id = rook_store::format_session_id(rook_store::new_session_id());
         self.attempt = Some((
             session,
@@ -323,7 +326,11 @@ impl Queue {
                     )) = &mut self.attempt
                     {
                         if target.is_empty() || text.len() > limit {
-                            self.note = "Cannot send: daemon needs an update or message exceeds its byte limit. c discards this local attempt.".into();
+                            self.note = if target.is_empty() {
+                                "Cannot send. Update the daemon. c discards this local attempt.".into()
+                            } else {
+                                format!("{} c discards this local attempt.", oversized(text.len(), limit))
+                            };
                             self.status = Some(self.note.clone());
                             continue;
                         }
@@ -437,8 +444,8 @@ impl Queue {
             if text.len() <= limit.saturating_sub(self.input.text.len()) {
                 self.input.paste(text);
             } else {
-                self.note =
-                    format!("Message exceeds work.max_message_bytes ({limit}); paste was not inserted.");
+                let bytes = self.input.text.len().saturating_add(text.len());
+                self.note = format!("Paste was not inserted. {}", oversized(bytes, limit));
             }
         }
     }
@@ -735,6 +742,29 @@ mod tests {
             .map(|y| (0..52).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn oversized_utf8_queue_input_preserves_draft_and_suggests_attachment() {
+        let (mut queue, commands, _) = window(5);
+        let error = queue.submit(42, "абв", false).unwrap_err().to_string();
+        assert!(
+            error.contains("6 UTF-8 bytes") && error.contains("(5)") && error.contains("/attach-context")
+        );
+        assert!(queue.attempt.is_none() && commands.try_recv().is_err());
+        queue.page = Some(
+            serde_json::from_value(serde_json::json!({
+                "items": [], "next": null, "total": 0, "max_message_bytes": 5, "submission_target": "session"
+            }))
+            .unwrap(),
+        );
+        queue.editing = true;
+        queue.paste("аб");
+        queue.paste("в");
+        assert_eq!(queue.input.text, "аб");
+        assert!(queue.note.contains("6 UTF-8 bytes"));
+        queue.paste("!");
+        assert_eq!(queue.input.text, "аб!");
     }
 
     #[test]

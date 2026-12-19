@@ -137,7 +137,10 @@ impl AgentLoop<'_> {
         for entry in incoming {
             self.hear(&entry, messages, progress)?;
         }
-        Ok(messages.get(before..).and_then(|accepted| accepted.last()).map(|message| message.content.clone()))
+        let accepted = &messages[before..];
+        Ok((!accepted.is_empty()).then(|| {
+            accepted.iter().map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n\n")
+        }))
     }
 
     pub(super) fn prepare_recipe(&mut self, prompt: &str) -> Result<Option<String>> {

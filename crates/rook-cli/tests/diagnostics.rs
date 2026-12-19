@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -50,6 +50,88 @@ fn context_path_error_reports_cwd_and_absolute_path_before_session_resolution() 
 
 #[test]
 fn endpoint_error_names_model_and_endpoint_aliases_and_hides_key() {
+    check_ask_failure(
+        "429 Too Many Requests",
+        r#"{"error":{"code":1113,"message":"Insufficient balance or no resource package (key=KEY)"}}"#,
+        &["429", "1113"],
+    );
+}
+
+#[test]
+fn truncated_ask_reports_route_and_limit_without_partial_text() {
+    check_ask_failure(
+        "200 OK",
+        r#"{"model":"remote","choices":[{"message":{"role":"assistant","content":"partial-secret KEY"},"finish_reason":"length"}]}"#,
+        &["MaxTokens", "output limit 4096", "tool calls 0"],
+    );
+}
+
+#[test]
+fn ask_rejects_whitespace_and_reasoning_only_answers() {
+    for body in [
+        r#"{"model":"remote","choices":[{"message":{"role":"assistant","content":"\ufeff\u200b\u00a0"},"finish_reason":"stop"}]}"#,
+        r#"{"model":"remote","choices":[{"message":{"role":"assistant","content":"  \n\t \r\n  "},"finish_reason":"stop"}]}"#,
+        r#"{"model":"remote","choices":[{"message":{"role":"assistant","content":"","reasoning_content":"partial-secret"},"finish_reason":"stop"}]}"#,
+    ] {
+        check_ask_failure("200 OK", body, &["empty answer", "output limit 4096"]);
+    }
+}
+
+fn check_ask_failure(status: &'static str, body: &'static str, expected: &[&str]) {
+    check_ask_limit(status, body, expected, &[], 4096);
+}
+
+#[test]
+fn ask_rejects_an_unconfirmed_answer_and_keeps_stdout_empty() {
+    check_ask_failure(
+        "200 OK",
+        r#"{"model":"remote","choices":[{"message":{"role":"assistant","content":"partial-secret"}}]}"#,
+        &["unconfirmed response", "output limit 4096"],
+    );
+}
+
+#[test]
+fn ask_does_not_dispatch_an_exhausted_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(config.join("config.toml"), format!(
+        "[agent]\nmodel='desk'\n[models.desk]\napi='openai'\nmodel='remote'\nurl='http://{}/v1'\ncontext_window=8192\n",
+        listener.local_addr().unwrap()
+    )).unwrap();
+    let mut child = rook(&tmp.path().join("home"), &config)
+        .current_dir(tmp.path())
+        .args(["ask", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&vec![b'x'; 32768]).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("desk") && stderr.contains("8192"), "{stderr}");
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn ask_limits_the_wire_request_and_reports_the_same_budget() {
+    let truncated = r#"{"model":"remote","choices":[{"message":{"role":"assistant","content":"partial-secret"},"finish_reason":"length"}]}"#;
+    for (asked, limit) in [("6144", 6144), ("16000", 8192 - 6)] {
+        check_ask_limit(
+            "200 OK",
+            truncated,
+            &[&format!("output limit {limit}"), "--max-output-tokens"],
+            &["--max-output-tokens", asked, "--json"],
+            limit,
+        );
+    }
+}
+
+fn check_ask_limit(status: &'static str, body: &'static str, expected: &[&str], args: &[&str], limit: u32) {
     const KEY: &str = "dummy-secret-key-123";
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config");
@@ -62,7 +144,7 @@ fn endpoint_error_names_model_and_endpoint_aliases_and_hides_key() {
     std::fs::write(
         config.join("config.toml"),
         format!(
-            "[agent]\nmodel = \"first\"\n\n[endpoints.beta]\napi = \"openai\"\nurl = \"http://127.0.0.1:{port}/v1\"\nkey = \"{KEY}\"\n\n[models.first]\nendpoint = \"beta\"\nmodel = \"default\"\n\n[models.second]\nendpoint = \"beta\"\nmodel = \"remote\"\n"
+            "[agent]\nmodel = \"first\"\n\n[endpoints.beta]\napi = \"openai\"\nurl = \"http://127.0.0.1:{port}/v1\"\nkey = \"{KEY}\"\n\n[models.first]\nendpoint = \"beta\"\nmodel = \"default\"\n\n[models.second]\nendpoint = \"beta\"\nmodel = \"remote\"\ncontext_window = 8192\n"
         ),
     )
     .unwrap();
@@ -79,15 +161,29 @@ fn endpoint_error_names_model_and_endpoint_aliases_and_hides_key() {
                 Err(e) => panic!("accept failed: {e}"),
             }
         };
+        // Windows inherits the listener mode on accepted sockets.
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut buf = [0u8; 8192];
-        assert!(stream.read(&mut buf).unwrap() > 0);
-        let body = format!(
-            "{{\"error\":{{\"code\":1113,\"message\":\"Insufficient balance or no resource package (key={KEY})\"}}}}"
-        );
+        let mut reader = BufReader::new(&stream);
+        let len = reader
+            .by_ref()
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| {
+                line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok()
+            })
+            .last()
+            .unwrap();
+        assert!(len < 8192);
+        let mut buf = vec![0; len];
+        reader.read_exact(&mut buf).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(request["max_tokens"], limit);
+        let body = body.replace("KEY", KEY);
         let resp = format!(
-            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(resp.as_bytes()).unwrap();
@@ -96,6 +192,7 @@ fn endpoint_error_names_model_and_endpoint_aliases_and_hides_key() {
     let mut child = rook(&tmp.path().join("home"), &config)
         .current_dir(tmp.path())
         .args(["ask", "--model", "second"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -105,9 +202,10 @@ fn endpoint_error_names_model_and_endpoint_aliases_and_hides_key() {
     let out = child.wait_with_output().unwrap();
     server.join().unwrap();
 
-    assert!(!out.status.success(), "ask should fail on 429");
+    assert_eq!(out.status.code(), Some(1), "ask should fail on {status}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    for needle in ["second", "beta", "429", "1113"] {
+    assert!(!stderr.contains("partial-secret") && out.stdout.is_empty());
+    for needle in ["second", "beta"].into_iter().chain(expected.iter().copied()) {
         assert!(stderr.contains(needle), "stderr missing {needle}: {stderr}");
     }
     assert!(!stderr.contains(KEY), "stderr leaked api key: {stderr}");
