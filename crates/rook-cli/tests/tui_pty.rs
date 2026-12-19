@@ -1734,7 +1734,11 @@ fn the_session_list_keeps_nested_children_under_their_parent_and_continues_the_s
         pty.screen(100, 30);
         pty.send("\u{10}");
         pty.send("sessions\r");
-        let screen = pty.screen_showing(100, 30, "OTHER_FAMILY").join("\n");
+        let compact = pty.screen_showing(100, 30, "OTHER_FAMILY").join("\n");
+        assert!(compact.contains("ROOT_FAMILY") && compact.contains("x tree"), "{compact}");
+        assert!(!compact.contains("CHILD_FAMILY"), "{compact}");
+        pty.send("x");
+        let screen = pty.screen_showing(100, 30, "GRANDCHILD_FAMILY").join("\n");
         assert!(screen.contains("├─ CHILD_FAMILY"), "the parent leads its children: {screen}");
         assert!(screen.contains("│  └─ GRANDCHILD_FAMILY"), "nested branches are visible: {screen}");
         assert!(screen.contains("└─ SIBLING_FAMILY"), "siblings stay in their family: {screen}");

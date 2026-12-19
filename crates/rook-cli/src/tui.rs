@@ -5546,10 +5546,21 @@ impl App {
             let room = usize::from(footer.width)
                 .saturating_sub(4 + Span::raw(&requested[..]).width() + Span::raw(&settings[..]).width());
             let full = hints.iter().map(|(_, key, label)| key.width() + label.width()).sum::<usize>() <= room;
+            // On medium screens keep task and mouse controls discoverable,
+            // dropping the editor hint and shortening the stop key first.
+            let medium = hints
+                .iter()
+                .filter(|(a, _, _)| *a != Action::Editor)
+                .map(|(a, k, l)| k.width() + if *a == Action::Stop { 0 } else { l.width() })
+                .sum::<usize>()
+                <= room;
             for (action, key, label) in hints {
-                if full || matches!(action, Action::Models | Action::Stop | Action::Palette) {
+                if full
+                    || (medium && action != Action::Editor)
+                    || matches!(action, Action::Models | Action::Stop | Action::Palette)
+                {
                     spans.push(key);
-                    if full || room >= 36 {
+                    if full || (medium && action != Action::Stop) || (!medium && room >= 36) {
                         spans.push(label);
                     }
                 }
@@ -6077,7 +6088,17 @@ impl App {
         }
 
         let body = self.transcript_scroll.panel(lines, right);
-        f.render_widget(body.block(bordered(" transcript ")), right);
+        let mut title = " transcript ".to_owned();
+        if !self.expanded_sessions
+            && let Some(session) = self.session_state.selected().and_then(|i| self.sessions.get(i))
+        {
+            let meta = &session.meta;
+            title.push_str(&format!("· {} events ", meta.event_count));
+            if meta.workspace != here {
+                title.push_str(&format!("· {} ", elsewhere(&meta.workspace)));
+            }
+        }
+        f.render_widget(body.block(bordered(&title)), right);
     }
 
     /// What each call was given and what came back.
@@ -7291,6 +7312,31 @@ mod tests {
             rook.store.get_session(other).unwrap().unwrap().workspace,
             elsewhere.display().to_string()
         );
+    }
+
+    #[test]
+    fn medium_footer_keeps_task_mouse_and_model_controls() {
+        let home = tempfile::tempdir().unwrap();
+        let rook = std::sync::Arc::new(rook_core::Rook::from_parts(
+            rook_store::Store::open(home.path().join("store")).unwrap(),
+            Default::default(),
+            rook_skills::Environment::bare("test", "test", "1"),
+            Default::default(),
+            home.path().into(),
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut app = super::App::new(crate::source::Source::Local(rook), runtime, true);
+        app.model = "ollama/qwen3-coder:30b".into();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        for (mouse, hint) in [(true, "^s select"), (false, "^s wheel")] {
+            app.mouse = mouse;
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let screen = terminal.backend().buffer();
+            let footer: String = (0..100).map(|x| screen[(x, 29)].symbol()).collect();
+            for label in ["^p commands", "F4", "F10", hint, "qwen3-coder:30b"] {
+                assert!(footer.contains(label), "{label} missing in {footer}");
+            }
+        }
     }
 
     #[test]
