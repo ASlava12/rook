@@ -43,6 +43,7 @@ fn a_session_written_before_the_mark_existed_still_reads_and_heals() {
         let rook = rook(dir.path());
         let session = rook.start_session("older build").unwrap();
         rook.log(session, EventKind::UserMessage, "user", "one").unwrap();
+        rook.log(session, EventKind::AssistantMessage, "assistant", "reply").unwrap();
         // Straight to the store, which is what a build that recorded no position
         // did: the compaction event lands, the key beside it never exists.
         rook.store
@@ -78,6 +79,7 @@ fn a_fork_that_cuts_past_the_compaction_does_not_inherit_its_position() {
     let session = rook.start_session("rewound").unwrap();
 
     rook.log(session, EventKind::UserMessage, "user", "one").unwrap();
+    rook.log(session, EventKind::AssistantMessage, "assistant", "reply").unwrap();
     rook.log(session, EventKind::Compaction, "auto", &compaction_note(1, "summarised")).unwrap();
     rook.log(session, EventKind::UserMessage, "user", "two").unwrap();
 

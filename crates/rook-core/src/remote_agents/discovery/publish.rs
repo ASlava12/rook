@@ -33,12 +33,8 @@ pub(super) struct Grant {
 impl Settings {
     /// Return the number of matching acknowledgements. This is not a
     /// guarantee of persistence. Retry the identical record on uncertain delivery.
-    pub async fn publish_host(
-        &self,
-        reader: &Reader,
-        binding: &Binding,
-        record: &Record,
-    ) -> io::Result<usize> {
+    #[cfg(test)]
+    async fn publish_host(&self, reader: &Reader, binding: &Binding, record: &Record) -> io::Result<usize> {
         self.publish_checked(reader, binding, record, || Ok(())).await
     }
 

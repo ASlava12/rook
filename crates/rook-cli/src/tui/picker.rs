@@ -457,7 +457,7 @@ impl App {
                     self.picker.draft = Some(draft);
                     return;
                 }
-                let mut editor = draft.preview.take().unwrap();
+                let Some(mut editor) = draft.preview.take() else { return };
                 match editor.save() {
                     Err(_) => {
                         draft.note = "Could not save. Check the configuration and preview again.".into()

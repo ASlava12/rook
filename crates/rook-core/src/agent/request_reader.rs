@@ -167,42 +167,47 @@ impl AgentLoop<'_> {
     }
 }
 
-#[test]
-fn utf8_pages_keep_boundaries_and_make_progress() {
-    let s = "aé😀z";
-    assert_eq!(page(s, 0, 0), Some(("aé", Some(3))));
-    assert_eq!(page(s, 3, 4), Some(("😀", Some(7))));
-    assert_eq!(page(s, 7, usize::MAX), Some(("z", None)));
-    assert_eq!(page(s, 2, 4), None);
-    assert_eq!(page(s, 9, 4), None);
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn escaped_pages_fit_and_keep_the_requested_limit_across_events() {
-    use serde_json::{Value, json};
-    let text = "a\"\\\n\t\u{1F600}e\u{301}漢字🚀\u{0}z".repeat(96);
-    let mut cur: Cursor = serde_json::from_value(json!({"event":null,"offset":0,"limit":512})).unwrap();
-    let (mut out, mut at) = (String::new(), 0usize);
-    while at < text.len() {
-        let s = bounded_page(&text, 1, cur, 256, || Ok(Some(2))).unwrap();
-        assert!(crate::results::page_fits(TOOL, &s, 256));
-        let v: Value = serde_json::from_str(&s).unwrap();
-        let c = v["content"].as_str().unwrap();
-        let off = v["offset"].as_u64().unwrap() as usize;
-        assert_eq!(off, at);
-        let end = off + c.len();
-        assert!(text.is_char_boundary(off) && text.is_char_boundary(end));
-        assert_eq!(c, &text[off..end]);
-        out.push_str(c);
-        at = end;
-        assert!(!c.is_empty() && c.len() < 512);
-        cur = serde_json::from_value(v["next"].clone()).unwrap();
-        assert_eq!(cur.limit, Some(512));
-        assert_eq!(cur.event, Some(if at < text.len() { 1 } else { 2 }));
-        assert_eq!(cur.offset, if at < text.len() { at } else { 0 });
+    #[test]
+    fn utf8_pages_keep_boundaries_and_make_progress() {
+        let s = "aé😀z";
+        assert_eq!(page(s, 0, 0), Some(("aé", Some(3))));
+        assert_eq!(page(s, 3, 4), Some(("😀", Some(7))));
+        assert_eq!(page(s, 7, usize::MAX), Some(("z", None)));
+        assert_eq!(page(s, 2, 4), None);
+        assert_eq!(page(s, 9, 4), None);
     }
-    assert_eq!(out, text);
-    let last = bounded_page("done", 2, cur, 256, || Ok(None)).unwrap();
-    let value: Value = serde_json::from_str(&last).unwrap();
-    assert!(value["next"].is_null());
+
+    #[test]
+    fn escaped_pages_fit_and_keep_the_requested_limit_across_events() {
+        use serde_json::{Value, json};
+        let text = "a\"\\\n\t\u{1F600}e\u{301}漢字🚀\u{0}z".repeat(96);
+        let mut cur: Cursor = serde_json::from_value(json!({"event":null,"offset":0,"limit":512})).unwrap();
+        let (mut out, mut at) = (String::new(), 0usize);
+        while at < text.len() {
+            let s = bounded_page(&text, 1, cur, 256, || Ok(Some(2))).unwrap();
+            assert!(crate::results::page_fits(TOOL, &s, 256));
+            let v: Value = serde_json::from_str(&s).unwrap();
+            let c = v["content"].as_str().unwrap();
+            let off = v["offset"].as_u64().unwrap() as usize;
+            assert_eq!(off, at);
+            let end = off + c.len();
+            assert!(text.is_char_boundary(off) && text.is_char_boundary(end));
+            assert_eq!(c, &text[off..end]);
+            out.push_str(c);
+            at = end;
+            assert!(!c.is_empty() && c.len() < 512);
+            cur = serde_json::from_value(v["next"].clone()).unwrap();
+            assert_eq!(cur.limit, Some(512));
+            assert_eq!(cur.event, Some(if at < text.len() { 1 } else { 2 }));
+            assert_eq!(cur.offset, if at < text.len() { at } else { 0 });
+        }
+        assert_eq!(out, text);
+        let last = bounded_page("done", 2, cur, 256, || Ok(None)).unwrap();
+        let value: Value = serde_json::from_str(&last).unwrap();
+        assert!(value["next"].is_null());
+    }
 }

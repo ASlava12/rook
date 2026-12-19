@@ -183,6 +183,7 @@ impl Identity {
 
     /// The caller supplies the operator's engine. The device may only submit
     /// data to the registered handler. Ordinary inbound supervision starts work.
+    #[doc(hidden)]
     pub async fn serve_tasks<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         io: S,

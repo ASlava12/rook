@@ -119,7 +119,9 @@ impl Rook {
                 return Ok(view);
             }
         };
-        let TaskAction::Result { offset, source } = action else { unreachable!() };
+        let TaskAction::Result { offset, source } = action else {
+            return Err(bad("expected controller result request"));
+        };
         // The digest covers status, generation, counters and the inline reply
         // or its companion digest. Do not retain unmasked bytes in the cache.
         let header = ObjectId::of(&bytes);
