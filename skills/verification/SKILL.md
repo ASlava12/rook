@@ -20,6 +20,12 @@ alone does not establish that the user's task is complete.
 5. After a fix, rerun affected checks. Broaden testing for unresolved risks rather
    than repeatedly running the same passing suite.
 
+Before delivery, compare the requested artifact with what actually exists.
+For a file change, inspect the saved diff. For publication, check the remote
+revision, visibility and expected downloads. For delegated work, verify the
+child's result against the same criteria. If a later run contradicts a local
+pass, report both environments and reopen the affected check.
+
 Record the command or procedure, environment, result and relevant evidence. Keep
 passed, failed, skipped and blocked checks distinct. A tool that could not start
 did not pass. Do not invent output, hide failures or weaken assertions to get green.

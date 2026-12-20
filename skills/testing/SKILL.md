@@ -33,5 +33,11 @@ For a regression, demonstrate that the check detects the original bug where
 practical. Treat flaky failures as evidence to investigate, not reasons to remove
 assertions or retry until green.
 
+For test-driven changes, exercise one observable behavior at a time. Confirm
+the first failure points at the missing behavior. Fix fixture or permission
+errors before drawing conclusions. Implement the smallest change that passes,
+then refactor and repeat the check. For offline tests, isolate service addresses
+so an installed local server cannot change the expected result.
+
 Run targeted checks and the required project gate. Report what they prove, any
 skips and gaps; coverage counts alone do not establish correctness.

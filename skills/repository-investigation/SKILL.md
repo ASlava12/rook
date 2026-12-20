@@ -18,10 +18,19 @@ file. Before proposing edits:
 5. Read the actual source spans that support the map. A name match or inferred
    graph edge is a lead, not evidence of runtime behavior.
 
-Use available structural indexes when useful, checking their freshness against
-the working tree. Otherwise use bounded file discovery and symbol searches such
-as `rg --files` and `rg`. Exclude generated and vendor trees unless they own the
-behavior. Do not install indexing tools or scan unrelated projects just to orient.
+When available, start `project_graph` with a narrow query such as
+`{"query":"refresh_session"}`. Use the returned relative path as `node` for
+`outline` or `neighbors`. Choose `direction: dependents` for impact and
+`imports` for dependencies. Use `path` with `node` and `to` for a connection.
+Follow a single promising branch. Read the cited lines using `read_file` with
+a zero-based offset and a small limit.
+
+A Markdown link at docs/setup.md:12 can explain a recorded edge. A match in
+src/session.c:41 needs inspection at offset 40 and possibly a language server
+to confirm a call. Keep search hits, recorded links and verified behavior
+distinct. Check partial coverage and refresh stale snapshots. Prefer editor
+reads for unsaved buffers. Fall back to focused search when the graph misses
+a link. Skip generated and vendor trees unless they own the behavior.
 
 Stop exploration when the entry point, implementation, consumers, conventions
 and verification path are known well enough for the task. If a link is unresolved,

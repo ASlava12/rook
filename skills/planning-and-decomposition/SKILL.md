@@ -25,6 +25,13 @@ Identify parallelizable steps only when their inputs and file ownership permit
 it; a plan is not permission to delegate or perform external actions. Include
 integration verification after independently produced pieces meet.
 
+For work spanning turns, keep the requested outcome, acceptance checks and
+current milestone in the session plan when available. Record the last confirmed
+result, affected paths and next executable action at each handoff. On resumption
+compare this record with newer user instructions and actual workspace state.
+Resume the first unmet check. Preserve completed work and identify the rollback
+point before a risky transition.
+
 Track completed, active and blocked steps with evidence. Update the plan when
 new facts change scope rather than finishing obsolete steps for consistency.
 Do not stop at the plan when implementation is authorized.

@@ -9,6 +9,8 @@ Add a row when you implement something after reading a reference. Add it to
 
 | what | from | read at | where it landed |
 |---|---|---|---|
+| Bounded symbol impact and documentation paths with explicit evidence quality | CodeGraph and Graphify user skills | rook_improve snapshot 2026-12-19, upstream revisions unavailable | skills/repository-investigation and optional-skills/codegraph, graphify |
+| Resumable plan steps, controlled reproduction, test-first feedback and delivery checks | Superpowers writing-plans, systematic-debugging, test-driven-development, verification-before-completion | rook_improve snapshot 2026-12-19, upstream revisions unavailable | skills/planning-and-decomposition, root-cause-analysis, testing, verification |
 | Recover model selection after an ambiguous save | Keep a profile editable after a partial update | OpenHands 484c5984 in agent-profiles-local-view.tsx | rook-cli/src/tui/picker.rs refreshes the revision before explicit retry and tui.rs keeps the prompt in the affected session |
 | Preserve selected models on failed deletion | Keep the default profile intact after a refused delete | OpenHands f5796b52 in use-delete-llm-profile.ts | rook-core/src/config/edit.rs validates the complete draft before replacing the original file |
 | Single-use invitation with a short deadline and a stored digest | Canvas device pairing | OpenHands cfae46fe in scripts/mars-web-bridge.mjs | rook-core/src/remote_agents/pairing.rs adds independent phone confirmation and keeps the route local |

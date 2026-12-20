@@ -14,6 +14,12 @@ Record expected and observed behavior, the earliest known divergence, relevant
 versions, inputs and a minimal reproduction. Reduce unrelated variables without
 discarding the conditions that trigger the problem.
 
+For an intermittent agent failure, compare the last successful and first
+failing turns at each boundary. Check the offered tools, actual arguments,
+returned status, persisted effects and final answer separately. Keep the model
+route, limits and fixture constant while varying one condition. Record failures
+alongside passes and strip private content from diagnostic examples.
+
 For each plausible hypothesis, write the predicted observation and an experiment
 that distinguishes it from the alternatives. Prefer cheap read-only evidence
 before invasive instrumentation. Change one explanatory variable at a time when

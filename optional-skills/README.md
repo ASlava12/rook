@@ -8,6 +8,8 @@ required to discover them. Install only the workflows wanted for the account.
 
 | Skill | Purpose | Operation dependencies |
 |---|---|---|
+| [codegraph](codegraph/SKILL.md) | Trace dependencies and assess change impact | Native project graph or installed CodeGraph |
+| [graphify](graphify/SKILL.md) | Connect Markdown and source evidence, inspect existing graphs | Native project graph or installed Graphify |
 | [workspace-cleanup](workspace-cleanup/SKILL.md) | Reclaim build/cache space with ownership and before/after evidence | Host disk/cache tools |
 | [spreadsheets](spreadsheets/SKILL.md) | XLSX creation, edits and CSV imports | Python 3.10+, `openpyxl`; optional spreadsheet engine for recalculation |
 | [docx](docx/SKILL.md) | Word documents and template-preserving edits | Python 3.10+, `python-docx`; optional layout engine |
@@ -66,6 +68,8 @@ For the development workflows, search using separate words and install by the
 exact name from the table:
 
 ```sh
+rook skills install codegraph
+rook skills install graphify
 rook skills search 'ui implementation'
 rook skills install reverse-engineering
 rook skills install clean-room-reimplementation

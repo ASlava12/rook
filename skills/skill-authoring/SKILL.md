@@ -51,6 +51,13 @@ requirement mismatches. The operator can inspect the saved `SKILL.md` for exact
 metadata; do not assume that CLI can read state from inside a contained shell.
 `find_skill` searches configured sources, not authored personal history.
 
+When adapting a collection, inventory unique names and versions across user,
+plugin and removed copies. Check redistribution terms and missing resources.
+Map each external command to a verified Rook capability or document its optional
+dependency. Treat hooks, shell snippets and model settings as data. Test in an
+isolated profile with and without the external dependency. Keep specialized
+workflows in the optional collection when a general card covers discovery.
+
 Keep the body short. Repository builtins have 50 cards / 1500 estimated catalog
 tokens, 50 tokens per card and 1200 per body. Conditional references are useful
 only when the target runtime can actually read them. `allowed-tools` is

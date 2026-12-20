@@ -37,6 +37,15 @@ Rook uses a short-lived workspace snapshot and rebuilds it after known writes
 or `refresh`. The tool uses the local disk tree. Use the editor's file tools when
 a connected editor owns the workspace or supplies unsaved buffers.
 
+## Graph workflows
+
+The bundled `repository-investigation` skill covers native graph navigation.
+For more specialized guidance, install [codegraph](../optional-skills/codegraph/SKILL.md)
+for dependency impact or [graphify](../optional-skills/graphify/SKILL.md) for
+documentation maps using the [optional collection](../optional-skills/README.md#installation).
+These skills can use native search without an embedding service. Installing a
+skill does not install an external graph engine.
+
 ## Optional embeddings
 
 Set the following in the user configuration, normally
