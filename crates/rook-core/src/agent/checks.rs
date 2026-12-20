@@ -92,6 +92,25 @@ fn without_verdict(reply: &str) -> String {
     lines.join("\n").trim_end().to_string()
 }
 
+// A small checker may invent the expected implementation in its answer.
+// Match a whole line against the original tool result, never a later disk read.
+fn quotes_source(reply: &str, body: &str) -> bool {
+    body.lines().any(|line| {
+        let line = line.trim_start();
+        let source = line
+            .split_once('\t')
+            .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(line, |(_, text)| text)
+            .trim();
+        source.chars().any(char::is_alphanumeric)
+            && !source.contains("more lines; call read_file")
+            && reply.lines().any(|quote| {
+                let quote = quote.trim();
+                quote.strip_prefix("EVIDENCE:").unwrap_or(quote).trim().trim_matches('`').trim() == source
+            })
+    })
+}
+
 pub(super) fn observed_tool_result(
     rook: &crate::Rook,
     session: u128,
@@ -344,6 +363,9 @@ impl<'a> AgentLoop<'a> {
             instruction.push_str(&format!("\n\nWhat the author says would settle it:\n{settles}"));
         }
 
+        if self.scope == super::scope::Scope::Claim && self.small_local_coder() && !goal_review {
+            instruction.push_str("\n\nRead the actual file. Copy one decisive source line exactly, including operators, after EVIDENCE: without line numbers. Compare it to the claim, then give your VERDICT.");
+        }
         let (doing, mut steps) =
             super::delegation_progress::channel(self.rook.config.agent.delegation_progress_entries);
         let running = self.run_checker(&instruction, evidence, doing, self.left_to_spend(outcome));
@@ -894,6 +916,7 @@ impl<'a> AgentLoop<'a> {
             // is asked to be the one party with no stake in the answer, and a remark
             // from the person whose work is being checked is a stake.
             child.checking = true;
+            child.scope = self.scope;
             child.checker_evidence = evidence;
             // Not lowered the way a delegated errand is: an errand is bounded work
             // to get through, and a check is the judgement the parent could not make
@@ -909,23 +932,50 @@ impl<'a> AgentLoop<'a> {
             // Cloned out before the closure: a phrase names a path relative to the
             // workspace, and the closure outlives this borrow of `self`.
             let where_it_runs = self.rook.workspace.clone();
+            let cite = self.scope == super::scope::Scope::Claim
+                && self.small_local_coder()
+                && child.checker_evidence.is_none();
+            let read = std::sync::atomic::AtomicU64::new(0);
             let mut relay = |progress: Progress<'_>| match progress {
                 Progress::Delta(Delta::ToolCall(call)) => {
                     doing.send(0, &crate::calls::doing(&call.name, Some(&call.arguments), &where_it_runs));
                 }
-                Progress::ToolDone { name, failed, result_seq: Some(seq) } if !*observed => {
-                    *observed = observed_tool_result(self.rook, session, name, failed, seq);
+                Progress::ToolDone { name, failed, result_seq: Some(seq) } => {
+                    if cite && name == "read_file" && !failed {
+                        read.store(seq, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    *observed |= observed_tool_result(self.rook, session, name, failed, seq);
                 }
                 _ => {}
             };
             let mut outcome = accounting.returned(Box::pin(child.run_with(instruction, &mut relay)).await)?;
+            let seq = read.load(std::sync::atomic::Ordering::Relaxed);
+            let source = if seq != 0 && outcome.tools_called.len() == 1 {
+                let event = self.rook.store.events(session, seq, 1)?.into_iter().next();
+                Some(match event {
+                    Some(event) => {
+                        String::from_utf8_lossy(&self.rook.store.get(&event.record.body)?).into_owned()
+                    }
+                    None => String::new(),
+                })
+            } else {
+                None
+            };
+            let missing_quote = |reply: &str| source.as_ref().is_some_and(|body| !quotes_source(reply, body));
             // A small model narrates what it would run and stops, or reasons its
             // way to the end and forgets the line. Asked once, in the same session,
             // it usually does what it said; a second silence is reported as one.
-            if verdict_in(&outcome.reply).is_none() && !child.overspent(&outcome) && !child.out_of_time() {
+            if (verdict_in(&outcome.reply).is_none() || missing_quote(&outcome.reply))
+                && !child.overspent(&outcome)
+                && !child.out_of_time()
+            {
+                let nudge = if missing_quote(&outcome.reply) {
+                    "Your quote did not match the read_file result. Copy one exact source line from the tool output after EVIDENCE: without its line number. Check the actual operators. End with VERDICT: holds, VERDICT: fails or VERDICT: unproven."
+                } else {
+                    VERDICT_NUDGE
+                };
                 child.max_turn_tokens = child.left_to_spend(&outcome);
-                let finished =
-                    accounting.returned(Box::pin(child.run_with(VERDICT_NUDGE, &mut relay)).await)?;
+                let finished = accounting.returned(Box::pin(child.run_with(nudge, &mut relay)).await)?;
                 outcome.reply = finished.reply;
                 outcome.stopped = finished.stopped;
                 outcome.steps += finished.steps;
@@ -933,6 +983,10 @@ impl<'a> AgentLoop<'a> {
                 outcome.output_tokens += finished.output_tokens;
                 outcome.cached_tokens += finished.cached_tokens;
                 outcome.tools_called.extend(finished.tools_called);
+            }
+            if missing_quote(&outcome.reply) {
+                outcome.reply =
+                    "The checker did not quote a line from the file it read.\nVERDICT: unproven".into();
             }
             accounting.finish(crate::model_delegation::State::Completed)?;
             Ok((rook_store::format_session_id(session), outcome))
@@ -943,6 +997,13 @@ impl<'a> AgentLoop<'a> {
 #[cfg(test)]
 mod verdict_tests {
     use super::verdict_in;
+
+    #[test]
+    fn invented_operator_is_not_file_evidence() {
+        let actual = "     1\tpub fn sum() { a - b }\n";
+        assert!(super::quotes_source("EVIDENCE: pub fn sum() { a - b }", actual));
+        assert!(!super::quotes_source("EVIDENCE: pub fn sum() { a + b }", actual));
+    }
 
     /// The whole mechanism turns on finding this line, and a check that ran the
     /// build is not "unchecked" for having written it in bold.

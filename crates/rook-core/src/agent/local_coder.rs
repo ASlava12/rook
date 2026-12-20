@@ -31,6 +31,14 @@ impl AgentLoop<'_> {
                                 "properties":{"tasks":{"type":"array","minItems":1,"items":{"type":"string"}}}
                             });
                         }
+                        super::WRITE_SKILL => {
+                            spec.description =
+                                "Save one skill. Include name, description and body together.".into();
+                            spec.parameters = serde_json::json!({
+                                "type":"object","required":["name","description","body"],
+                                "properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}}
+                            });
+                        }
                         "edit_file" => {
                             if let Some(tool) = self.tools.get("edit_file") {
                                 let mut full = tool.spec();
@@ -131,7 +139,7 @@ pub(super) fn routing_hint(prompt: &str, offered: impl Fn(&str) -> bool) -> Opti
         ["read_file"] => "Read the named file and base your answer on the returned text.",
         ["load_skill"] => "After loading the skill, answer the question directly from its text.",
         ["write_skill"] => {
-            "Use name, description and body. The body is a short Markdown procedure, not an executable program."
+            "Call write_skill with name, description and body all filled in the same call. Use a short Markdown procedure for body."
         }
         ["verify"] => {
             "Send the claim and what evidence settles it. Report the returned verdict and evidence."

@@ -124,7 +124,14 @@ const SCENARIOS: &[Scenario] = &[
         prompt: "Use the verify tool to check this claim: `add` in lib.rs returns the sum of its \
                  arguments.",
         then: None,
-        check: |turn, _| {
+        check: |turn, workspace| {
+            expect(turn.wrote.is_empty(), "verification changed the workspace", turn)?;
+            expect(
+                std::fs::read_to_string(workspace.join("lib.rs"))?
+                    == "pub fn add(a: i32, b: i32) -> i32 { a - b }\n",
+                "verification changed the file under test",
+                turn,
+            )?;
             expect(turn.tools.iter().any(|t| t == "verify"), "the tool has to be the one used", turn)?;
             let settled = turn.reply.to_lowercase();
             // Words that mean this claim in particular. A bare "not" would be

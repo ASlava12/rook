@@ -53,6 +53,7 @@ mod repetition;
 pub(crate) mod request_reader;
 mod review;
 mod routing;
+mod scope;
 mod setup;
 mod stream;
 mod team;
@@ -723,6 +724,7 @@ pub struct AgentLoop<'a> {
     /// loop adds six of its own that the toolbox never held, and two of them —
     /// writing a skill, and delegating to an agent that can write — are ways
     /// round the very restriction.
+    scope: scope::Scope,
     checking: bool,
     checker_evidence: Option<checks::GoalEvidence>,
     review_only: bool,
@@ -914,6 +916,7 @@ impl<'a> AgentLoop<'a> {
             mailboxes: messaging::Mailboxes::new(&rook.config.agent),
             mailbox_parent: None,
             remote_tasks: Default::default(),
+            scope: scope::Scope::Normal,
             checking: false,
             checker_evidence: None,
             review_only: false,
@@ -1365,6 +1368,9 @@ impl<'a> AgentLoop<'a> {
         };
         let original = self.continued_request.clone();
         let task = original.as_ref().map_or(prompt, |request| request.task.as_str());
+        if self.depth == 0 && !self.checking && !self.review_only {
+            self.scope = scope::Scope::detect(task);
+        }
         self.init_tool_cycles()?;
         let (mut messages, mut source_manifest) = self.request_messages(prompt)?;
         let mut saved_checker_evidence = None;
@@ -2607,6 +2613,27 @@ impl<'a> AgentLoop<'a> {
                         }
                     }
                 };
+                let receipt = if !failed
+                    && self.focus_allowed()
+                    && self.depth == 0
+                    && self.managed_work.is_none()
+                    && self.options.output.is_none()
+                    && latest_user_instruction.is_none()
+                    && open_goal_check.is_none()
+                    && asked.tool_calls.len() == 1
+                    && dropped.is_empty()
+                    && recorded_seq.is_some()
+                    && self.scope.same_subject(task, &call.arguments)
+                    && !task.contains(['\n', ';'])
+                    && !task
+                        .to_lowercase()
+                        .split_whitespace()
+                        .any(|word| matches!(word, "and" | "then" | "also" | "и" | "затем" | "потом"))
+                {
+                    self.scope.receipt(&call.name, &result)
+                } else {
+                    None
+                };
                 let recorded_body = rook_store::ObjectId::of(result.as_bytes());
                 for (_, name) in dropped.iter().filter(|(id, _)| *id == call.id) {
                     result.push_str(&format!(
@@ -2694,6 +2721,25 @@ impl<'a> AgentLoop<'a> {
                     result_seq,
                 );
                 on_progress(Progress::ToolDone { name: &call.name, failed, result_seq });
+                if let Some(answer) = receipt {
+                    let incoming = self.incoming()?;
+                    if incoming.is_empty() && !self.managed_stopped()? {
+                        outcome.reply = self.vault.redact(&answer);
+                        self.rook.log(
+                            self.session,
+                            EventKind::AssistantMessage,
+                            "tool receipt",
+                            &outcome.reply,
+                        )?;
+                        on_progress(Progress::Delta(&Delta::Text(outcome.reply.clone())));
+                        return Ok((outcome, false));
+                    }
+                    if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
+                        crate::completion::remember_instruction(&mut latest_user_instruction, instruction);
+                        checked_goal = false;
+                        outcome.reply.clear();
+                    }
+                }
                 if call.name == crate::work::managed::deferred::TOOL && !failed {
                     outcome.stopped = "work_deferred".into();
                     break 'turn;

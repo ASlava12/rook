@@ -124,6 +124,14 @@ impl<'a> AgentLoop<'a> {
     {
         let effective =
             self.tools.get(&call.name).map(|tool| tool.invocation(&call.arguments).0).unwrap_or(&call.name);
+        if !self.scope.allows(&call.name) || !self.scope.allows(effective) {
+            let text = format!(
+                "{} is outside this request's scope. Report the evidence already collected.",
+                call.name
+            );
+            let seq = self.rook.log(self.session, EventKind::ToolResult, &call.name, &text)?;
+            return Ok(Recorded { text, failed: true, seq: Some(seq), job: None });
+        }
         if !self.equipment.allows(&call.name) || !self.equipment.allows(effective) {
             let text = format!("{} is unavailable under the selected recipe equipment", call.name);
             self.rook.log(
@@ -820,7 +828,7 @@ impl<'a> AgentLoop<'a> {
             call_seq,
             elicitor: self.mcp_elicitor(call),
             session: Some(self.session),
-            read_only: self.checking || self.review_only,
+            read_only: self.checking || self.review_only || self.scope != super::scope::Scope::Normal,
             require_command_cleanup: shell_capture.is_some(),
             watching: Some(say),
             output_activity: Some(output_activity.clone()),

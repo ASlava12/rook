@@ -190,6 +190,10 @@ rook models                                # what the configured endpoint serves
 
 rook                                       # talk to it
 rook ask "What does git restore --staged do?"  # one response, no tools or session storage
+rook ask --progress --timeout 600 "Explain this error"  # seconds, including stdin and MCP
+# Optional status goes to stderr every two seconds and at stage changes.
+# received_bytes counts HTTP response body bytes, which may stay at zero
+# until the provider replies. Timing out does not undo remote actions.
 printf '%s\n' uptime | rook check-command --stance autonomous --json  # Evaluate a command against the local rules without executing it
 # With no prompt argument, ask reads up to 128 KiB from stdin.
 # Use --instruction for a system prompt or --json for {"answer": "..."}.
@@ -856,6 +860,13 @@ can narrow the first two steps to tools relevant to the request. Calling
 the initial read omits display line numbers. Sampling defaults to zero
 temperature on these simple tasks. Set `lazy_tools = false` under `[agent]`
 to disable this behavior.
+
+For standalone requests such as "Verify that X" or "Remember that X",
+Rook restricts the available tools for the entire turn, including after
+`tool_status`. Neither request allows workspace writes or shell commands.
+This depends on recognizing the wording. Use explicit permissions for
+enforced restrictions. In the local mode above, a confirmed matching
+verdict or saved fact can finish a simple request without another model call.
 
 Three dialects are spoken natively — Anthropic's Messages API, Google's
 `generateContent` and OpenAI's chat completions — and the last of those covers

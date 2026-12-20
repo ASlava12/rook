@@ -39,6 +39,8 @@ pub(crate) enum Command {
     },
     /// Ask the configured model without session storage. Tools are off by default.
     Ask {
+        #[command(flatten)]
+        wait: crate::ask::Wait,
         /// Use the parent as an MCP server over paired pipes. Read the prompt
         /// as the first JSON line and emit a final JSON answer.
         #[arg(long)]

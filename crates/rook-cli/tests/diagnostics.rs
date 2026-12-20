@@ -214,3 +214,78 @@ fn check_ask_limit(status: &'static str, body: &'static str, expected: &[&str], 
     assert!(!stderr.contains(KEY), "stderr leaked api key: {stderr}");
     assert!(!String::from_utf8_lossy(&out.stdout).contains(KEY), "stdout leaked api key");
 }
+
+#[test]
+fn ask_timeout_covers_a_silent_input_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = rook(dir.path(), dir.path())
+        .current_dir(dir.path())
+        .args(["ask", "--progress", "--timeout", "1"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let open = child.stdin.take().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= end {
+            drop(open);
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timeout failed to interrupt input");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("stage=input") && err.contains("timed out"), "{err}");
+}
+
+#[test]
+fn ask_reports_received_bytes_and_times_out_without_emitting_partial_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::write(tmp.path().join("config.toml"),format!(
+        "[agent]\nmodel='test'\n[models.test]\nmodel='mock'\napi='openai'\nurl='http://127.0.0.1:{port}/v1'\ncontext_window=8192\n"
+    )).unwrap();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+        let mut buf = [0; 8192];
+        assert!(stream.read(&mut buf).unwrap() > 0);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nContent-Type: application/json\r\n\r\nprivate",
+            )
+            .unwrap();
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    let out = rook(tmp.path(), tmp.path())
+        .current_dir(tmp.path())
+        .args(["ask", "--timeout", "3", "--progress", "--json", "secret-question"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    for part in ["stage=completion", "round=1", "received_bytes=7", "elapsed_ms=", "timed out after 3s"] {
+        assert!(err.contains(part), "{err}");
+    }
+    assert!(!err.contains("private") && !err.contains("secret-question"));
+}

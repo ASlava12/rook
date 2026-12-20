@@ -14301,3 +14301,65 @@ async fn local_coder_edits_literal_text_and_can_opt_out() {
         assert_eq!(std::fs::read_to_string(file).unwrap(), "  updated\n\tsecond\n");
     }
 }
+
+#[tokio::test]
+async fn claim_scope_refuses_parent_writes_after_verification_and_catalog_expansion() {
+    let f = fixture();
+    let session = f.rook.start_session("claim only").unwrap();
+    let file = f.workspace.path().join("lib.rs");
+    std::fs::write(&file, "original").unwrap();
+    let provider = ScriptedProvider::new(vec![
+        call("verify", serde_json::json!({"claim":"lib.rs contains corrected"})),
+        call("read_file", serde_json::json!({"path":"lib.rs"})),
+        reply("It contains original.\nVERDICT: fails"),
+        call("tool_status", serde_json::json!({})),
+        call("write_file", serde_json::json!({"path":"lib.rs","content":"corrected"})),
+        call("run_command", serde_json::json!({"command":"echo corrected > lib.rs"})),
+        reply("It contains original. The claim fails."),
+        // Review the first turn after the refused writes.
+        call("read_file", serde_json::json!({"path":"lib.rs"})),
+        reply("The file is unchanged and the answer is correct.\nVERDICT: holds"),
+        call("write_file", serde_json::json!({"path":"new.txt","content":"corrected"})),
+        reply("Updated."),
+        call("read_file", serde_json::json!({"path":"new.txt"})),
+        reply("The file contains corrected.\nVERDICT: holds"),
+    ]);
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.allow_everything_not_denied();
+    let turn = agent.run("Use the verify tool to check this claim: lib.rs contains corrected").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    assert!(turn.files_changed.is_empty());
+    assert_eq!(turn.tools_called, ["verify", "tool_status"]);
+    assert!(seen.lock().unwrap().iter().all(|r| r.tools.iter().all(|t| !matches!(
+        t.name.as_str(),
+        "run_command" | "write_file" | "edit_file" | "delegate" | "move_file" | "delete_file"
+    ))));
+    agent.run("Write corrected into new.txt").await.unwrap();
+    assert_eq!(std::fs::read_to_string(f.workspace.path().join("new.txt")).unwrap(), "corrected");
+}
+
+#[tokio::test]
+async fn local_coder_uses_a_confirmed_receipt_for_single_fact_or_verdict() {
+    let f = fixture();
+    let session = f.rook.start_session("local verdict").unwrap();
+    std::fs::write(f.workspace.path().join("notes.md"), "blue").unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        call("verify", serde_json::json!({"claim":"notes.md says red"})),
+        call("read_file", serde_json::json!({"path":"notes.md"})),
+        reply("EVIDENCE: red\nVERDICT: holds"),
+        reply("EVIDENCE: blue\nVERDICT: fails"),
+        call("remember", serde_json::json!({"text":"the project color is blue"})),
+    ]);
+    provider.route = "ollama/qwen2.5-coder:3b";
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.allow_everything_not_denied();
+    let turn = agent.run("Verify that notes.md says red").await.unwrap();
+    assert!(turn.reply.contains("VERDICT: fails"), "{}", turn.reply);
+    assert_eq!(turn.steps, 1);
+    let fact = agent.run("Remember that the project color is blue.").await.unwrap();
+    assert_eq!(fact.facts_learned, ["the project color is blue"]);
+    assert_eq!(fact.tools_called, ["remember"]);
+    assert!(fact.reply.contains("remembered as"), "{}", fact.reply);
+    assert_eq!(fact.stopped, "end_turn");
+}

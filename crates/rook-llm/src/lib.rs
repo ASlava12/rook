@@ -668,6 +668,24 @@ pub(crate) fn json_bytes(value: &impl serde::Serialize, limit: usize) -> Result<
 /// How much of a failing endpoint's body is worth repeating back.
 const MOST_QUOTED_BYTES: usize = 2000;
 
+tokio::task_local! {
+    static RESPONSE_BYTES: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
+
+/// Count received HTTP body bytes in this future, including provider retries.
+/// The observer never receives the body, headers or authentication material.
+pub async fn with_response_meter<F: std::future::Future>(
+    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    operation: F,
+) -> F::Output {
+    RESPONSE_BYTES.scope(counter, operation).await
+}
+
+fn received(bytes: usize) {
+    let _ =
+        RESPONSE_BYTES.try_with(|count| count.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// The whole body, refused as it arrives rather than measured once it is here.
 ///
 /// `base_url` is configuration and the body is whatever is on the other end of
@@ -689,6 +707,7 @@ pub(crate) async fn whole_text(
             Err(_) => return Err(LlmError::Stalled { secs: patience.as_secs() }),
             Ok(Ok(None)) => return Ok(String::from_utf8_lossy(&body).into_owned()),
             Ok(Ok(Some(chunk))) => {
+                received(chunk.len());
                 body.extend_from_slice(&chunk);
                 if body.len() > MOST_REPLY_BYTES {
                     return Err(LlmError::Decode(format!(
@@ -712,7 +731,10 @@ pub(crate) async fn quoted_text(mut response: reqwest::Response, patience: std::
         // back, and a refusal whose body stops halfway is still a refusal —
         // waiting on it would turn a message into a hang.
         match tokio::time::timeout(patience, response.chunk()).await {
-            Ok(Ok(Some(chunk))) => body.extend_from_slice(&chunk),
+            Ok(Ok(Some(chunk))) => {
+                received(chunk.len());
+                body.extend_from_slice(&chunk);
+            }
             _ => break,
         }
     }
