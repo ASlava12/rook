@@ -101,7 +101,7 @@ impl Provider for Responses {
         true
     }
     fn takes_effort(&self) -> bool {
-        self.inner.takes_effort()
+        super::reasons(&self.inner.model)
     }
     fn effort_use(&self, effort: Effort) -> EffortUse {
         match super::reasoning_effort(&self.inner.model, effort) {

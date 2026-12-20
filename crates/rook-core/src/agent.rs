@@ -43,6 +43,7 @@ mod lifecycle;
 mod mcp_input;
 pub(crate) mod messaging;
 pub use messaging::TeamMonitor;
+mod local_coder;
 pub mod observe;
 mod output;
 mod private_input;
@@ -1553,7 +1554,8 @@ impl<'a> AgentLoop<'a> {
             }
 
             let native_tools = self.native_tools();
-            let mut advertised = self.tool_specs();
+            let (mut advertised, mut focused) =
+                self.step_catalog(latest_user_instruction.as_deref().unwrap_or(prompt), &outcome);
             let live_window = self.provider.live_context_window();
             // Prompt-encoded schemas are already part of the messages above.
             let schema_cost = |tools: &Vec<_>| {
@@ -1610,7 +1612,8 @@ impl<'a> AgentLoop<'a> {
                 // guard below believe the summary had shrunk something.
                 (messages, source_manifest) = self.request_messages(prompt)?;
                 // Compaction can make the read_request paging tool available.
-                advertised = self.tool_specs();
+                (advertised, focused) =
+                    self.step_catalog(latest_user_instruction.as_deref().unwrap_or(prompt), &outcome);
                 tool_tokens = schema_cost(&advertised);
                 if completion_retries > 0 {
                     crate::completion::remind(&mut messages);
@@ -1752,6 +1755,9 @@ impl<'a> AgentLoop<'a> {
             if native_tools {
                 request.tools = std::mem::take(&mut advertised);
             }
+            if self.small_local_coder() && request.temperature.is_none() {
+                request.temperature = Some(0.0);
+            }
             request.effort = Some(self.effort);
             request.max_output_tokens = output_budget;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
@@ -1772,6 +1778,7 @@ impl<'a> AgentLoop<'a> {
             // from whatever skills or tools happen to be installed later. Notes
             // with this label are excluded from model history.
             let specs = if native_tools { &request.tools } else { &advertised };
+            let focus = focused.then(|| specs.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
             let mut catalog = crate::context::RequestCatalog::capture(
                 self.provider.id(),
                 native_tools,
@@ -1860,7 +1867,12 @@ impl<'a> AgentLoop<'a> {
                     output: outcome.output_tokens,
                     cached: outcome.cached_tokens,
                 });
-                let reason = self.vault.redact(&e.to_string());
+                let reason = self.vault.redact(&format!(
+                    "{e} (stop=end_turn, tool_calls=false, input={}, output={}, attempt={})",
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    if retried_output { 2 } else { 1 }
+                ));
                 if retried_output
                     || outcome.steps >= self.max_steps
                     || self.overspent(&outcome)
@@ -1957,7 +1969,12 @@ impl<'a> AgentLoop<'a> {
             // only way a call arrives; with them, a small model still writes
             // one as text some of the time, and the turn ended with nothing
             // called. Only a tool that was offered is taken as called.
-            let offered = |name: &str| self.tool_specs().iter().any(|t| t.name == name);
+            let offered = |name: &str| {
+                focus.as_ref().map_or_else(
+                    || self.tool_specs().iter().any(|t| t.name == name),
+                    |tools| tools.iter().any(|t| t == name),
+                )
+            };
             if route_complete && response.stop_reason.allows_tool_calls() {
                 rook_llm::prompted::adopt(&mut response, offered);
                 // And in the thinking, where one arrived: a model that writes its
@@ -2560,9 +2577,20 @@ impl<'a> AgentLoop<'a> {
                     self.session,
                     crate::diagnostics::Phase::ToolDispatch,
                 );
+                self.tool_ctx.literal_read = focused
+                    && call.name == "read_file"
+                    && local_coder::preparing_edit(latest_user_instruction.as_deref().unwrap_or(prompt));
                 self.tool_ctx.trace = timing.trace();
                 self.tool_ctx.propagate_trace = self.rook.config.telemetry.propagate_trace;
-                let (mut result, failed, recorded_seq) =
+                let (mut result, failed, recorded_seq) = if focus
+                    .as_ref()
+                    .is_some_and(|tools| !tools.contains(&call.name))
+                {
+                    let refusal =
+                        "Not offered on this step. Call tool_status for the full catalog.".to_owned();
+                    let seq = self.rook.log(self.session, EventKind::ToolResult, &call.name, &refusal)?;
+                    (refusal, true, Some(seq))
+                } else {
                     match self.cycle_refusal(call, nursery.live_poll(call))? {
                         Some((said, seq)) => (said, true, Some(seq)),
                         _ => {
@@ -2577,7 +2605,8 @@ impl<'a> AgentLoop<'a> {
                                 }
                             }
                         }
-                    };
+                    }
+                };
                 let recorded_body = rook_store::ObjectId::of(result.as_bytes());
                 for (_, name) in dropped.iter().filter(|(id, _)| *id == call.id) {
                     result.push_str(&format!(

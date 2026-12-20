@@ -182,11 +182,11 @@ impl Provider for OpenAiCompatible {
     }
 
     fn takes_effort(&self) -> bool {
-        reasons(&self.model)
+        chat_effort(&self.model, crate::Effort::High).is_some()
     }
 
     fn effort_use(&self, effort: crate::Effort) -> crate::EffortUse {
-        match reasoning_effort(&self.model, effort) {
+        match chat_effort(&self.model, effort) {
             Some(value) => crate::EffortUse::parameter("reasoning_effort", value),
             None => crate::EffortUse::Omitted { reason: "no effort mapping for this model" },
         }
@@ -483,7 +483,20 @@ impl Provider for OpenAiCompatible {
                         usage: Some(usage.clone()),
                     }
                 } else {
-                    error
+                    // Report only parsed counters and terminal state. Neither
+                    // the private block nor tool arguments belong in errors.
+                    let reason = stop.map(|r| r.as_str()).unwrap_or("missing");
+                    let counters = if usage_reported {
+                        format!("input={}, output={}", usage.input_tokens, usage.output_tokens)
+                    } else {
+                        "usage=unavailable".into()
+                    };
+                    match error {
+                        LlmError::Decode(message) => LlmError::Decode(format!(
+                            "{message} (stop={reason}, tool_calls={}, {counters})", !tools.is_empty()
+                        )),
+                        other => other,
+                    }
                 }
             })?;
             if !tail.is_empty() {
@@ -617,7 +630,7 @@ impl OpenAiCompatible {
                 .as_ref()
                 .filter(|(name, _)| *name == "reasoning_effort")
                 .and_then(|(_, value)| value.as_str())
-                .or_else(|| crate::reasoning::effort(request).and_then(|e| reasoning_effort(&self.model, e))),
+                .or_else(|| crate::reasoning::effort(request).and_then(|e| chat_effort(&self.model, e))),
         };
 
         let mut req =
@@ -674,6 +687,21 @@ struct WireRequest<'a> {
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
+}
+
+// Alibaba Token Plan's chat dialect accepts effort without GPT's sampling
+// or token-field restrictions. Use its effective levels in receipts too.
+// https://www.alibabacloud.com/help/en/model-studio/token-plan-faq
+fn chat_effort(model: &str, effort: crate::Effort) -> Option<&'static str> {
+    use crate::Effort::*;
+    if model == "qwen4-max" {
+        return Some(match effort {
+            Low => "low",
+            Medium | High => "high",
+            XHigh | Max => "xhigh",
+        });
+    }
+    reasoning_effort(model, effort)
 }
 
 /// The rung this dialect understands, or `None` for a model that has no

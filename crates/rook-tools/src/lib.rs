@@ -216,6 +216,8 @@ pub struct ToolContext {
     pub workspace: PathBuf,
     pub trace: Option<rook_llm::TraceContext>,
     pub propagate_trace: bool,
+    /// Omit display line numbers when preparing a literal edit.
+    pub literal_read: bool,
     pub elicitor: Option<Arc<dyn rook_mcp::elicitation::Elicitor>>,
     /// True in a sub-agent. Branch-changing commands remain forbidden even
     /// in an isolated worktree; changes are reviewed and transferred by its parent.
@@ -390,6 +392,7 @@ impl ToolContext {
             delegated: false,
             trace: None,
             propagate_trace: false,
+            literal_read: false,
             elicitor: None,
             max_output_bytes: 256 * 1024,
             command_timeout: std::time::Duration::from_secs(120),

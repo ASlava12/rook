@@ -55,15 +55,25 @@ pub(crate) async fn run(
     } else {
         format!("selected model {name:?}, endpoint {endpoint:?}")
     };
-    let diagnostic = |error: rook_llm::LlmError| {
-        anyhow::anyhow!("{}", vault.redact(&format!("rook ask ({route}): {error}")))
+    // One local ID per invocation, shared by MCP rounds. No session is created.
+    let request_id = rook_store::format_session_id(rook_store::new_session_id());
+    let diagnostic = |stage: &str, round: u32, error: &dyn std::fmt::Display| {
+        anyhow::anyhow!(
+            "{}",
+            vault.redact(&format!(
+                "rook ask ({route}, request_id={request_id}, stage={stage}, round={round}): {error}"
+            ))
+        )
     };
-    let provider = rook_core::models::provider_for(&config, &vault, name).map_err(diagnostic)?;
+    let provider = rook_core::models::provider_for(&config, &vault, name)
+        .map_err(|error| diagnostic("provider", 0, &error))?;
+    let mut round = 0;
     let mut next = 3;
     // Count all rounds, including calls preceding the final answer. A provider
     // that omits its counters must not look like a free completion.
     let mut usage = Some((0u64, 0u64));
     let response = loop {
+        round += 1;
         let discovered = if provider.live_context_window() {
             provider.discover_context_window(config.model_catalog.limits).await.ok().flatten()
         } else {
@@ -77,8 +87,11 @@ pub(crate) async fn run(
             .unwrap_or_else(|| provider.context_window());
         let cap = provider.model_output_limit().map_or(max_output_tokens, |n| n.min(max_output_tokens));
         req.max_output_tokens = rook_core::agent::stateless_output_limit(&req, window, cap)
-            .map_err(|error| anyhow::anyhow!("{}", vault.redact(&format!("rook ask ({route}): {error}"))))?;
-        let completion = provider.complete_with_metadata(req.clone()).await.map_err(diagnostic)?;
+            .map_err(|error| diagnostic("budget", round, &error))?;
+        let completion = provider
+            .complete_with_metadata(req.clone())
+            .await
+            .map_err(|error| diagnostic("completion", round, &error))?;
         let response = completion.response;
         usage = usage.and_then(|(input, output)| {
             if !completion.usage_reported {
@@ -112,15 +125,16 @@ pub(crate) async fn run(
             } else {
                 ""
             };
-            anyhow::bail!(
-                "{}",
-                vault.redact(&format!(
-                    "rook ask ({route}): {problem} (stop reason {:?}, tool calls {}, output limit {}){hint}",
+            return Err(diagnostic(
+                "response",
+                round,
+                &format_args!(
+                    "{problem} (stop reason {:?}, tool calls {}, output limit {}){hint}",
                     response.stop_reason,
                     response.message.tool_calls.len(),
                     req.max_output_tokens
-                ))
-            );
+                ),
+            ));
         }
         if final_answer {
             break response;

@@ -205,7 +205,10 @@ fn check_ask_limit(status: &'static str, body: &'static str, expected: &[&str], 
     assert_eq!(out.status.code(), Some(1), "ask should fail on {status}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("partial-secret") && out.stdout.is_empty());
-    for needle in ["second", "beta"].into_iter().chain(expected.iter().copied()) {
+    let id = stderr.split_once("request_id=").unwrap().1.split(',').next().unwrap();
+    assert!(rook_store::parse_session_id(id).is_some(), "{stderr}");
+    let stage = if status == "200 OK" { "stage=response" } else { "stage=completion" };
+    for needle in ["second", "beta", stage, "round=1"].into_iter().chain(expected.iter().copied()) {
         assert!(stderr.contains(needle), "stderr missing {needle}: {stderr}");
     }
     assert!(!stderr.contains(KEY), "stderr leaked api key: {stderr}");

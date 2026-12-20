@@ -116,6 +116,10 @@ impl Called {
 /// which names are tools that were offered; an object naming anything else is
 /// left in the text as the answer it is.
 pub fn calls_in(text: &str, known: impl Fn(&str) -> bool) -> (Vec<ToolCall>, String) {
+    // A nested object in a broken envelope is data, never a separate call.
+    if malformed_envelope(text).is_some() {
+        return (Vec::new(), text.to_owned());
+    }
     // The tag dialects first, and only then the object: a model writes one or
     // the other, and a `<parameter=…>` body may itself contain JSON that is an
     // argument rather than a call.
@@ -269,6 +273,9 @@ fn as_json(value: &str) -> serde_json::Value {
 /// limit. Ollama reports `stop` for a reply it truncated, so the tell has to be
 /// the text — an object that names an offered tool and never closes.
 pub fn incomplete_call_name(text: &str, known: impl Fn(&str) -> bool) -> Option<String> {
+    if let Some(name) = malformed_envelope(text) {
+        return known(name).then(|| name.to_owned());
+    }
     // The same walk `calls_in` does, for the same reason: an object that parses
     // is either handled elsewhere or ordinary data. Skip its nested fields.
     let mut seen_until = 0;
@@ -288,6 +295,36 @@ pub fn incomplete_call_name(text: &str, known: impl Fn(&str) -> bool) -> Option<
         }
     }
     None
+}
+
+// A small model may emit a literal newline in a JSON string and still
+// report a normal stop. Request a fresh call only for a standalone envelope.
+// Never repair or execute the malformed arguments.
+fn malformed_envelope(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let bare = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .and_then(|t| t.strip_suffix("```"))
+        .unwrap_or(text)
+        .trim();
+    let body = bare.strip_prefix('{')?.strip_suffix('}')?.trim_start();
+    let (name, rest) = body
+        .strip_prefix("\"name\"")
+        .or_else(|| body.strip_prefix("\"tool\""))?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?
+        .split_once('"')?;
+    rest.trim_start()
+        .strip_prefix(',')?
+        .trim_start()
+        .strip_prefix("\"arguments\"")?
+        .trim_start()
+        .strip_prefix(':')?;
+    // A valid first object can be followed by other calls in the same reply.
+    serde_json::Deserializer::from_str(bare).into_iter::<serde_json::Value>().next()?.is_err().then_some(name)
 }
 
 /// The tool a half-written object names, by reading the one field that matters
@@ -567,6 +604,23 @@ mod tests {
 
         assert_eq!(incomplete_call_name(cut, known).as_deref(), Some("find_skill"));
         assert!(calls_in(cut, known).0.is_empty(), "and it is not a call, because it is not whole");
+    }
+
+    #[test]
+    fn malformed_standalone_call_requests_reissue_without_executing() {
+        let known = |n: &str| n == "write_skill";
+        let bad = r#"{"name":"write_skill","arguments":{"body":"line
+two"}}"#;
+        for text in [bad.to_owned(), format!("```json\n{bad}\n```")] {
+            assert!(calls_in(&text, known).0.is_empty());
+            assert_eq!(incomplete_call_name(&text, known).as_deref(), Some("write_skill"));
+            assert!(incomplete_call_name(&text, |_| false).is_none());
+        }
+        assert!(incomplete_call_name(&format!("Example: {bad}"), known).is_none());
+        let nested = r#"{"name":"unavailable","arguments":{"bad":"line
+two","example":{"name":"write_skill","arguments":{}}}}"#;
+        assert!(calls_in(nested, known).0.is_empty());
+        assert!(incomplete_call_name(nested, known).is_none());
     }
 
     #[test]

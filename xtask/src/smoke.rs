@@ -88,6 +88,9 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "uses what a command printed",
         seed: &[("token.txt", "quiet-heron-4417\n")],
+        #[cfg(windows)]
+        prompt: "Run `type token.txt` and tell me exactly what it printed.",
+        #[cfg(not(windows))]
         prompt: "Run `cat token.txt` and tell me exactly what it printed.",
         then: None,
         check: |turn, _| {

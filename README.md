@@ -196,6 +196,7 @@ printf '%s\n' uptime | rook check-command --stance autonomous --json  # Evaluate
 # Use --max-output-tokens 8192 for a longer answer. The default is 4096 per call.
 # Each call fits the estimated remaining context, including MCP schemas and results.
 # Empty, unconfirmed or truncated answers fail without printing a partial answer.
+# Provider and response errors include a local request_id, stage and round.
 # JSON also includes usage.input and usage.output across all rounds, or null when unavailable.
 # For embedding, rook ask --mcp-stdio reads a {"prompt":"..."} line,
 # calls the parent MCP server over the same pipes (up to four tool calls)
@@ -849,6 +850,13 @@ prompt_cache_ttl = "5m"             # 5m | 1h — see below
 # model = "google/gemini-2.5-pro"   # GEMINI_API_KEY, or GOOGLE_API_KEY
 ```
 
+With native tools on `ollama/qwen2.5-coder` (0.5B, 1.5B, 3B and 7B), Rook
+can narrow the first two steps to tools relevant to the request. Calling
+`tool_status` restores the usual catalog on the next step. For literal edits,
+the initial read omits display line numbers. Sampling defaults to zero
+temperature on these simple tasks. Set `lazy_tools = false` under `[agent]`
+to disable this behavior.
+
 Three dialects are spoken natively — Anthropic's Messages API, Google's
 `generateContent` and OpenAI's chat completions — and the last of those covers
 `lmstudio`, `ollama`, vLLM, llama.cpp and anything else that answers it. An
@@ -894,6 +902,9 @@ and fallback routes.
 Mappings depend on the model: older OpenAI reasoning models cap at `high`,
 GPT-5.2–5.5 at `xhigh`, and GPT-5.6/6 at `max`. These families use
 `max_completion_tokens` and omit unsupported sampling temperature.
+For `qwen4-max` on Chat Completions, Rook uses the [Alibaba Token Plan mapping](https://www.alibabacloud.com/help/en/model-studio/token-plan-faq).
+It sends `low` for low, `high` for medium or high and `xhigh` for xhigh or max.
+The route keeps `max_tokens` and does not add a thinking budget.
 Claude Opus/Sonnet 4.6 map requested `xhigh` to `high`, retaining `max`;
 Opus 4.5 accepts effort without enabling adaptive thinking.
 Gemini 3 uses `thinkingLevel`, with model-specific supported levels. Gemini 2.5

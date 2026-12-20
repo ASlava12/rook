@@ -458,7 +458,10 @@ impl Tool for RunCommand {
             (Ended::TimedOut, _) => BEFORE_THE_KILL,
             _ => PIPES_AFTER_EXIT,
         };
-        let drained = tokio::time::timeout(grace, capture!()).await.is_ok();
+        let drained =
+            tokio::time::timeout(grace, capture!()).await.is_ok() && !out.read_failed && !err.read_failed;
+        #[cfg(windows)]
+        let still = job_after_eof(ended, drained, still, || group.alive()).await;
         out.finish_filter();
         err.finish_filter();
         let removed = out.removed().plus(err.removed());
@@ -596,7 +599,7 @@ impl Tool for RunCommand {
         cleanup.armed = false;
         Ok(_input.report(match kept {
             Some((_, path, complete)) => {
-                outcome.with("output_file", path).with("output_complete", complete && !orphaned)
+                outcome.with("output_file", path).with("output_complete", complete && drained && !orphaned)
             }
             None => outcome,
         }))
@@ -1116,6 +1119,54 @@ enum Ended {
     TimedOut,
 }
 
+// A Windows job may still count the exiting shell when wait() resolves.
+// Only a fresh empty job after EOF can overturn that observation.
+#[cfg(any(windows, test))]
+async fn job_after_eof(
+    ended: Ended,
+    drained: bool,
+    still: Option<bool>,
+    mut alive: impl FnMut() -> Option<bool>,
+) -> Option<bool> {
+    if ended != Ended::Exited || !drained || still != Some(true) {
+        return still;
+    }
+    for attempt in 0..6 {
+        if attempt != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        match alive() {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => break,
+        }
+    }
+    still
+}
+
+#[cfg(test)]
+mod job_after_eof_tests {
+    use super::{Ended, job_after_eof};
+
+    #[tokio::test]
+    async fn job_count_must_clear_before_reporting_complete_output() {
+        let mut observations = [Some(true), Some(false)].into_iter();
+        assert_eq!(
+            job_after_eof(Ended::Exited, true, Some(true), || observations.next().unwrap()).await,
+            Some(false)
+        );
+        for count in [None, Some(true)] {
+            assert_eq!(job_after_eof(Ended::Exited, true, Some(true), || count).await, Some(true));
+        }
+        for (ended, drained) in [(Ended::TimedOut, true), (Ended::Exited, false), (Ended::Drained, true)] {
+            assert_eq!(
+                job_after_eof(ended, drained, Some(true), || panic!("unexpected poll")).await,
+                Some(true)
+            );
+        }
+    }
+}
+
 /// What to say about the kept copy, and where it is — or nothing, once the file
 /// has been removed.
 ///
@@ -1282,6 +1333,7 @@ impl Drop for CommandCleanup<'_> {
 /// compiler's first error — the one that caused every later line. So both ends
 /// are kept while reading, and the middle never lands anywhere.
 struct Ends {
+    read_failed: bool,
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     seen: usize,
@@ -1312,6 +1364,7 @@ impl Ends {
         filtering: bool,
     ) -> Self {
         Self {
+            read_failed: false,
             head: Vec::new(),
             tail: Default::default(),
             seen: 0,
@@ -1352,10 +1405,16 @@ impl Ends {
 
     async fn drain(&mut self, reader: &mut (impl tokio::io::AsyncRead + Unpin)) {
         let mut chunk = vec![0u8; 64 * 1024];
-        while let Ok(n) = reader.read(&mut chunk).await {
-            if n == 0 {
-                break;
-            }
+        loop {
+            let n = match reader.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.read_failed = true;
+                    break;
+                }
+            };
             if let Some(spill) = &self.spill {
                 spill.lock().unwrap_or_else(|e| e.into_inner()).write(&chunk[..n]);
             }

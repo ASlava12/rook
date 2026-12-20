@@ -540,3 +540,24 @@ async fn an_explicit_alias_control_is_removed_after_endpoint_refusal_and_reports
     assert!(seen[1].get("reasoning_effort").is_none());
     assert!(seen[2].get("reasoning_effort").is_none());
 }
+
+#[tokio::test]
+async fn qwen4_max_chat_reports_effective_effort_without_gpt_token_fields() {
+    use Effort::*;
+    for (level, expected) in
+        [(Low, "low"), (Medium, "high"), (High, "high"), (XHigh, "xhigh"), (Max, "xhigh")]
+    {
+        let (url, seen) = server(vec![(200, OPENAI)]).await;
+        let provider = openai(url, "qwen4-max");
+        assert!(provider.takes_effort());
+        let report = observed(&provider, level).await;
+        assert_eq!(report.applied, EffortUse::Parameter { name: "reasoning_effort", value: expected.into() });
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let wire = &requests[0];
+        assert_eq!(wire["reasoning_effort"], expected);
+        assert!(wire["max_tokens"].is_number());
+        assert!(wire.get("max_completion_tokens").is_none());
+        assert!(wire.get("thinking_budget").is_none());
+    }
+}

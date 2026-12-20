@@ -109,7 +109,7 @@ impl Tool for ReadFile {
         // after the budget is spent and would otherwise push the reply over it.
         let budget = ctx.max_output_bytes.saturating_sub(80);
         let shown: Vec<&str> = window.lines.iter().map(String::as_str).collect();
-        let mut page = page(&shown, offset, budget);
+        let mut page = page(&shown, offset, budget, ctx.literal_read);
 
         let stopped_at = offset + page.shown;
         if stopped_at < total_lines {
@@ -224,15 +224,15 @@ async fn read_window(
     .map_err(|e| ToolError::Invalid { tool: "read_file".into(), message: e.to_string() })?
 }
 
-/// Numbered lines up to a byte budget.
+/// Optionally numbered lines up to a byte budget.
 ///
 /// The budget is the point: `limit` counts lines, and one line of a minified
 /// bundle can be larger than the whole context window. A line that does not fit
 /// on its own is cut rather than dropped, so the caller still sees what is there.
-fn page(lines: &[&str], offset: usize, max_bytes: usize) -> Page {
+fn page(lines: &[&str], offset: usize, max_bytes: usize, literal: bool) -> Page {
     let mut page = Page { body: String::new(), shown: lines.len(), cut: false };
     for (i, line) in lines.iter().enumerate() {
-        let prefix = format!("{:>6}\t", offset + i + 1);
+        let prefix = if literal { String::new() } else { format!("{:>6}\t", offset + i + 1) };
         let room = max_bytes.saturating_sub(page.body.len() + prefix.len() + 1);
         if room == 0 {
             page.shown = i;

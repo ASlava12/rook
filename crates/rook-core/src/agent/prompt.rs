@@ -489,6 +489,15 @@ impl<'a> AgentLoop<'a> {
         let today = format!("Today is {}.", rook_store::today());
         manifest.add("runtime", "current date", "local clock", "included", estimate_tokens(&today), None);
         let mut volatile = today;
+        if self.focus_allowed() {
+            let tools = self.tool_specs();
+            if let Some(hint) =
+                super::local_coder::routing_hint(prompt, |name| tools.iter().any(|t| t.name == name))
+            {
+                manifest.add("runtime", "tool selection", "Rook", "included", estimate_tokens(&hint), None);
+                volatile.push_str(&format!("\n{hint}"));
+            }
+        }
         if let Some(request) = &self.continued_request {
             // History already restores the current admission verbatim.
             // Only a continuation has a separate, earlier root request.

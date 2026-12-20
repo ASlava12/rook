@@ -19,6 +19,7 @@ use rook_store::Store;
 
 /// Replays a fixed sequence of responses and records what it was asked.
 struct ScriptedProvider {
+    route: &'static str,
     script: Mutex<Vec<Response>>,
     seen: Arc<Mutex<Vec<Request>>>,
     window: usize,
@@ -26,7 +27,12 @@ struct ScriptedProvider {
 
 impl ScriptedProvider {
     fn new(script: Vec<Response>) -> Self {
-        Self { script: Mutex::new(script), seen: Arc::new(Mutex::new(Vec::new())), window: 16_000 }
+        Self {
+            route: "scripted/test",
+            script: Mutex::new(script),
+            seen: Arc::new(Mutex::new(Vec::new())),
+            window: 16_000,
+        }
     }
 
     /// Handle on what the provider was asked, readable after it is boxed away.
@@ -38,7 +44,7 @@ impl ScriptedProvider {
 #[async_trait]
 impl Provider for ScriptedProvider {
     fn id(&self) -> &str {
-        "scripted/test"
+        self.route
     }
     fn context_window(&self) -> usize {
         self.window
@@ -14202,5 +14208,96 @@ async fn checker_can_page_the_original_goal_after_switching_to_a_smaller_window(
         let tools =
             if r.tools.is_empty() { 0 } else { serde_json::to_vec(&r.tools).unwrap().len().div_ceil(4) };
         assert!(messages + tools + r.max_output_tokens as usize <= WINDOW);
+    }
+}
+
+#[tokio::test]
+async fn local_coder_focus_is_temporary_and_never_grants_hidden_calls() {
+    let f = fixture();
+    let session = f.rook.start_session("local coder").unwrap();
+    std::fs::write(f.workspace.path().join("notes.md"), "project data").unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"unexpected","content":"not authorized"})),
+        call("tool_status", serde_json::json!({})),
+        call("read_file", serde_json::json!({"path":"notes.md"})),
+        reply("project data"),
+    ]);
+    provider.route = "ollama/qwen2.5-coder:3b";
+    let seen = provider.share();
+    AgentLoop::new(&f.rook, Arc::new(provider), session).run("Read notes.md").await.unwrap();
+    assert!(!f.workspace.path().join("unexpected").exists());
+    let requests = seen.lock().unwrap();
+    assert!(requests.len() >= 4);
+    let offered = |i: usize, tool: &str| requests[i].tools.iter().any(|spec| spec.name == tool);
+    assert!(offered(0, "read_file") && offered(0, "tool_status") && !offered(0, "write_file"));
+    assert!(requests[1].messages.iter().any(|m| m.role == Role::Tool && m.content.contains("Not offered")));
+    assert!(offered(2, "write_file") && offered(2, "read_file"));
+}
+
+#[tokio::test]
+async fn local_coder_can_request_the_whole_catalog_before_step_three() {
+    let f = fixture();
+    let session = f.rook.start_session("expand catalog").unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        call("tool_status", serde_json::json!({})),
+        reply("The full catalog is available."),
+    ]);
+    provider.route = "ollama/qwen2.5-coder:3b";
+    let seen = provider.share();
+    AgentLoop::new(&f.rook, Arc::new(provider), session)
+        .run("Delegate the review of notes.md")
+        .await
+        .unwrap();
+    let requests = seen.lock().unwrap();
+    let delegate = requests[0].tools.iter().find(|t| t.name == "delegate").unwrap();
+    let schema = jsonschema::validator_for(&delegate.parameters).unwrap();
+    assert!(schema.is_valid(&serde_json::json!({"tasks":["Review notes.md"]})));
+    assert!(!schema.is_valid(&serde_json::json!({"tasks":[{"type":"read_file"}],"max_steps":1})));
+    assert!(requests[1].tools.len() > requests[0].tools.len());
+}
+
+#[tokio::test]
+async fn local_coder_edits_literal_text_and_can_opt_out() {
+    for lazy in [true, false] {
+        let mut config = Config::default();
+        config.agent.lazy_tools = lazy;
+        let f = fixture_with(config);
+        let session = f.rook.start_session("literal edit").unwrap();
+        let file = f.workspace.path().join("notes.md");
+        std::fs::write(&file, "  first\n\tsecond\n").unwrap();
+        let mut provider = ScriptedProvider::new(vec![
+            call("read_file", serde_json::json!({"path":"notes.md"})),
+            call(
+                "edit_file",
+                serde_json::json!({"path":"notes.md","edits":[{"old":"first","new":"updated"}]}),
+            ),
+            reply("Updated notes.md."),
+        ]);
+        provider.route = "ollama/qwen2.5-coder:3b";
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+        agent.policy = Arc::new(
+            rook_tools::policy::Policy::compile(
+                rook_tools::policy::Stance::Assist,
+                &["notes.md".into()],
+                &[],
+                &[],
+            )
+            .0,
+        );
+        agent.run("Change first to updated in notes.md").await.unwrap();
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0].tools.iter().any(|t| t.name == "edit_file"), !lazy);
+        let result = requests[1].messages.iter().find(|m| m.role == Role::Tool).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        let body = data["rook_source"]["content"].as_str().unwrap();
+        assert_eq!(body.contains("  first\n\tsecond"), lazy);
+        assert!(body.contains("\tsecond"));
+        if lazy {
+            let edit = requests[1].tools.iter().find(|t| t.name == "edit_file").unwrap();
+            assert!(edit.parameters["properties"]["edits"].is_object());
+            assert!(requests[2].tools.len() > requests[1].tools.len());
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "  updated\n\tsecond\n");
     }
 }

@@ -79,3 +79,19 @@ a GUI or change an operator configuration. Its Windows console-to-mux result
 does not prove that the graphics query reached the mux parser. See
 [the image assessment](../../../docs/research/terminal-images-20261003.md) for
 observations, retained failures, adoption decision and production requirements.
+
+## Input latency on Windows
+
+Run the following in a disposable Python environment from the repository root.
+
+~~~powershell
+python -m pip install pywinpty pyte
+cargo build -p rook-cli
+python -X utf8 xtask/probes/terminal-ui/input_latency.py target/debug/rook.exe
+~~~
+
+The probe creates a temporary profile and a 600-line conversation using a loopback
+HTTP fixture. It runs the actual TUI in a 120×40 ConPTY. Timings include writing
+each burst and waiting for the marker in the rendered screen. A five-second
+timeout catches stalled input. The probe checks the scroll position again after
+one second. It does not measure a particular terminal emulator's rendering time.

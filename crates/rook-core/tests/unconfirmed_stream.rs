@@ -11,6 +11,7 @@ enum Mode {
     ToolStopOnly,
     TaggedAnswer,
     BrokenOnce,
+    BrokenLargeUsage,
     BrokenTwice,
     BrokenLength,
     BrokenWithTool,
@@ -95,6 +96,7 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                 && matches!(
                     mode,
                     Mode::BrokenOnce
+                        | Mode::BrokenLargeUsage
                         | Mode::BrokenLength
                         | Mode::BrokenWithTool
                         | Mode::BrokenBudget
@@ -104,6 +106,10 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
             {
                 assert!(streaming);
                 let mut chunk = serde_json::json!({"choices":[{"delta":{"reasoning_content":"separate","content":"[thinking]\nprivate"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7}});
+                if matches!(mode, Mode::BrokenLargeUsage) {
+                    chunk["usage"] = serde_json::json!({"prompt_tokens":421609,"completion_tokens":453,
+                        "prompt_tokens_details":{"cached_tokens":416000}});
+                }
                 if matches!(mode, Mode::BrokenLength) {
                     chunk["choices"][0]["finish_reason"] = "length".into();
                 }
@@ -650,7 +656,7 @@ async fn broken(mode: Mode, success: bool, count: usize) {
     let provider = rook_llm::openai::OpenAiCompatible::new(
         "fixture",
         "fixture",
-        rook_llm::openai::Config::new(url, None, 32768),
+        rook_llm::openai::Config::new(url, None, 500_000),
     )
     .unwrap();
     let mut agent = AgentLoop::new(&rook, Arc::new(provider), session);
@@ -662,11 +668,25 @@ async fn broken(mode: Mode, success: bool, count: usize) {
         let outcome = agent.run("Review").await.unwrap();
         assert_eq!(outcome.reply, "done");
         assert_eq!(outcome.steps, 2);
+        if matches!(mode, Mode::BrokenLargeUsage) {
+            assert_eq!(outcome.cached_tokens, 416_000);
+            assert!(outcome.input_tokens >= 421_610 && outcome.output_tokens >= 454);
+        }
         assert!(outcome.input_tokens >= 12 && outcome.output_tokens >= 8);
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), outcome.reply);
     } else {
         let error = agent.run("Review").await.unwrap_err().to_string();
         assert!(error.contains("unterminated"), "unexpected error for {mode:?}: {error}");
+        assert!(!error.contains("private") && !error.contains("must-not-exist"));
+        let detail = match mode {
+            Mode::BrokenLength => "stop=max_tokens",
+            Mode::BrokenWithTool => "tool_calls=true",
+            Mode::BrokenUnknownUsage => "usage=unavailable",
+            Mode::BrokenTwice => "input=11, output=7, attempt=2",
+            Mode::BrokenBudget => "input=11, output=7, attempt=1",
+            _ => panic!("unexpected failure case {mode:?}"),
+        };
+        assert!(error.contains(detail), "{error}");
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), sentinel);
         assert_eq!(requests.load(Ordering::SeqCst), count);
     }
@@ -676,6 +696,7 @@ async fn broken(mode: Mode, success: bool, count: usize) {
 #[tokio::test]
 async fn retry_only_a_clean_tool_free_stop_with_accounted_usage() {
     broken(Mode::BrokenOnce, true, 2).await;
+    broken(Mode::BrokenLargeUsage, true, 2).await;
     broken(Mode::BrokenTwice, false, 2).await;
     for mode in [Mode::BrokenLength, Mode::BrokenWithTool, Mode::BrokenBudget, Mode::BrokenUnknownUsage] {
         broken(mode, false, 1).await;

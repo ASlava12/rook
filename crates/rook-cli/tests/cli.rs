@@ -1665,16 +1665,25 @@ impl Rook {
         child.wait_with_output().unwrap()
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(runtime_probe_rook())
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(runtime_probe_rook());
+        command
             .env("ROOK_HOME", self.home.path())
             .env("ROOK_CONFIG_DIR", self.home.path())
             .env("ROOK_LOG", "error")
             .arg("--workspace")
             .arg(self.workspace.path())
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn without_ollama(&self, args: &[&str]) -> Output {
+        // A running local Ollama must not change the offline diagnostics.
+        self.command(args).env("OLLAMA_HOST", "http://127.0.0.1:0").output().unwrap()
     }
 
     /// Same, with the built-in skills pointed somewhere real — a plain
@@ -2643,7 +2652,7 @@ fn the_first_command_a_new_user_runs_says_what_to_do_when_it_fails() {
     let rook = Rook::new();
     // No model is reachable on a fresh machine, which is the ordinary case and
     // the worst first impression the tool can make.
-    let out = rook.run(&["models"]);
+    let out = rook.without_ollama(&["models"]);
 
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
@@ -2655,7 +2664,9 @@ fn the_first_command_a_new_user_runs_says_what_to_do_when_it_fails() {
 #[test]
 fn doctor_carries_the_advice_rather_than_only_the_failure() {
     let rook = Rook::new();
-    let out = rook.ok(&["doctor"]);
+    let output = rook.without_ollama(&["doctor"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let out = String::from_utf8_lossy(&output.stdout);
 
     let model = out.split("model:").nth(1).unwrap();
     assert!(model.contains("cannot reach"), "{model}");
