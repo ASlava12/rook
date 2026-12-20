@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.24.0](docs/releases/0.24.0.md) keeps track of long tasks, improves model selection and adds paired remote control.
+[Rook 0.24.1](docs/releases/0.24.1.md): periodic patch release
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
