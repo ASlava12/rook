@@ -106,7 +106,13 @@ fn quotes_source(reply: &str, body: &str) -> bool {
             && !source.contains("more lines; call read_file")
             && reply.lines().any(|quote| {
                 let quote = quote.trim();
-                quote.strip_prefix("EVIDENCE:").unwrap_or(quote).trim().trim_matches('`').trim() == source
+                let quote = quote.strip_prefix("EVIDENCE:").unwrap_or(quote).trim().trim_matches('`').trim();
+                // Some models copy the JSON-escaped line number along with the text.
+                quote == source
+                    || quote == line.trim_end()
+                    || line.split_once('\t').is_some_and(|(number, content)| {
+                        quote.split_once("\\t") == Some((number, content.trim_end()))
+                    })
             })
     })
 }
@@ -364,8 +370,9 @@ impl<'a> AgentLoop<'a> {
         }
 
         if self.scope == super::scope::Scope::Claim && self.small_local_coder() && !goal_review {
-            instruction.push_str("\n\nRead the actual file. Copy one decisive source line exactly, including operators, after EVIDENCE: without line numbers. Compare it to the claim, then give your VERDICT.");
+            instruction.push_str("\n\nFirst call read_file for the named file. Wait for the tool result before judging the claim.");
         }
+
         let (doing, mut steps) =
             super::delegation_progress::channel(self.rook.config.agent.delegation_progress_entries);
         let running = self.run_checker(&instruction, evidence, doing, self.left_to_spend(outcome));
@@ -949,27 +956,30 @@ impl<'a> AgentLoop<'a> {
                 _ => {}
             };
             let mut outcome = accounting.returned(Box::pin(child.run_with(instruction, &mut relay)).await)?;
-            let seq = read.load(std::sync::atomic::Ordering::Relaxed);
-            let source = if seq != 0 && outcome.tools_called.len() == 1 {
+            let missing_quote = |turn: &TurnOutcome| -> Result<bool> {
+                let seq = read.load(std::sync::atomic::Ordering::Relaxed);
+                if seq == 0 || turn.tools_called.len() != 1 {
+                    return Ok(false);
+                }
                 let event = self.rook.store.events(session, seq, 1)?.into_iter().next();
-                Some(match event {
-                    Some(event) => {
-                        String::from_utf8_lossy(&self.rook.store.get(&event.record.body)?).into_owned()
-                    }
-                    None => String::new(),
-                })
-            } else {
-                None
+                let Some(event) = event else {
+                    return Ok(true);
+                };
+                let bytes = self.rook.store.get(&event.record.body)?;
+                Ok(!quotes_source(&turn.reply, &String::from_utf8_lossy(&bytes)))
             };
-            let missing_quote = |reply: &str| source.as_ref().is_some_and(|body| !quotes_source(reply, body));
+            let no_read = cite && outcome.tools_called.is_empty();
+            let mismatched = missing_quote(&outcome)?;
             // A small model narrates what it would run and stops, or reasons its
             // way to the end and forgets the line. Asked once, in the same session,
             // it usually does what it said; a second silence is reported as one.
-            if (verdict_in(&outcome.reply).is_none() || missing_quote(&outcome.reply))
+            if (verdict_in(&outcome.reply).is_none() || mismatched || no_read)
                 && !child.overspent(&outcome)
                 && !child.out_of_time()
             {
-                let nudge = if missing_quote(&outcome.reply) {
+                let nudge = if no_read {
+                    "You made no tool calls. Call read_file now with the file path in the claim. Wait for its result. Quote an exact line from the tool output, then end with VERDICT: holds, VERDICT: fails or VERDICT: unproven."
+                } else if mismatched {
                     "Your quote did not match the read_file result. Copy one exact source line from the tool output after EVIDENCE: without its line number. Check the actual operators. End with VERDICT: holds, VERDICT: fails or VERDICT: unproven."
                 } else {
                     VERDICT_NUDGE
@@ -984,7 +994,7 @@ impl<'a> AgentLoop<'a> {
                 outcome.cached_tokens += finished.cached_tokens;
                 outcome.tools_called.extend(finished.tools_called);
             }
-            if missing_quote(&outcome.reply) {
+            if missing_quote(&outcome)? {
                 outcome.reply =
                     "The checker did not quote a line from the file it read.\nVERDICT: unproven".into();
             }
@@ -1002,6 +1012,7 @@ mod verdict_tests {
     fn invented_operator_is_not_file_evidence() {
         let actual = "     1\tpub fn sum() { a - b }\n";
         assert!(super::quotes_source("EVIDENCE: pub fn sum() { a - b }", actual));
+        assert!(super::quotes_source("EVIDENCE: `     1\\tpub fn sum() { a - b }`", actual));
         assert!(!super::quotes_source("EVIDENCE: pub fn sum() { a + b }", actual));
     }
 

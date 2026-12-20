@@ -14363,3 +14363,22 @@ async fn local_coder_uses_a_confirmed_receipt_for_single_fact_or_verdict() {
     assert!(fact.reply.contains("remembered as"), "{}", fact.reply);
     assert_eq!(fact.stopped, "end_turn");
 }
+
+#[tokio::test]
+async fn local_coder_requires_a_read_even_after_a_confident_verdict() {
+    let f = fixture();
+    let session = f.rook.start_session("unchecked verdict").unwrap();
+    std::fs::write(f.workspace.path().join("notes.md"), "blue").unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        call("verify", serde_json::json!({"claim":"notes.md says red"})),
+        reply("EVIDENCE: red\nVERDICT: holds"),
+        call("read_file", serde_json::json!({"path":"notes.md"})),
+        reply("EVIDENCE: blue\nVERDICT: fails"),
+    ]);
+    provider.route = "ollama/qwen2.5-coder:3b";
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.allow_everything_not_denied();
+    let turn = agent.run("Verify that notes.md says red").await.unwrap();
+    assert!(turn.reply.contains("VERDICT: fails"), "{}", turn.reply);
+    assert_eq!(turn.steps, 1);
+}
