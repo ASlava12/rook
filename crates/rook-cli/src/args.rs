@@ -939,6 +939,17 @@ pub(crate) enum SkillCmd {
         #[arg(long, requires = "json")]
         diagnostics: bool,
     },
+    /// List a local skills snapshot. Install only the exact bundle named by --select.
+    Import {
+        /// Directory containing manifest.json and optional skipped.json.
+        root: PathBuf,
+        /// Match a name or relative path without installing.
+        #[arg(long, conflicts_with = "select")]
+        filter: Option<String>,
+        /// Exact bucket/path from the listing. Existing skills are never replaced.
+        #[arg(long)]
+        select: Option<String>,
+    },
     /// Install a skill a source offers, by name.
     Install {
         name: String,

@@ -73,6 +73,24 @@ pub fn matching<'a>(offered: &'a [Offered], query: &str) -> Vec<&'a Offered> {
 /// that does the work — `SKILL.md` alone is instructions for tools that are
 /// not there.
 pub fn install(skill: &Offered, into: &Path) -> Result<PathBuf> {
+    install_from(skill, into, None)
+}
+
+/// Import a single manifest-selected bundle, with no replacement or remote updates.
+/// Resolve every component below the selected root through the retained boundary.
+pub fn import_bundle(root: &Path, relative: &Path, name: &str, files: usize, into: &Path) -> Result<PathBuf> {
+    let dir = root.join(relative);
+    let boundary = rook_contain::files::RecoveryFiles::open(root, relative, false)
+        .map_err(|source| CoreError::Io { path: dir.clone(), source })?;
+    let skill = Offered { name: name.into(), description: String::new(), source: String::new(), dir };
+    install_from(&skill, into, Some((boundary, files)))
+}
+
+fn install_from(
+    skill: &Offered,
+    into: &Path,
+    snapshot: Option<(rook_contain::files::RecoveryFiles, usize)>,
+) -> Result<PathBuf> {
     // The name comes from a `SKILL.md` in somebody else's repository and becomes
     // a directory here. `parse` already refuses one that cannot be a directory,
     // and this is the check that guards the `remove_dir_all` below: the parser
@@ -88,7 +106,16 @@ pub fn install(skill: &Offered, into: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(into).map_err(|e| CoreError::Io { path: into.into(), source: e })?;
     let stage = tempfile::tempdir_in(into).map_err(|e| CoreError::Io { path: into.into(), source: e })?;
     let prepared = stage.path().join("prepared");
-    copy_tree(&skill.dir, &prepared, &mut Budget::new())?;
+    if let Some((boundary, expected)) = &snapshot {
+        let count = copy_contents(boundary, &skill.dir, &prepared, &mut Budget::new(), true)?;
+        if count != *expected {
+            return Err(CoreError::Other(format!(
+                "incomplete bundle: expected {expected} files, found {count}"
+            )));
+        }
+    } else {
+        copy_tree(&skill.dir, &prepared, &mut Budget::new())?;
+    }
     let card = prepared.join("SKILL.md");
     let text = std::fs::read_to_string(&card).map_err(|e| CoreError::Io { path: card.clone(), source: e })?;
     let (manifest, _) = rook_skills::parse_manifest(&text, &card)?;
@@ -101,6 +128,9 @@ pub fn install(skill: &Offered, into: &Path) -> Result<PathBuf> {
     // on one filesystem; a failed final rename restores the previous copy.
     let backup = stage.path().join("previous");
     let existed = target.symlink_metadata().is_ok();
+    if existed && snapshot.is_some() {
+        return Err(CoreError::Other(format!("{} already exists", target.display())));
+    }
     if existed {
         std::fs::rename(&target, &backup).map_err(|e| CoreError::Io { path: target.clone(), source: e })?;
     }
@@ -340,6 +370,17 @@ fn read_skills(root: &Path, source: &str) -> Vec<Offered> {
 fn copy_tree(from: &Path, to: &Path, budget: &mut Budget) -> Result<()> {
     let boundary = rook_contain::files::RecoveryFiles::open(from, Path::new("."), false)
         .map_err(|source| CoreError::Io { path: from.into(), source })?;
+    copy_contents(&boundary, from, to, budget, false).map(|_| ())
+}
+
+fn copy_contents(
+    boundary: &rook_contain::files::RecoveryFiles,
+    from: &Path,
+    to: &Path,
+    budget: &mut Budget,
+    strict: bool,
+) -> Result<usize> {
+    let mut copied = 0;
     let mut pending = vec![PathBuf::from(".")];
     std::fs::create_dir_all(to).map_err(|source| CoreError::Io { path: to.into(), source })?;
     while let Some(dir) = pending.pop() {
@@ -348,6 +389,9 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut Budget) -> Result<()> {
             .map_err(|source| CoreError::Io { path: from.join(&dir), source })?;
         for (name, is_file, is_dir) in entries {
             if !is_file && !is_dir {
+                if strict {
+                    return Err(CoreError::Other(format!("unsupported link or special file: {name:?}")));
+                }
                 continue;
             }
             let relative = dir.join(name);
@@ -358,6 +402,7 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut Budget) -> Result<()> {
                 pending.push(relative);
                 continue;
             }
+            copied += 1;
             let room = (Budget::MOST_BYTES - budget.bytes).min(8 * 1024 * 1024) as usize;
             let bytes = boundary
                 .read(&relative, room)
@@ -373,7 +418,7 @@ fn copy_tree(from: &Path, to: &Path, budget: &mut Budget) -> Result<()> {
                 .map_err(|source| CoreError::Io { path: target, source })?;
         }
     }
-    Ok(())
+    Ok(copied)
 }
 
 #[cfg(test)]

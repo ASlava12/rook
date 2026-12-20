@@ -110,6 +110,41 @@ A body is capped at 1,200 tokens. Past that the long part belongs in a bundled
 file the body names: `load_skill` reports those, and they are read only if they
 turn out to be needed.
 
+## Import a selected local bundle
+
+For a local snapshot with a `manifest.json` inventory, list the matching rows,
+review the original bundle and its license, then select its exact path. Use the
+directory containing the manifest as the root. Relative roots follow the
+process working directory.
+
+~~~sh
+rook skills import ./snapshot/skills --filter graph
+rook --json skills import ./snapshot/skills --filter vendor/plugins
+rook skills import ./snapshot/skills --select vendor/plugins/editor/skills/outline
+rook skills show outline
+rook skills history outline
+~~~
+
+The example selector corresponds to this row in the manifest array.
+
+~~~json
+[{"bucket":"vendor/plugins","path":"editor/skills/outline","skill":"outline","files":2}]
+~~~
+
+The selector is `bucket/path`. Rook reads the selected directory below the
+snapshot root and ignores `origin` and `dest`. The final path component must
+match the skill name. Use slash-separated ASCII letters, digits, dots, underscores
+and hyphens. The optional `skipped.json` array contains entries such as
+`{"path":"editor/skills/outline/assets/example.png"}` relative to the bucket.
+A matching omission, wrong file count, link, invalid skill manifest or existing
+skill prevents installation. A listing shows inventory metadata only. Rook
+checks the actual bundle at selection time.
+
+Import runs locally with the store available for writing. It records a personal
+copy in skill history without subscribing to updates or enabling the original
+plugin. Scripts are copied as resources and never run during import. Inspect
+them before use. Imported instructions may assume another agent's tools.
+
 ## What ships with Rook
 
 Skills come in the box under `skills/` in the source tree. The

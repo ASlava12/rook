@@ -2097,6 +2097,7 @@ streaming SSH transfers.
 
 ```sh
 rook skills ls                 # what applies here, and what loading each would cost
+rook skills import ./snapshot/skills --filter graph  # list local bundles before selecting one
 rook skills why deploy         # which version was chosen, and why the others were not
 rook skills new my-skill -d "…"
 rook skills capture my-skill -m "first version"

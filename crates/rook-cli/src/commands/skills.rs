@@ -1,5 +1,7 @@
 //! Skill catalog, installation and trust decisions.
 
+mod import;
+
 use crate::args::SkillCmd;
 use crate::{fmt, source::Source};
 use anyhow::Result;
@@ -154,6 +156,9 @@ pub(crate) fn cmd_skills(source: &Source, cmd: SkillCmd, workspace: &Path, json:
         | SkillCmd::Search { .. }
         | SkillCmd::History { .. }
         | SkillCmd::Diff { .. } => unreachable!("routed above"),
+        SkillCmd::Import { root, filter, select } => {
+            import::run(source, &root, filter.as_deref(), select.as_deref(), json)?;
+        }
         SkillCmd::Update => {
             let refreshed = source.update_skills()?;
             if json {

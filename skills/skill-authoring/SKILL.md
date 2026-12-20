@@ -51,6 +51,11 @@ requirement mismatches. The operator can inspect the saved `SKILL.md` for exact
 metadata; do not assume that CLI can read state from inside a contained shell.
 `find_skill` searches configured sources, not authored personal history.
 
+For a local snapshot with `manifest.json`, list matches with
+`rook skills import ROOT --filter TERM`. Review the selected folder and
+skipped file count. Use `--select BUCKET/PATH` only for an authorized install.
+Confirm the installed body and its resources with `rook skills show NAME`.
+
 When adapting a collection, inventory unique names and versions across user,
 plugin and removed copies. Check redistribution terms and missing resources.
 Map each external command to a verified Rook capability or document its optional

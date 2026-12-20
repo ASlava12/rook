@@ -1528,6 +1528,7 @@ CLI пропускает вопросы без редактора, включа�
 
 ```sh
 rook skills ls                 # что применимо здесь и во что обойдётся загрузка каждого
+rook skills import ./snapshot/skills --filter graph  # просмотр локального архива перед выбором навыка
 rook skills why deploy         # какая версия выбрана и почему не другие
 rook skills new my-skill -d "…"
 rook skills capture my-skill -m "первая версия"
