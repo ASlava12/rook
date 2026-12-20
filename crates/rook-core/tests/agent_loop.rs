@@ -14382,3 +14382,30 @@ async fn local_coder_requires_a_read_even_after_a_confident_verdict() {
     assert!(turn.reply.contains("VERDICT: fails"), "{}", turn.reply);
     assert_eq!(turn.steps, 1);
 }
+
+#[tokio::test]
+async fn local_coder_reading_a_fact_cannot_delete_it_or_write_the_workspace() {
+    let f = fixture();
+    let session = f.rook.start_session("read only question").unwrap();
+    let fact = rook_core::Fact::new("The project host is demo.internal", rook_core::Scope::Global);
+    let id = fact.id.clone();
+    f.rook.remember(fact, None).unwrap();
+    let mut provider = ScriptedProvider::new(vec![
+        call("recall", serde_json::json!({"query":"project host"})),
+        call("forget", serde_json::json!({"id":id})),
+        call("write_file", serde_json::json!({"path":"host.txt","content":"demo.internal"})),
+        reply("demo.internal"),
+        call("recall", serde_json::json!({"query":"host"})),
+        reply("The host matches the saved fact.\nVERDICT: holds"),
+    ]);
+    provider.route = "ollama/qwen2.5-coder:3b";
+    let seen = provider.share();
+    let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+    agent.allow_everything_not_denied();
+    agent.run("What is the project host? Answer with the host name.").await.unwrap();
+    assert!(!f.workspace.path().join("host.txt").exists());
+    assert!(f.rook.recall("host", 1024).unwrap().iter().any(|f| f.id == id));
+    let seen = seen.lock().unwrap();
+    assert!(seen[1].tools.is_empty());
+    assert!(seen.iter().all(|r| r.tools.iter().all(|t| !matches!(t.name.as_str(), "forget" | "write_file"))));
+}

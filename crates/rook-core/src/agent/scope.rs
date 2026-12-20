@@ -8,11 +8,52 @@ pub(super) enum Scope {
     Normal,
     Claim,
     Fact,
+    Lookup,
 }
 
 impl Scope {
     pub(super) fn detect(prompt: &str) -> Self {
         Self::classify(prompt, false)
+    }
+
+    // Restrict short factual questions on small local models. Keep mixed
+    // requests and open-ended work on the ordinary path.
+    pub(super) fn lookup(prompt: &str) -> bool {
+        let lower = prompt.trim().to_lowercase();
+        let Some((question, follow)) = lower.split_once('?') else {
+            return false;
+        };
+        let follow = follow.trim();
+        !lower.contains(['\n', ';'])
+            && !follow.contains('?')
+            && ["what ", "which ", "where ", "how is ", "какой ", "какая ", "где ", "как устроен "]
+                .iter()
+                .any(|p| question.starts_with(p))
+            && (follow.is_empty()
+                || ["answer with ", "reply with ", "ответь ", "укажи "].iter().any(|p| follow.starts_with(p))
+                || (follow.starts_with("load the skill ") && follow.ends_with("answer from it.")))
+            && !lower.split_whitespace().any(|word| {
+                matches!(
+                    word,
+                    "fix"
+                        | "edit"
+                        | "write"
+                        | "create"
+                        | "change"
+                        | "remove"
+                        | "delete"
+                        | "save"
+                        | "forget"
+                        | "update"
+                        | "run"
+                        | "исправь"
+                        | "сохрани"
+                        | "удали"
+                        | "запиши"
+                        | "измени"
+                        | "запусти"
+                )
+            })
     }
 
     fn classify(prompt: &str, prefix_only: bool) -> Self {
@@ -102,6 +143,20 @@ impl Scope {
     pub(super) fn allows(self, name: &str) -> bool {
         match self {
             Self::Normal => true,
+            Self::Lookup => matches!(
+                name,
+                super::RECALL
+                    | super::LOAD_SKILL
+                    | super::FIND_SKILL
+                    | "list_dir"
+                    | "search"
+                    | "read_file"
+                    | "read_pdf"
+                    | "project_graph"
+                    | "read_result"
+                    | "read_request"
+                    | super::capabilities::TOOL
+            ),
             Self::Claim => matches!(
                 name,
                 VERIFY
@@ -127,7 +182,7 @@ impl Scope {
         let field = match self {
             Self::Claim => "claim",
             Self::Fact => "text",
-            Self::Normal => return false,
+            Self::Normal | Self::Lookup => return false,
         };
         let Some(subject) = args.get(field).and_then(|v| v.as_str()) else {
             return false;

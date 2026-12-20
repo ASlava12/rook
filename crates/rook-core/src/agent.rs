@@ -1370,6 +1370,9 @@ impl<'a> AgentLoop<'a> {
         let task = original.as_ref().map_or(prompt, |request| request.task.as_str());
         if self.depth == 0 && !self.checking && !self.review_only {
             self.scope = scope::Scope::detect(task);
+            if self.scope == scope::Scope::Normal && self.small_local_coder() && scope::Scope::lookup(task) {
+                self.scope = scope::Scope::Lookup;
+            }
         }
         self.init_tool_cycles()?;
         let (mut messages, mut source_manifest) = self.request_messages(prompt)?;

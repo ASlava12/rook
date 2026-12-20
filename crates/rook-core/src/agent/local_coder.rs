@@ -7,6 +7,17 @@ impl AgentLoop<'_> {
         outcome: &super::TurnOutcome,
     ) -> (Vec<rook_llm::ToolSpec>, bool) {
         let mut specs = self.tool_specs();
+        // Keep the first synthesis after a direct lookup free of competing
+        // tool schemas. Further steps can still retrieve missing evidence.
+        if self.scope == super::scope::Scope::Lookup
+            && self.focus_allowed()
+            && outcome.steps == 2
+            && outcome.tools_called.len() == 1
+            && matches!(outcome.tools_called[0].as_str(), "read_file" | super::LOAD_SKILL | super::RECALL)
+            && prompt.split_once('?').is_some_and(|(_, tail)| !tail.trim().is_empty())
+        {
+            return (Vec::new(), true);
+        }
         if self.focus_allowed()
             && outcome.steps <= 2
             && !outcome.tools_called.iter().any(|t| t == super::capabilities::TOOL)
@@ -121,6 +132,8 @@ fn routing_names(prompt: &str, offered: impl Fn(&str) -> bool) -> Vec<&'static s
             .is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 8 && ext.chars().all(char::is_alphabetic))
     }) {
         &["read_file"]
+    } else if super::scope::Scope::lookup(prompt) && has(&["project", "проекта"]) {
+        &[super::RECALL]
     } else {
         return Vec::new();
     };
@@ -137,6 +150,9 @@ pub(super) fn routing_hint(prompt: &str, offered: impl Fn(&str) -> bool) -> Opti
             "First call read_file. Wait for its result. Copy the exact old text into edit_file. After a successful edit verify the new text."
         }
         ["read_file"] => "Read the named file and base your answer on the returned text.",
+        ["recall"] => {
+            "Search saved facts by the subject of the question. Answer from matching facts without changing them."
+        }
         ["load_skill"] => "After loading the skill, answer the question directly from its text.",
         ["write_skill"] => {
             "Call write_skill with name, description and body all filled in the same call. Use a short Markdown procedure for body."
