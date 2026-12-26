@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.24.4](docs/releases/0.24.4.md): fix for tool history on strict Chat Completions servers
+[Rook 0.24.5](docs/releases/0.24.5.md): periodic patch release
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
