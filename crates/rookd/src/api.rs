@@ -2347,6 +2347,92 @@ async fn blocking<T: Send + 'static>(
         .map_err(Fail::from)
 }
 
+async fn preset_request(
+    State(s): State<Shared>,
+    Json(request): Json<rook_core::presets::Request>,
+) -> ApiResult<serde_json::Value> {
+    Ok(Json(s.rook.read().await.preset_request(request)?))
+}
+
+async fn skill_resources(
+    State(s): State<Shared>,
+    Path(name): Path<String>,
+    Query(q): Query<WorkspaceQuery>,
+) -> ApiResult<rook_core::skill_resources::Catalog> {
+    let permit = SKILL_RESOURCE_OPS.clone().try_acquire_owned().map_err(|_| {
+        Fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ApiError::new("busy", "Skill resource reads are busy; retry after a read finishes."),
+        )
+    })?;
+    let engine = s.engine_for(q.workspace.as_deref()).await.map_err(CoreError::Other)?;
+    let rook = engine.read_owned().await;
+    let catalog = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        rook.skill_resources(&name)
+    })
+    .await
+    .map_err(|error| CoreError::Other(error.to_string()))??;
+    Ok(Json(catalog))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkillResource {
+    path: String,
+    #[serde(default)]
+    offset: usize,
+    identity: Option<String>,
+}
+async fn skill_resource(
+    State(s): State<Shared>,
+    Path(name): Path<String>,
+    Query(q): Query<WorkspaceQuery>,
+    Json(body): Json<SkillResource>,
+) -> ApiResult<rook_core::skill_resources::Page> {
+    let permit = SKILL_RESOURCE_OPS.clone().try_acquire_owned().map_err(|_| {
+        Fail(
+            StatusCode::TOO_MANY_REQUESTS,
+            ApiError::new("busy", "Skill resource reads are busy; retry after a read finishes."),
+        )
+    })?;
+    let engine = s.engine_for(q.workspace.as_deref()).await.map_err(CoreError::Other)?;
+    let rook = engine.read_owned().await;
+    let page = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let catalog = rook.skill_resources(&name)?;
+        rook.read_skill_resource(
+            &name,
+            body.identity.as_deref().unwrap_or(&catalog.identity),
+            &body.path,
+            body.offset,
+            8000,
+        )
+    })
+    .await
+    .map_err(|error| CoreError::Other(error.to_string()))??;
+    Ok(Json(page))
+}
+
+async fn mcp_app_request(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    Json(request): Json<rook_core::mcp_apps::Request>,
+) -> ApiResult<serde_json::Value> {
+    let owner = session_id(&id)?;
+    let (manager, workspace) = mcp_session(&s, &McpQuery { session: Some(id), workspace: None }).await?;
+    let engine = s.engine_for(Some(&workspace)).await.map_err(CoreError::Other)?;
+    let rook = engine.read_owned().await;
+    let policy = s
+        .live
+        .read()
+        .await
+        .get(&owner)
+        .map(|live| live.app_policy())
+        .unwrap_or_else(|| rook_core::agent::policy_for(&rook.config));
+    let vault = rook_core::Vault::load().unwrap_or_else(|_| rook_core::Vault::empty());
+    Ok(Json(rook.mcp_app_request(owner, &manager, &policy, &vault, request).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4669,90 +4755,4 @@ mod tests {
         assert!(f.state.engine_for(Some(dirs[3].path())).await.is_ok());
         drop((second, third));
     }
-}
-
-async fn preset_request(
-    State(s): State<Shared>,
-    Json(request): Json<rook_core::presets::Request>,
-) -> ApiResult<serde_json::Value> {
-    Ok(Json(s.rook.read().await.preset_request(request)?))
-}
-
-async fn skill_resources(
-    State(s): State<Shared>,
-    Path(name): Path<String>,
-    Query(q): Query<WorkspaceQuery>,
-) -> ApiResult<rook_core::skill_resources::Catalog> {
-    let permit = SKILL_RESOURCE_OPS.clone().try_acquire_owned().map_err(|_| {
-        Fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            ApiError::new("busy", "Skill resource reads are busy; retry after a read finishes."),
-        )
-    })?;
-    let engine = s.engine_for(q.workspace.as_deref()).await.map_err(CoreError::Other)?;
-    let rook = engine.read_owned().await;
-    let catalog = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        rook.skill_resources(&name)
-    })
-    .await
-    .map_err(|error| CoreError::Other(error.to_string()))??;
-    Ok(Json(catalog))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SkillResource {
-    path: String,
-    #[serde(default)]
-    offset: usize,
-    identity: Option<String>,
-}
-async fn skill_resource(
-    State(s): State<Shared>,
-    Path(name): Path<String>,
-    Query(q): Query<WorkspaceQuery>,
-    Json(body): Json<SkillResource>,
-) -> ApiResult<rook_core::skill_resources::Page> {
-    let permit = SKILL_RESOURCE_OPS.clone().try_acquire_owned().map_err(|_| {
-        Fail(
-            StatusCode::TOO_MANY_REQUESTS,
-            ApiError::new("busy", "Skill resource reads are busy; retry after a read finishes."),
-        )
-    })?;
-    let engine = s.engine_for(q.workspace.as_deref()).await.map_err(CoreError::Other)?;
-    let rook = engine.read_owned().await;
-    let page = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let catalog = rook.skill_resources(&name)?;
-        rook.read_skill_resource(
-            &name,
-            body.identity.as_deref().unwrap_or(&catalog.identity),
-            &body.path,
-            body.offset,
-            8000,
-        )
-    })
-    .await
-    .map_err(|error| CoreError::Other(error.to_string()))??;
-    Ok(Json(page))
-}
-
-async fn mcp_app_request(
-    State(s): State<Shared>,
-    Path(id): Path<String>,
-    Json(request): Json<rook_core::mcp_apps::Request>,
-) -> ApiResult<serde_json::Value> {
-    let owner = session_id(&id)?;
-    let (manager, workspace) = mcp_session(&s, &McpQuery { session: Some(id), workspace: None }).await?;
-    let engine = s.engine_for(Some(&workspace)).await.map_err(CoreError::Other)?;
-    let rook = engine.read_owned().await;
-    let policy = s
-        .live
-        .read()
-        .await
-        .get(&owner)
-        .map(|live| live.app_policy())
-        .unwrap_or_else(|| rook_core::agent::policy_for(&rook.config));
-    let vault = rook_core::Vault::load().unwrap_or_else(|_| rook_core::Vault::empty());
-    Ok(Json(rook.mcp_app_request(owner, &manager, &policy, &vault, request).await?))
 }
