@@ -806,7 +806,16 @@ impl<'a> From<&'a Message> for WireMessage<'a> {
                 .map(|c| WireToolCall {
                     id: &c.id,
                     r#type: "function",
-                    function: WireCallFunction { name: &c.name, arguments: c.arguments.to_string() },
+                    function: WireCallFunction {
+                        name: &c.name,
+                        // Older sessions can store null for absent arguments. Strict
+                        // Chat endpoints require an object in replayed history.
+                        arguments: if c.arguments.is_null() {
+                            "{}".to_owned()
+                        } else {
+                            c.arguments.to_string()
+                        },
+                    },
                 })
                 .collect(),
         }
@@ -980,5 +989,28 @@ struct WireCached {
 impl WireUsage {
     fn cached(&self) -> u32 {
         self.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod history_replay_tests {
+    use super::{Message, WireMessage};
+    use serde_json::json;
+
+    #[test]
+    fn null_arguments_become_empty_object_only_on_the_wire() {
+        let mut message = Message::assistant("");
+        for arguments in [json!(null), json!({"path":"x","option":null})] {
+            message.tool_calls.push(crate::ToolCall {
+                id: format!("call_{}", message.tool_calls.len()),
+                name: "sample".into(),
+                arguments,
+            });
+        }
+        let wire = serde_json::to_value(WireMessage::from(&message)).unwrap();
+        let calls = &wire["tool_calls"];
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
+        assert_eq!(calls[1]["function"]["arguments"], message.tool_calls[1].arguments.to_string());
+        assert!(message.tool_calls[0].arguments.is_null());
     }
 }
