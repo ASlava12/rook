@@ -41,11 +41,13 @@ enum Reason {
     RepeatedCall,
     ArgumentChurn,
     UnknownTool,
+    Alternating,
 }
 
 impl Reason {
     fn name(self) -> &'static str {
         match self {
+            Self::Alternating => "alternating_tools",
             Self::RepeatedCall => "repeated_call",
             Self::ArgumentChurn => "argument_churn",
             Self::UnknownTool => "unknown_tool_repeat",
@@ -125,6 +127,20 @@ impl Guard {
             .count()
     }
 
+    // Compare each side independently. Different arguments can keep
+    // rediscovering the same two answers. A new observation breaks the run.
+    fn alternating(&self) -> usize {
+        let mut tail = self.history.iter().rev();
+        let (Some(a), Some(b)) = (tail.next(), tail.next()) else { return 0 };
+        if a.family == b.family {
+            return 0;
+        }
+        2 + tail
+            .zip([a, b].into_iter().cycle())
+            .take_while(|(x, y)| x.family == y.family && x.result == y.result)
+            .count()
+    }
+
     fn observe(&mut self, seen: Seen, limit: usize, unknown: bool) {
         if self.history.len() >= limit {
             self.history.pop_front();
@@ -133,6 +149,10 @@ impl Guard {
             self.history.iter().filter(|old| old.family == seen.family && old.result == seen.result).count()
                 + 1;
         self.history.push_back(seen);
+        let alternating = self.alternating();
+        if alternating >= STOP {
+            self.stopped = Some(Reason::Alternating);
+        }
         if churn >= WARN {
             self.warned = true;
         }
@@ -534,6 +554,8 @@ impl AgentLoop<'_> {
         let guard = held.as_ref()?;
         if let Some(reason) = guard.stopped {
             Some((reason.name(), true))
+        } else if guard.alternating() >= WARN {
+            Some(("alternating_tools", false))
         } else if guard.warned {
             Some(("argument_churn", false))
         } else {
@@ -585,6 +607,21 @@ mod tests {
             family: [family; 32],
             result: [result; 32],
         }
+    }
+
+    #[test]
+    fn alternating_results_require_a_contiguous_run() {
+        let mut guard = Guard::default();
+        for n in 0..20 {
+            guard.observe(seen(n, n % 2, n % 2), 30, false);
+        }
+        assert_eq!(guard.stopped.unwrap().name(), "alternating_tools");
+        guard.reset();
+        for n in 0..20 {
+            guard.observe(seen(n, n % 2, if n == 11 { 9 } else { n % 2 }), 30, false);
+        }
+        assert!(guard.stopped.is_none());
+        assert_eq!(guard.alternating(), 8);
     }
 
     #[test]

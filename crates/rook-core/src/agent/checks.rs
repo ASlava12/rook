@@ -195,12 +195,82 @@ reasoning.";
 const FILES_NAMED_TO_CHECKER: usize = 10;
 pub(super) const EVIDENCE_LABEL: &str = "rook:checker-evidence:v1";
 
+fn failure_kind(report: &str) -> Option<&'static str> {
+    let mut failure_index: Option<usize> = None;
+    let mut kind: Option<&'static str> = None;
+    let mut verdict_index: Option<usize> = None;
+
+    for (index, raw) in report.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with("FAILURE:") {
+            if failure_index.is_some() {
+                // Ambiguous: more than one failure marker. Fail closed.
+                return None;
+            }
+            let parsed = match line {
+                "FAILURE: format" => "format",
+                "FAILURE: evidence" => "evidence",
+                "FAILURE: action" => "action",
+                // Unknown or malformed payload. Fail closed.
+                _ => return None,
+            };
+            failure_index = Some(index);
+            kind = Some(parsed);
+        } else if line.starts_with("VERDICT:") {
+            if verdict_index.is_some() || line != "VERDICT: fails" {
+                // Ambiguous verdict, or a verdict that is not a failure.
+                return None;
+            }
+            verdict_index = Some(index);
+        }
+    }
+
+    match (failure_index, kind, verdict_index) {
+        (Some(f), Some(k), Some(v)) if f < v => Some(k),
+        _ => None,
+    }
+}
+
+pub(super) fn correction(report: &str) -> &'static str {
+    match failure_kind(report) {
+        Some("format") => {
+            "Only revise the form of your previous answer. Preserve verified facts. Return precisely the requested format without tools or new work."
+        }
+        Some("evidence") => {
+            "Resolve the specific uncertainty using the recorded result or a targeted read. Do not repeat completed actions."
+        }
+        Some("action") => {
+            "Check the current state and complete only the missing work within the original request."
+        }
+        _ => "Address any supported discrepancy or explain why the check is mistaken.",
+    }
+}
+
+#[test]
+fn feedback_requires_one_unambiguous_marker_before_the_verdict() {
+    for kind in ["format", "evidence", "action"] {
+        assert_eq!(failure_kind(&format!("checked\nFAILURE: {kind}\nVERDICT: fails")), Some(kind));
+    }
+    for bad in [
+        "VERDICT: fails",
+        "FAILURE: format\nVERDICT: holds",
+        "FAILURE: format\nFAILURE: action\nVERDICT: fails",
+        "VERDICT: fails\nFAILURE: format",
+    ] {
+        assert_eq!(failure_kind(bad), None);
+    }
+}
+
 pub(super) struct GoalRejection {
     pub(super) draft: Option<rook_store::ObjectId>,
     pub(super) report: String,
 }
 
 impl GoalRejection {
+    pub(super) fn format_only(&self) -> bool {
+        failure_kind(&self.report) == Some("format")
+    }
+
     pub(super) fn needs_revision(&self, reply: &str) -> bool {
         let reply = reply.trim();
         reply.is_empty()
@@ -769,7 +839,12 @@ impl<'a> AgentLoop<'a> {
              Apply the latest user clarification when present. These records describe what the \
              checked agent was asked to do. Evaluate that work without repeating the requested action.\n\n\
              {criteria}\n\nHere is the proposed reply you are judging.\n{proposed}\n\n\
-             Compare the proposed reply directly with the evidence you check. Some tasks are \
+             Compare the proposed reply directly with the evidence you check. \
+             Prefer a recorded tool result or a direct read over memory. A recall miss cannot refute a reading. \
+             For delegation distinguish each child's outcome, and check changes in the requested workspace. \
+             Before a failing verdict add exactly one separate line: FAILURE: format if the facts and work \
+             are verified but the presentation is wrong, FAILURE: evidence for a specific missing observation, \
+             or FAILURE: action for unfinished work. Name the relevant event or missing action in your explanation. Some tasks are \
              answered rather than built. For a request to explain a procedure, verify the explanation. \
              A wrong or missing answer fails even if you can work \
              out the right answer yourself. Correctly finding that a claim is false can satisfy \

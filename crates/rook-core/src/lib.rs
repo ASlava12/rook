@@ -33,6 +33,7 @@ mod completion;
 pub mod composite_recipes;
 pub mod config;
 pub mod context;
+mod continuity;
 pub mod conversation_export;
 mod correlation;
 pub mod delegated_results;

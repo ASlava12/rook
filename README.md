@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.24.6](docs/releases/0.24.6.md): periodic patch release
+[Rook 0.25.0](docs/releases/0.25.0.md) improves goal review, long tasks and context diagnostics.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 

@@ -1761,6 +1761,10 @@ impl<'a> AgentLoop<'a> {
                     "model request is missing its system prompt or user context".into(),
                 ));
             }
+            let format_revision = open_goal_check.as_ref().is_some_and(checks::GoalRejection::format_only);
+            if format_revision {
+                advertised.clear();
+            }
             if native_tools {
                 request.tools = std::mem::take(&mut advertised);
             }
@@ -1997,6 +2001,15 @@ impl<'a> AgentLoop<'a> {
                 response.message.reasoning.clear();
             }
 
+            // A format-only retry must never replay a side effect, even if a
+            // provider emits a call that was not offered.
+            if format_revision && !response.message.tool_calls.is_empty() {
+                outcome.stopped = "goal_unresolved".into();
+                if let Some(rejection) = open_goal_check {
+                    rejection.explain(&mut outcome);
+                }
+                return Ok((outcome, true));
+            }
             // Unsigned calls with a duplicate ID are executed once. Use that
             // same batch for persistence and execution. Provider-owned state
             // requires the original envelope, which record() validates.
@@ -2400,7 +2413,7 @@ impl<'a> AgentLoop<'a> {
                         && self.managed_work.is_none()
                         && self.depth == 0
                         && !self.checking
-                        && !checked_goal
+                        && (!checked_goal || format_revision)
                         // A continuation can report earlier work without a new
                         // tool call. An excerpt can also hide earlier results.
                         && (did_something || original.as_ref().is_some_and(|request| {
@@ -2441,6 +2454,11 @@ impl<'a> AgentLoop<'a> {
                             messages.pop();
                         }
                         self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
+                        if format_revision && verdict != Some("holds") {
+                            outcome.stopped = "goal_unresolved".into();
+                            checks::GoalRejection { draft: None, report }.explain(&mut outcome);
+                            return Ok((outcome, true));
+                        }
                         match verdict {
                             Some("fails") => {
                                 // "Put it right" was the whole of this, and it
@@ -2459,10 +2477,10 @@ impl<'a> AgentLoop<'a> {
                                 let told = format!(
                                     "Checked against the goal before finishing, and the check \
                                      fails:\n\n{}\n\nContinue the user's task and give your own \
-                                     answer. Address any supported discrepancy or explain why the \
-                                     check is mistaken. For a requested finding, preserve the \
+                                     answer. {} For a requested finding, preserve the \
                                      subject you were asked to check.",
-                                    crate::sources::data("checker_report", "goal verification", &report)
+                                    crate::sources::data("checker_report", "goal verification", &report),
+                                    checks::correction(&report)
                                 );
                                 open_goal_check = Some(checks::GoalRejection {
                                     draft: Some(rook_store::ObjectId::of(
@@ -2765,6 +2783,8 @@ impl<'a> AgentLoop<'a> {
                     "tool-cycle guard: {reason}; no verified progress. {} The task is not marked complete.",
                     if stop {
                         "The turn was stopped; a new instruction or verified file change can reset this guard."
+                    } else if reason == "alternating_tools" {
+                        "Two tools keep alternating with unchanged results. Stop this pair and use the recorded evidence or try a different method."
                     } else {
                         "Repeated results despite changing arguments; use the evidence already obtained."
                     }

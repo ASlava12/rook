@@ -150,6 +150,14 @@ fn describe(usage: &ContextUsage) -> String {
     if usage.needs_compaction {
         let _ = writeln!(text, "Next turn will compact this context.");
     }
+    if let Some([before, after, folded]) = usage.span_tokens {
+        let saving =
+            if before > after { format!("~{} saved", before - after) } else { "no estimated saving".into() };
+        let _ = writeln!(
+            text,
+            "Last compacted span: ~{before} → ~{after} tokens ({saving}, {folded} duplicate reads folded)"
+        );
+    }
     let _ = writeln!(text, "Logged over session: ~{} tokens", usage.logged_tokens);
     if usage.replay_from > 0 {
         let _ = writeln!(text, "Live replay starts at event #{} after the last summary", usage.replay_from);
@@ -429,7 +437,7 @@ mod tests {
         assert!(!pane.text.contains("Window 8192"));
         let current = body.replace("8192", "4096").replace(
             "\"compactions\":0,\"replay_from\":0",
-            "\"compactions\":2,\"replay_from\":7,\"compaction_event\":21",
+            "\"compactions\":2,\"replay_from\":7,\"compaction_event\":21,\"span_tokens\":[900,250,2]",
         );
         let request = serve("200 OK", &current);
         assert!(request.contains(&rook_store::format_session_id(43)));
@@ -441,6 +449,7 @@ mod tests {
         }
         assert!(pane.text.contains("Window 4096"));
         assert!(pane.text.contains("saved summary at event #21"));
+        assert!(pane.text.contains("~650 saved"));
         assert_eq!(pane.summary(2, Some(43)), Some(21));
         assert_eq!(pane.summary(1, Some(42)), None);
         assert!(listener.accept().is_err());

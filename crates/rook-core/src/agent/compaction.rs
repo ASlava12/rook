@@ -38,6 +38,44 @@ worth more than prose.";
 /// number that fixes it is in the config rather than in the model.
 pub(super) const TOO_MUCH_COMPACTION: u32 = 3;
 
+// Fold only complete, adjacent read pairs in the summary input. The
+// underlying journal, provider replay and checker evidence stay untouched.
+fn fold_reads(entries: &mut [crate::TranscriptEntry]) -> usize {
+    let mut folded = 0;
+    let mut seen = std::collections::BTreeMap::new();
+    for i in (1..entries.len()).rev() {
+        let (prefix, tail) = entries.split_at_mut(i);
+        let call = &prefix[i - 1];
+        let result = &mut tail[0];
+        if call.kind != "tool-call"
+            || call.label != "read_file"
+            || result.kind != "tool-result"
+            || call.label != result.label
+            || result.truncated
+            || call.truncated
+            || result.body.len() < 512
+            || result.tool_measurement.is_some_and(|t| t.failed)
+        {
+            continue;
+        }
+        let key = (
+            rook_store::ObjectId::of(call.body.as_bytes()),
+            rook_store::ObjectId::of(result.body.as_bytes()),
+        );
+        if let Some(seq) = seen.get(&key) {
+            result.body = format!(
+                "Identical read at result #{seq}. Original result #{} remains in the journal.",
+                result.seq
+            );
+            result.truncated = true;
+            folded += 1;
+        } else {
+            seen.insert(key, result.seq);
+        }
+    }
+    folded
+}
+
 /// Flatten a span of the transcript for summarising, keeping the most recent
 /// part when it will not all fit — a summarisation request that overflows is
 /// how compaction fails exactly when it is needed most.
@@ -440,6 +478,9 @@ impl<'a> AgentLoop<'a> {
                 .redact_bounded(&entry.body, 16_000)
                 .unwrap_or_else(|| "[source omitted: redaction exceeds summary input admission]".into());
         }
+        let mut continuity = previous_record.as_ref().map(crate::continuity::Index::load).unwrap_or_default();
+        continuity.update(&entries[..split], &self.vault);
+        let folded_reads = fold_reads(&mut entries[..split]);
         let span = &entries[..split];
         let through_seq = span.last().map(|e| e.seq).unwrap_or(from_seq.saturating_sub(1));
 
@@ -521,7 +562,21 @@ impl<'a> AgentLoop<'a> {
             }
         }
 
+        let before = span.iter().map(cost).sum::<usize>()
+            + previous.map(estimate_tokens).unwrap_or(0)
+            + previous_record
+                .as_ref()
+                .map(|r| {
+                    estimate_tokens(&crate::continuity::Index::load(r).render())
+                        + estimate_tokens(
+                            &crate::compaction_files::Files::from_record(r, file_budget).render(),
+                        )
+                })
+                .unwrap_or(0);
+        let after = estimate_tokens(&format!("{summary}{recorded_files}{}", continuity.render()));
         Ok(Some(Compacted {
+            continuity,
+            span_tokens: [before, after, folded_reads],
             through_seq,
             dropped_events: span.len(),
             compaction_id: rook_store::format_session_id(id),
@@ -727,6 +782,8 @@ impl<'a> AgentLoop<'a> {
 
 #[derive(serde::Serialize)]
 struct Compacted {
+    continuity: crate::continuity::Index,
+    span_tokens: [usize; 3],
     through_seq: u64,
     dropped_events: usize,
     summary: String,
@@ -839,6 +896,27 @@ mod summary_budget_tests {
         }
         let rendered = super::render_span(&[entry(0, "user", "\u{1}".repeat(30000))], 512);
         assert!(crate::context::estimate_tokens(&rendered) <= 512);
+    }
+
+    #[test]
+    fn compaction_folds_only_identical_complete_reads() {
+        let mut entries = Vec::new();
+        for (i, body) in ["a", "b", "a", "a"].into_iter().enumerate() {
+            for (j, kind) in ["tool-call", "tool-result"].into_iter().enumerate() {
+                entries.push(
+                    serde_json::from_value(serde_json::json!({
+                        "seq":2*i+j,"ts":0,"kind":kind,"label":"read_file","object":"","bytes":0,
+                        "stored_bytes":0,"tokens_in":0,"tokens_out":0,
+                        "body":if j==0{"same path".to_owned()}else{body.repeat(800)},"truncated":i==3
+                    }))
+                    .unwrap(),
+                );
+            }
+        }
+        assert_eq!(super::fold_reads(&mut entries), 1);
+        assert!(entries[1].body.contains("#5"));
+        assert_eq!(entries[3].body, "b".repeat(800));
+        assert_eq!(entries[5].body, "a".repeat(800));
     }
 
     #[test]

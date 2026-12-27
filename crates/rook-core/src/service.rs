@@ -1115,7 +1115,7 @@ impl Rook {
             record,
             crate::compaction_files::Files::budget(self.config.agent.max_compaction_summary_bytes),
         );
-        Some(format!("{summary}{}", files.render()))
+        Some(format!("{summary}{}{}", files.render(), crate::continuity::Index::load(record).render()))
     }
 
     pub(crate) fn last_compaction_record(
@@ -1252,7 +1252,10 @@ impl Rook {
     /// for asking how the same session would sit in a different model.
     pub fn context_usage(&self, session: u128, window: Option<usize>) -> Result<ContextUsage> {
         // Bind the token estimate and the history link to the same checkpoint.
-        let (replay_from, summary, compaction_event) = self.compaction_snapshot(session)?;
+        let (replay_from, record, compaction_event) = self.last_compaction_record(session)?;
+        let summary = record.as_ref().and_then(|r| self.render_compaction(r));
+        let span_tokens =
+            record.as_ref().and_then(|r| serde_json::from_value(r.get("span_tokens")?.clone()).ok());
         let replay = crate::agent::history::replay_from(self, session, (replay_from, summary))?;
         let mut policy_name = self
             .store
@@ -1349,6 +1352,7 @@ impl Rook {
             compactions,
             replay_from,
             compaction_event,
+            span_tokens,
             by_kind: by_kind.into_iter().collect(),
             last_request,
             last_response,
@@ -2476,6 +2480,9 @@ pub struct ContextUsage {
     /// The checkpoint itself may have been appended well after the span it summarizes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_event: Option<u64>,
+    /// Estimated tokens in replaced history, replacement and duplicate reads folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_tokens: Option<[usize; 3]>,
     pub by_kind: Vec<(String, KindUsage)>,
     /// Catalog offered on the last recorded request attempt, if this Rook
     /// version saw one. It says nothing about the current filesystem or tools.

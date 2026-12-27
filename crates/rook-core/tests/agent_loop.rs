@@ -9673,6 +9673,40 @@ async fn a_call_after_the_thinking_boundary_can_repair_a_failed_goal_check() {
 }
 
 #[tokio::test]
+async fn format_only_goal_repair_preserves_the_result_and_cannot_repeat_an_action() {
+    for unsafe_call in [false, true] {
+        let f = fixture();
+        let session = f.rook.start_session("format repair").unwrap();
+        std::fs::write(f.workspace.path().join("port.txt"), "7331").unwrap();
+        let read = call("read_file", serde_json::json!({"path":"port.txt"}));
+        let repair = if unsafe_call {
+            call("write_file", serde_json::json!({"path":"bad.txt","content":"unexpected"}))
+        } else {
+            reply("7331")
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            read.clone(),
+            reply("The port number is 7331."),
+            read.clone(),
+            reply("Correct number but excess text.\nFAILURE: format\nVERDICT: fails"),
+            repair,
+            read,
+            reply("Only the number.\nVERDICT: holds"),
+        ]));
+        let mut agent = AgentLoop::new(&f.rook, provider, session);
+        agent.allow_everything_not_denied();
+        let out = agent.run("Read port.txt and return just the number.").await.unwrap();
+        assert!(!f.workspace.path().join("bad.txt").exists());
+        if unsafe_call {
+            assert_eq!(out.stopped, "goal_unresolved");
+        } else {
+            assert_eq!(out.reply, "7331");
+            assert_eq!(out.stopped, "end_turn");
+        }
+    }
+}
+
+#[tokio::test]
 async fn unfinished_revisions_leave_the_failed_goal_check_open() {
     let cut = Response { stop_reason: StopReason::MaxTokens, ..reply("The port is") };
     for (revision, stopped) in [

@@ -199,3 +199,24 @@ Pi's `prepareCompaction` at pinned revision
 preparations without messages to summarize. The Rook guard is independent and
 retains its existing failed-attempt observations; it adds no new public event
 type or context-window policy.
+
+## Continuity and estimates since 0.25.0
+
+New checkpoints carry the first and most recent eligible user messages in the
+compacted history and up to four recent delegate or subagents results. They
+are quoted historical data. Later instructions supersede earlier ones. Long
+messages remain references to the original event. A successful dispatch
+does not prove a child's claims. Missing evidence still requires a source check.
+
+Only the input to summarization folds identical complete read_file pairs.
+Different arguments, different contents, failed measurements and interrupted
+pairs remain separate. The journal and the checker's source remain available.
+The TUI context pane compares the estimated size of the replaced span with its
+replacement including the saved indexes. This is not a provider billing counter.
+Older checkpoints omit the comparison.
+
+A goal checker can distinguish a format-only failure from missing evidence
+and incomplete action. A format-only repair gets no tools and the revised
+answer must pass a fresh check. An uninterrupted alternating pair of tool
+families with unchanged respective results warns after ten observations and
+stops after twenty. Live polls remain exempt.
