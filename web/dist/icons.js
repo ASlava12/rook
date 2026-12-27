@@ -1,6 +1,7 @@
 import { el } from './lib.js';
 
 const paths = {
+  mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3 M9 22h6',
   modules:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M17.5 14v7M14 17.5h7',
   terminal:'M3 5h18v14H3Z M6 9l3 3-3 3m6 0h5',
   pen:'M3 21l5-1L21 7l-4-4L4 16z M14 6l4 4',

@@ -16,6 +16,8 @@ const cli=join(resolve(bin),'rook.exe');
 const version=execFileSync(cli,['--version'],{encoding:'utf8',windowsHide:true}).trim().split(/\s+/).at(-1);
 if(!/^\d+\.\d+\.\d+$/.test(version)) throw Error('Unknown Rook version');
 await access(join(bin,'rookd.exe'));
+for(const file of ['whisper-cli.exe','ggml-base.bin','whisper.dll','ggml.dll','ggml-base.dll'])
+  await access(join(here,'whisper',file)).catch(()=>{throw Error('Run npm --prefix desktop run setup:voice before packaging');});
 await mkdir(dest);
 async function copy(from,to) {
   await cp(from,to,{recursive:true,force:false,errorOnExist:true});
@@ -30,7 +32,8 @@ await writeFile(join(app,'package.json'),JSON.stringify({
 },null,2));
 for(const file of ['web/dist','web/serve.mjs','LICENSE-MIT','LICENSE-APACHE'])
   await copy(join(root,file),join(app,file));
-for(const file of ['main.cjs','bridge.cjs','pty.cjs','terminal.html','terminal.js','spaces.cjs','memory.mjs','worker.cjs','devices.html','devices-preload.cjs','devices.js','devices.cjs','peer-actions.js'])
+await copy(join(here,'whisper'),join(bundle,'whisper'));
+for(const file of ['whisper.cjs','dictation.cjs','recorder.html','recorder.js','pcm.js','recorder-preload.cjs','main.cjs','bridge.cjs','pty.cjs','terminal.html','terminal.js','spaces.cjs','memory.mjs','worker.cjs','devices.html','devices-preload.cjs','devices.js','devices.cjs','peer-actions.js'])
   await copy(join(here,file),join(app,'desktop',file));
 for(const file of ['example-local.json','example-module.json','spaces.example.json','README.md','licenses','Rook Phone.html'])
   await copy(join(here,file),join(dest,file));

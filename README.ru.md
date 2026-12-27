@@ -1,8 +1,6 @@
 # Rook
 
-[Rook Desktop preview](desktop/README.md) добавляет терминал Rterm, модули, подключение устройств и пространства памяти проектов.
-
-[Rook 0.25.0](docs/releases/0.25.0.md) лучше сохраняет цель длинной задачи и показывает эффект сжатия истории.
+[Rook 0.26.0](docs/releases/0.26.0.md) включает [Rook Desktop для Windows](desktop/README.md) с локальной диктовкой Whisper Base, терминалом Rterm, модулями, подключением устройств и пространствами памяти проектов.
 
 [Доменные правила сети с изоляцией ОС](docs/domain-network-policy.md).
 

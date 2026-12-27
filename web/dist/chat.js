@@ -1236,6 +1236,23 @@ export async function renderChat() {
   } }, input,naming,historicalAttachments,pendingFiles,
   el('div',{class:'composer-toolbar'},
     el('button',{type:'button',class:'icon-button','aria-label':'Attach images or text files',title:'Attach images or text files',onclick:()=>attachmentsInput.click()},icon('paperclip')),
+    ...(window.rookDesktop?.dictate ? [el('button',{id:'dictate',type:'button',class:'icon-button',
+      'aria-label':'Диктовка',title:'Диктовка · Whisper Base',onclick:async event=>{
+        const button=event.currentTarget;
+        const session=state.chat.session, workspace=state.chat.workspace;
+        button.disabled=true;
+        try{
+          const text=await window.rookDesktop.dictate();
+          if(!text || !input.isConnected || session!==state.chat.session || workspace!==state.chat.workspace)return;
+          const at=input.selectionEnd;
+          const before=at && !/\s/.test(input.value[at-1])?' ':'';
+          const after=at<input.value.length && !/^[\s.,!?;:]/.test(input.value.slice(at))?' ':'';
+          input.setRangeText(before+text+after,at,at,'end');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          input.focus();
+        }catch(error){say('stat',error.message);}
+        finally{button.disabled=false;}
+      }},icon('mic'))] : []),
     el('details',{class:'composer-more'},el('summary',{},'Options'),el('div',{class:'composer-options'},outputSettings,presets)),
     el('span',{class:'toolbar-spacer'}),followupButton,stopButton,sendButton),
   el('div',{class:'composer-recovery'},retryButton,discardButton,retryStopButton,discardStopButton));

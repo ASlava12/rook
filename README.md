@@ -1,8 +1,6 @@
 # Rook
 
-[Rook Desktop preview](desktop/README.md) adds a local Rterm terminal, modules, paired devices and project memory spaces.
-
-[Rook 0.25.0](docs/releases/0.25.0.md) improves goal review, long tasks and context diagnostics.
+[Rook 0.26.0](docs/releases/0.26.0.md) introduces [Rook Desktop for Windows](desktop/README.md) with local Whisper Base dictation, Rterm, modules, paired devices and project memory spaces.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 

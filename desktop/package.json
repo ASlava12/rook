@@ -12,6 +12,7 @@
     "start": "electron .",
     "test": "electron smoke.cjs",
     "build:terminal": "cargo build --manifest-path rterm/Cargo.toml --release --locked",
+    "setup:voice": "node setup-voice.mjs",
     "phone": "node phone.mjs"
   },
   "devDependencies": {

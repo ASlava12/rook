@@ -42,6 +42,7 @@ async function start({show=true,connect=true}={}) {
   const chat = win.webContents;
   chat.on('console-message',details=>{ if(!show && details.level==='error') console.error(details.message); });
   lock(chat);
+  require('./dictation.cjs')(win,url,show);
   const devices=require('./devices.cjs')(daemon,cli,show);
   ipcMain.on('show-devices',event=>{
     if (mainFrame(event,chat) && new URL(chat.getURL()).origin===url)devices();
@@ -134,7 +135,7 @@ if (require.main === module) app.whenReady().then(async()=>{
   if (!process.argv.includes('--smoke')) return start();
   const win=await start({show:false});
   for(let i=0;i<100;i++){
-    const ready=await win.webContents.executeJavaScript("!!document.querySelector('#devices-open') && !!document.querySelector('#chat-input')");
+    const ready=await win.webContents.executeJavaScript("!!document.querySelector('#devices-open') && !!document.querySelector('#chat-input') && !!document.querySelector('#dictate')");
     if(ready)return app.exit(0);
     await new Promise(resolve=>setTimeout(resolve,100));
   }
