@@ -1094,3 +1094,52 @@ async fn a_provider_using_the_default_stream_keeps_its_signed_reasoning() {
     assert_eq!(response.message.reasoning[0]["signature"], "opaque");
     assert_eq!(response.message.tool_calls[0].id, "original");
 }
+
+#[tokio::test]
+async fn broken_echo_needs_an_explicit_native_stop_and_a_complete_batch() {
+    let first = concat!(
+        r#"data: {"choices":[{"delta":{"content":"[think"}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"delta":{"content":"ing]\nprivate\n{\"tool\":\"write_file\"}","tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a.txt\"}"}}]}}]}"#,
+        "\n\n",
+    );
+    let finish = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":39622,\"completion_tokens\":660}}\n\n";
+    let broken = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\"}}]}}]}\n\n";
+    for (extra, ending, accepted) in [
+        ("", finish, true),
+        (broken, finish, false),
+        ("", "", false),
+        ("", "data: [DONE]\n\n", false),
+        ("", "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n", false),
+    ] {
+        let url = serve(vec![first, extra, ending], Duration::ZERO, false).await;
+        let mut stream = provider(url, Duration::from_secs(5)).stream(request()).await.unwrap();
+        let mut calls = 0;
+        let mut done = false;
+        let mut failed = false;
+        while let Some(delta) = stream.next().await {
+            match delta {
+                Ok(Delta::ToolCall(call)) => {
+                    calls += 1;
+                    assert_eq!(call.name, "read_file");
+                    assert_eq!(call.arguments["path"], "a.txt");
+                }
+                Ok(Delta::Done { stop_reason, usage, .. }) => {
+                    assert_eq!(stop_reason, StopReason::ToolUse);
+                    assert_eq!((usage.input_tokens, usage.output_tokens), (39622, 660));
+                    done = true;
+                }
+                Ok(Delta::Text(_) | Delta::Reasoning(_)) => panic!("private content escaped"),
+                Err(error) => {
+                    assert!(error.to_string().contains("unterminated"));
+                    assert!(!error.to_string().contains("private"));
+                    failed = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((calls, done, failed), (usize::from(accepted), accepted, !accepted));
+    }
+}

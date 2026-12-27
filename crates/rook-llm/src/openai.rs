@@ -24,6 +24,23 @@ const MAX_FRAME_BYTES: usize = 8 << 20;
 
 const UNCLOSED: &str = "unterminated [thinking] block in model content";
 
+/// A malformed leading replay block can only be discarded when the wire
+/// explicitly finished a separate native call batch. Never infer this from
+/// [DONE], an ordinary stop promoted by with_tool_calls, or inline text.
+fn visible_or_native(result: Result<String>, stop: Option<StopReason>, calls: &[ToolCall]) -> Result<String> {
+    match result {
+        Err(LlmError::Decode(message))
+            if message == UNCLOSED
+                && stop == Some(StopReason::ToolUse)
+                && !calls.is_empty()
+                && calls.iter().all(|c| !c.name.trim().is_empty() && c.arguments.is_object()) =>
+        {
+            Ok(String::new())
+        }
+        other => other,
+    }
+}
+
 /// Only a clean stop before any answer or native call can qualify.
 /// The turn owner decides whether it can pay for another generation.
 pub fn unfinished_answer(error: &LlmError) -> Option<&Usage> {
@@ -219,7 +236,8 @@ impl Provider for OpenAiCompatible {
             .ok_or_else(|| LlmError::Decode("provider returned no choices".into()))?;
 
         let completion_confirmed = choice.finish_reason.is_some();
-        let stop_reason = choice.finish_reason.as_deref().map_or(StopReason::Other, finish_reason);
+        let wire_stop = choice.finish_reason.as_deref().map(finish_reason);
+        let stop_reason = wire_stop.unwrap_or(StopReason::Other);
         let tool_calls: Vec<ToolCall> = choice
             .message
             .tool_calls
@@ -258,7 +276,7 @@ impl Provider for OpenAiCompatible {
                         if stop_reason == StopReason::MaxTokens && crate::meter::active() {
                             visible.unwrap_or_default()
                         } else {
-                            visible?
+                            visible_or_native(visible, wire_stop, &tool_calls)?
                         }
                     },
                     tool_calls,
@@ -487,8 +505,17 @@ impl Provider for OpenAiCompatible {
                     chat_stream_done(event, &data)
                 });
             }
-            let tail = visible.finish().map_err(|error| {
-                if stop == Some(StopReason::EndTurn) && tools.is_empty() && usage_reported {
+            let completion_confirmed = completion_confirmed || stop.is_some();
+            let has_tools = !tools.is_empty();
+            let stop_reason = stop.unwrap_or(StopReason::EndTurn)
+                .with_tool_calls(completion_confirmed && has_tools);
+            let calls = if completion_confirmed && stop_reason.allows_tool_calls() {
+                tools.drain()?
+            } else {
+                Vec::new()
+            };
+            let tail = visible_or_native(visible.finish(), stop, &calls).map_err(|error| {
+                if stop == Some(StopReason::EndTurn) && !has_tools && usage_reported {
                     LlmError::IncompleteResponse {
                         provider: "chat completions",
                         reason: UNCLOSED,
@@ -506,7 +533,7 @@ impl Provider for OpenAiCompatible {
                     };
                     match error {
                         LlmError::Decode(message) => LlmError::Decode(format!(
-                            "{message} (stop={reason}, tool_calls={}, {counters})", !tools.is_empty()
+                            "{message} (stop={reason}, tool_calls={has_tools}, {counters})"
                         )),
                         other => other,
                     }
@@ -515,13 +542,8 @@ impl Provider for OpenAiCompatible {
             if !tail.is_empty() {
                 yield Delta::Text(tail);
             }
-            let completion_confirmed = completion_confirmed || stop.is_some();
-            let stop_reason = stop.unwrap_or(StopReason::EndTurn)
-                .with_tool_calls(completion_confirmed && !tools.is_empty());
-            if completion_confirmed && stop_reason.allows_tool_calls() {
-                for call in tools.drain()? {
-                    yield Delta::ToolCall(call);
-                }
+            for call in calls {
+                yield Delta::ToolCall(call);
             }
             yield Delta::ResponseMetadata { usage_reported, completion_confirmed };
             yield Delta::Done {

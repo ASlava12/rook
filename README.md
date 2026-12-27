@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.26.0](docs/releases/0.26.0.md) introduces [Rook Desktop for Windows](desktop/README.md) with local Whisper Base dictation, Rterm, modules, paired devices and project memory spaces.
+[Rook 0.26.1](docs/releases/0.26.1.md) keeps explicitly confirmed tool calls when a compatible model leaves a leading `[thinking]` block open.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 

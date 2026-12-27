@@ -15,6 +15,7 @@ enum Mode {
     BrokenTwice,
     BrokenLength,
     BrokenWithTool,
+    NativeWithBrokenEcho,
     BrokenBudget,
     BrokenUnknownUsage,
     UnconfirmedTool,
@@ -99,6 +100,7 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                         | Mode::BrokenLargeUsage
                         | Mode::BrokenLength
                         | Mode::BrokenWithTool
+                        | Mode::NativeWithBrokenEcho
                         | Mode::BrokenBudget
                         | Mode::BrokenUnknownUsage
                 ))
@@ -115,6 +117,10 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                 }
                 if matches!(mode, Mode::BrokenWithTool) {
                     chunk["choices"][0]["delta"]["tool_calls"] = serde_json::json!([{"index":0,"id":"bad","type":"function","function":{"name":"write_file","arguments":r#"{"path":"must-not-exist.txt","content":"bad"}"#}}]);
+                }
+                if matches!(mode, Mode::NativeWithBrokenEcho) {
+                    chunk["choices"][0]["finish_reason"] = "tool_calls".into();
+                    chunk["choices"][0]["delta"]["tool_calls"] = serde_json::json!([{"index":0,"id":"native","type":"function","function":{"name":"write_file","arguments":r#"{"path":"must-not-exist.txt","content":"controlled effect"}"#}}]);
                 }
                 if matches!(mode, Mode::BrokenUnknownUsage) {
                     chunk["usage"] = serde_json::Value::Null;
@@ -368,6 +374,7 @@ async fn an_unconfirmed_signed_assistant_envelope_cannot_survive_for_replay() {
 #[tokio::test]
 async fn an_explicit_finish_reason_still_admits_the_file_write_without_done_sentinel() {
     confirmed_tool_call(Mode::ConfirmedTool).await;
+    confirmed_tool_call(Mode::NativeWithBrokenEcho).await;
 }
 
 #[tokio::test]

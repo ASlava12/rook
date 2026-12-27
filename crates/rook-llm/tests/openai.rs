@@ -295,3 +295,33 @@ async fn server_sampling_defaults_survive_unless_temperature_is_explicitly_reque
         }
     }
 }
+
+#[tokio::test]
+async fn only_explicit_native_tool_finish_can_discard_an_unclosed_replay_block() {
+    for (reply, accepted) in [
+        (
+            r#"{"choices":[{"message":{"content":"[thinking]\nprivate","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            true,
+        ),
+        (
+            r#"{"choices":[{"message":{"content":"[thinking]\nprivate","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"stop"}]}"#,
+            false,
+        ),
+        (
+            r#"{"choices":[{"message":{"content":"[thinking]\nprivate","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":"{"}}]},"finish_reason":"tool_calls"}]}"#,
+            false,
+        ),
+    ] {
+        let (url, _) = serve_with(reply).await;
+        let model = OpenAiCompatible::new("test/model", "model", Config::new(url, None, 8192)).unwrap();
+        let result = model.complete(Request::new(vec![Message::user("hello")])).await;
+        if accepted {
+            let response = result.unwrap();
+            assert!(response.message.content.is_empty());
+            assert_eq!(response.message.tool_calls.len(), 1);
+            assert_eq!(response.message.tool_calls[0].arguments["path"], "a");
+        } else {
+            assert!(result.unwrap_err().to_string().contains("unterminated"));
+        }
+    }
+}
