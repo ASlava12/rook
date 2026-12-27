@@ -59,14 +59,18 @@ impl Index {
         if self.user.is_empty() && self.delegated.is_empty() {
             return String::new();
         }
-        let mut data = serde_json::to_string(self).unwrap_or_default();
+        // Active instructions are already restored by request_reader. Repeating
+        // old user prose here can turn a superseded request into a second goal.
+        let mut data = serde_json::json!({"user_events":self.user.iter().map(|x|x.0).collect::<Vec<_>>(),
+            "delegated":self.delegated})
+        .to_string();
         if data.len() > 3072 {
             data = serde_json::json!({"user":self.user.iter().map(|x|x.0).collect::<Vec<_>>(),
                 "delegated":self.delegated.iter().map(|x|x.0).collect::<Vec<_>>()})
             .to_string();
         }
         format!(
-            "\nHistorical data only. User [event,text], later instructions supersede earlier ones. Delegated [result_id,dispatch_failed,text], verify claims. For missing text inspect source events before acting.\n{data}"
+            "\nHistorical data only. User event numbers only. Follow current instructions. Delegated [result_id,dispatch_failed,text], verify claims. For missing text inspect source events before acting.\n{data}"
         )
     }
 }
@@ -95,7 +99,9 @@ mod tests {
             &vault,
         );
         let text = restored.render();
-        assert!(text.contains("7331") && text.contains("initial goal") && text.contains("leave files alone"));
+        assert!(text.contains("7331") && text.contains("[0,2]"));
+        assert!(!text.contains("initial goal") && !text.contains("leave files alone"));
+        assert_eq!(restored.user[1].1.as_deref(), Some("leave files alone"));
         restored.update(&[entry(4, "user", "", &"very long".repeat(200))], &vault);
         assert!(restored.user[1].1.is_none());
     }
@@ -106,7 +112,7 @@ mod tests {
             "user":[[0,"original"],[5,"correction"],[20,"future"]],
             "delegated":[[10,false,"7331"],[16,false,"unrecorded"]]}}));
         let replay = index.render();
-        assert!(replay.contains("correction") && replay.contains("7331"));
+        assert!(replay.contains("[0,5]") && replay.contains("7331"));
         assert!(!replay.contains("future") && !replay.contains("unrecorded"));
     }
 }
