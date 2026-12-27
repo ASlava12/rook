@@ -1,0 +1,6 @@
+{
+  "id":"extract-ids",
+  "title":"Extract IDs",
+  "description":"Collect digit sequences as a unique JSON list, preserving leading zeros.",
+  "steps":["extract-ids","lines","json-array"]
+}

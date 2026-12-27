@@ -1775,8 +1775,9 @@ impl App {
         // idle is a cost with nothing on the other side of it.
         let (mcp, startup) = match source.here() {
             Some(rook) => {
+                let servers: Vec<_> = rook.mcp_servers().map(|s| s.for_workspace(&rook.workspace)).collect();
                 let (session, startup) = rook_core::McpSession::start(
-                    rook.mcp_servers(),
+                    &servers,
                     rook.config.proxy.for_mcp(),
                     rook.config.mcp_connections,
                 );

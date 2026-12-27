@@ -1301,7 +1301,7 @@ export async function renderChat() {
   inspector=workbench([actions,history,branches,background,mcp,queue,drain],quoteIntoDraft);
   nav.inspect=()=>inspector?.toggle();
   const welcome=el('div',{class:'chat-welcome'},el('div',{class:'welcome-mark'},icon('rook')),
-    el('h2',{},'What are we working on?'),el('p',{},'Your project. Your tools. A little help moving things forward.'),
+    el('h2',{},'What are we working on?'),el('p',{},'Start with a message, a file, or a workflow.'),
     el('div',{class:'suggestions'},[
       ['folder','Explore the project','Understand how it fits together','Explore this project and explain its architecture and important entry points.'],
       ['code','Fix a bug','Find the cause, then make a fix','Help me investigate a bug in this project. Start by asking what is going wrong.'],
@@ -1387,6 +1387,7 @@ export function quoteIntoDraft(session, text) {
   state.chat.draft = draft + (draft ? '  ' : '') + text;
   if (state.tab === 'chat' && input) {
     input.value = state.chat.draft;
+    input.dispatchEvent(new Event('input'));
     input.focus();
   } else {
     if (!state.chat.busy) state.chat.session = session;

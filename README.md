@@ -1,5 +1,7 @@
 # Rook
 
+[Rook Desktop preview](desktop/README.md) adds a local Rterm terminal, modules, paired devices and project memory spaces.
+
 [Rook 0.25.0](docs/releases/0.25.0.md) improves goal review, long tasks and context diagnostics.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).

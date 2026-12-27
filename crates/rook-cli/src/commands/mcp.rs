@@ -111,7 +111,8 @@ pub(crate) fn cmd_mcp(workspace: Option<PathBuf>, cmd: McpCmd, json: bool) -> Re
             println!("  [[mcp]]\n  name = \"filesystem\"\n  command = \"npx\"\n  args = [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"]");
             return anyhow::Ok(());
         }
-        let session = McpSession::connect(servers, &config.proxy.for_mcp(), config.mcp_connections).await;
+        let servers: Vec<_> = servers.map(|s| s.for_workspace(&here)).collect();
+        let session = McpSession::connect(&servers, &config.proxy.for_mcp(), config.mcp_connections).await;
         let connected_servers = session.servers();
 
         match cmd {

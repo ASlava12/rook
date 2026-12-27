@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'">
+<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#15191f;color:#c3ccd9;font:13px system-ui;display:flex;flex-direction:column;height:100vh}
+header{display:flex;align-items:center;gap:12px;padding:7px 16px;border-bottom:1px solid #303541}
+strong{color:#f3f6fc}#where{color:#9ba8ba;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+button{color:inherit;background:transparent;border:0;padding:5px 9px;border-radius:6px;cursor:pointer}
+button:hover{background:#303541;color:white}#ask:disabled{opacity:.5}#ask,#shell{color:#89dfc4}main{flex:1;min-height:0;padding:8px 14px}
+</style></head>
+<body><header><strong>›_ &nbsp; Rterm</strong><span id="where">Starting…</span>
+<button id="ask" title="Select output first. Review it in the draft before sending." disabled>Ask Rook ↗</button><button id="shell">Stop shell</button><button id="clear">Clear</button><button id="expand">Resize</button><button id="hide" title="Hide terminal">Hide ↓</button></header>
+<main id="console"></main>
+<script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
+<script src="node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+<script src="terminal.js"></script></body></html>

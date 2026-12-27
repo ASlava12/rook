@@ -1,0 +1,20 @@
+{
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "electron": "45.8.2",
+    "peerjs": "1.5.5"
+  },
+  "name": "rook-desktop",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "electron smoke.cjs",
+    "build:terminal": "cargo build --manifest-path rterm/Cargo.toml --release --locked",
+    "phone": "node phone.mjs"
+  },
+  "devDependencies": {
+    "peer": "1.0.2"
+  }
+}

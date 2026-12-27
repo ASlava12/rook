@@ -1,0 +1,9 @@
+{
+  "spaces": [
+    {"id":"work","mode":"peer","workspace":"C:/Projects/work","directory":"C:/Users/me/RookData"},
+    {"id":"personal","mode":"local","workspace":"C:/Projects/personal","directory":"C:/Users/me/RookData"}
+  ],
+  "workers": [
+    {"id":"home","route":"phone","tokenFile":"C:/Users/me/RookPrivate/phone-token.txt"}
+  ]
+}

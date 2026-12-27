@@ -1,6 +1,9 @@
 import { el } from './lib.js';
 
 const paths = {
+  modules:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M17.5 14v7M14 17.5h7',
+  terminal:'M3 5h18v14H3Z M6 9l3 3-3 3m6 0h5',
+  pen:'M3 21l5-1L21 7l-4-4L4 16z M14 6l4 4',
   rook: 'M5 3v5l2 2v7l-2 2v2h14v-2l-2-2v-7l2-2V3h-4v3h-2V3h-2v3H9V3Z M7 17h10 M7 10h10',
   plus: 'M12 5v14M5 12h14', search: 'm21 21-5-5M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
   chat: 'M21 11a8 8 0 0 1-8 8H5l-4 3V11a10 10 0 0 1 20 0Z',

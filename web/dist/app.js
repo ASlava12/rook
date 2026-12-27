@@ -1,6 +1,7 @@
 // The shell: tabs, the health line, and which module draws which tab.
 import { $, el, api, state, nav, errorCard } from './lib.js';
-import { renderChat, continueIn } from './chat.js';
+import { setupStudio } from "./studio.js";
+import { renderChat, continueIn, quoteIntoDraft } from './chat.js';
 import { workspaceShell, locationState } from './shell.js';
 import { drafts } from './drafts.js';
 import { renderIntegrations } from './integrations.js';
@@ -65,6 +66,7 @@ async function boot() {
     else go(route.tab);
   });
   shell.start();
+  setupStudio(text=>quoteIntoDraft(state.chat.session,text));
   go(wanted.tab);
 }
 

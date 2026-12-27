@@ -377,13 +377,13 @@ impl McpSession {
         if !errors.is_empty() {
             return Err("could not load trusted plugin declarations; check installed plugin manifests".into());
         }
-        self.reconnect(
-            name,
-            config.mcp.iter().chain(plugins.iter().flat_map(|p| &p.mcp)),
-            &config.proxy.for_mcp(),
-        )
-        .await
-        .map_err(str::to_owned)
+        let servers: Vec<_> = config
+            .mcp
+            .iter()
+            .chain(plugins.iter().flat_map(|p| &p.mcp))
+            .map(|s| s.for_workspace(workspace))
+            .collect();
+        self.reconnect(name, &servers, &config.proxy.for_mcp()).await.map_err(str::to_owned)
     }
 
     pub async fn reconnect<'a>(

@@ -1788,8 +1788,8 @@ impl Rook {
     /// propagated: one misconfigured server must not stop the agent from
     /// starting with the tools that do work.
     pub async fn connect_mcp(&self) -> McpSession {
-        McpSession::connect(self.mcp_servers(), &self.config.proxy.for_mcp(), self.config.mcp_connections)
-            .await
+        let servers: Vec<_> = self.mcp_servers().map(|s| s.for_workspace(&self.workspace)).collect();
+        McpSession::connect(&servers, &self.config.proxy.for_mcp(), self.config.mcp_connections).await
     }
 
     /// What this session is for, as the user stated it.

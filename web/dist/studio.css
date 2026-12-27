@@ -1,0 +1,59 @@
+/* Desktop dock and shared browser workbench. */
+body,.workspace-shell,.sidebar {height:calc(100dvh - var(--dock-height,0px))}
+.sidebar nav {min-height:0;max-height:53%;overflow:auto;scrollbar-width:thin}
+.sidebar nav button#modules-open {display:flex;align-items:center;gap:11px}
+.sidebar .nav-more {margin-top:0}
+.sidebar .nav-more summary {font-size:13px;font-weight:500;color:var(--fg)}
+.sidebar .nav-more button {padding-left:20px}
+.header-actions #local-terminal {display:flex;align-items:center;gap:7px;background:transparent;
+  padding:6px 12px;color:var(--fg);border:1px solid var(--line);border-radius:8px;font-size:12px}
+#local-terminal[aria-pressed=true],#local-terminal:hover {background:var(--you);color:var(--accent)}
+.chat-welcome {max-width:780px}
+.chat-welcome h2 {font:550 clamp(26px,3vw,36px)/1.2 system-ui;letter-spacing:-.05em}
+.chat-welcome .welcome-mark {display:inline-flex;align-items:center;justify-content:center;
+  background:var(--you);border-radius:18px;width:60px;height:60px;margin-bottom:16px}
+.chat-welcome .welcome-mark svg {stroke-width:1.55}
+.chat-welcome .suggestion {background:var(--panel);border-radius:15px;padding:17px;gap:6px}
+.chat-welcome .suggestion svg {color:var(--accent);margin-bottom:5px}
+.chat-welcome .suggestion strong {font-size:13px;font-weight:600}
+.chat-welcome .suggestion small {font-size:12px}
+.chat-main[data-empty=true]>.stream {flex:0 1 32px;padding:0 26px}
+.chat-main .composer-card {border-radius:20px;box-shadow:0 6px 25px #20281d08}
+.studio {color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:20px;
+  max-height:calc(92dvh - var(--dock-height,0px));width:min(640px,95vw);padding:0;box-shadow:var(--shadow);
+  margin:auto;position:fixed;bottom:var(--dock-height,0px);overflow:auto}
+.studio::backdrop {background:#0b141858;backdrop-filter:blur(4px)}
+.studio header,.studio footer {display:flex;gap:12px;align-items:center}
+.studio header {padding:16px 23px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
+.studio h2 {font-size:18px;margin:0 auto 0 0;letter-spacing:-.03em;overflow-wrap:anywhere}
+.studio h3 {font-size:12px;color:var(--dim);margin:18px 0 8px;font-weight:550}
+.studio h3:first-child {margin-top:0}
+.studio section {padding:16px 24px 23px}
+.studio button {border-radius:9px;padding:8px 12px;border:1px solid var(--line);background:var(--panel);color:var(--fg);font-size:13px}
+.studio button:hover {background:var(--hover)}
+.studio button:disabled {opacity:.55}
+.studio header button {display:flex;padding:7px;border:0}
+.studio .tiles {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(224px,100%),1fr));gap:10px}
+.studio .tile {padding:14px;display:grid;grid-template-columns:24px 1fr;gap:3px 6px;text-align:left;overflow-wrap:anywhere}
+.studio .tile svg {color:var(--accent);grid-row:span 2}
+.studio .tile small {font-size:12px;line-height:1.45;color:var(--dim)}
+.studio footer {margin-top:20px;flex-wrap:wrap}
+.studio .primary {background:var(--fg);color:var(--panel);margin-left:auto;border-color:transparent}
+.studio .primary:hover {background:var(--accent)}
+.studio textarea,.module-preview {display:block;width:100%;margin:8px 0 14px;padding:12px;border-radius:10px;
+  line-height:1.55;font-size:14px;resize:vertical;max-height:34vh;overflow:auto;background:var(--bg);color:var(--fg);
+  border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}
+.studio-error {color:var(--bad);overflow-wrap:anywhere}
+.studio-error:empty {display:none}
+@media(max-height:700px){.chat-welcome .welcome-mark,.chat-welcome>p {display:none}.chat-welcome .suggestion {padding:9px}}
+@media(max-width:700px){.studio section {padding:14px}.chat-welcome .suggestion small {display:none}}
+body:has(#local-terminal[aria-pressed=true]) .chat-welcome :is(.suggestions,.welcome-mark,p) {display:none}
+body:has(#local-terminal[aria-pressed=true]) .chat-welcome {padding-top:12px}
+body:has(#local-terminal[aria-pressed=true]) .chat-main[data-empty=true] {overflow:auto}
+
+.session-link .session-age {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.sidebar .session-link {padding-block:7px}
+.sidebar .session-name {font-size:13px}
+.chat-main .composer-footer {font-size:12px}
+#settings select {font-size:12px}
+.studio .tile:focus:not(:focus-visible) {outline:0}

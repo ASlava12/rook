@@ -1,0 +1,7 @@
+{
+  "id": "weekly-update",
+  "title": "Weekly update",
+  "description": "Turn progress notes into a short team update.",
+  "fields": [{"key":"notes","label":"What changed this week?"}],
+  "template": "Draft a brief team update. Group these notes by completed work, blockers and next steps. Keep uncertain items explicit.\n{{notes}}"
+}

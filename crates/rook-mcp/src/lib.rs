@@ -145,6 +145,23 @@ pub struct ServerConfig {
     pub enabled: bool,
 }
 
+impl ServerConfig {
+    /// Bind an opt-in stdio server at connection time. Daemon projects share
+    /// configuration, so the launch directory cannot identify the current project.
+    pub fn for_workspace(&self, workspace: &std::path::Path) -> Self {
+        let mut server = self.clone();
+        if let Some(value) = server.env.get_mut("ROOK_MCP_WORKSPACE")
+            && value == "{workspace}"
+        {
+            *value = std::path::absolute(workspace)
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .unwrap_or_default();
+        }
+        server
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
