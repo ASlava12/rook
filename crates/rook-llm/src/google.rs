@@ -261,6 +261,7 @@ impl Provider for Google {
             return Err(crate::provider_error_payload(&text));
         }
         let usage = wire.usage.unwrap_or_default();
+        crate::meter::detail(usage.thoughts_token_count, usage.cached_content_token_count);
         if let Some(error) = wire.prompt_block(usage) {
             request.trace.observe_usage(usage.observed());
             return Err(error);

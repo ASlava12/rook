@@ -80,8 +80,15 @@ fn main() -> Result<()> {
             tui::run(source, cli.yes, started, session.as_deref(), explicit_workspace)
         }
         Some(Command::CheckShell { stance }) => ask::check_command(stance, cli.json),
-        Some(Command::Ask { instruction, prompt, mcp_stdio, model, max_output_tokens, wait }) => {
-            ask::run(instruction, prompt, cli.json, mcp_stdio, model, max_output_tokens, wait)
+        Some(Command::Ask { instruction, prompt, mcp_stdio, model, max_output_tokens, mut wait }) => {
+            wait.base = workspace_of(&cli.workspace);
+            if let Err(error) =
+                ask::run(instruction, prompt, cli.json, mcp_stdio, model, max_output_tokens, wait)
+            {
+                eprintln!("Error: {error:#}");
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Some(Command::Init) => commands::config::cmd_init(cli.workspace),
         Some(Command::Devices(command)) => commands::devices::run(command, cli.json),

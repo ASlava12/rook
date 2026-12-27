@@ -194,12 +194,38 @@ rook ask --progress --timeout 600 "Explain this error"  # seconds, including std
 # Optional status goes to stderr every two seconds and at stage changes.
 # received_bytes counts HTTP response body bytes, which may stay at zero
 # until the provider replies. Timing out does not undo remote actions.
+rook ask --json --file src/main.rs --estimate "Review this code"
+rook ask --json --budget 6000 --max-output-tokens 3000 --continuations 1 "Explain the algorithm"
+# Standalone --json writes one object on success or failure. Errors exit nonzero.
+# Check ok, complete, error.code, finish_reason, partial_answer, usage and request_id.
+# A max_tokens error may have no visible text. Reasoning text is never a fallback.
+# --progress ends with event=final on stderr. --timeout covers the whole operation.
+# Optional limits in seconds include --connect-timeout, --headers-timeout (from dispatch),
+# --first-byte-timeout (after headers) and --idle-timeout (between body chunks).
+# --effort low uses a declared mapping. --reasoning-budget N selects the largest
+# declared numeric level at or below N per request. Unsupported controls fail early.
+# --budget limits generation including reasoning across requests. Retransmitted input
+# costs extra. A missing output count reserves the full attempt. Usage can be null.
+# Extra calls require --budget and are unavailable with MCP. --continuations needs
+# visible text after max_tokens. --retries covers connection failures, phase timeouts
+# and HTTP 502–504. Then --fallback aliases are tried in order for --fallback-on
+# conditions. The overall timeout ends the request.
+rook ask --fallback qwen4 --fallback-on transport,timeout --budget 8192 "Review this code"
+# Set model = "qwen38flash" under [ask_profiles.fast] in the config, optionally with
+# max_output_tokens, budget, timeout and effort. CLI flags override these settings.
+rook ask --profile fast --lines src/main.rs:1-20 --estimate --json "Review this code"
+# --lines is repeatable. Both line numbers are one-based and inclusive.
+# --batch accepts 1–64 questions, splits the budget evenly and times each question
+# separately. JSON results preserve input order. models summarizes this batch.
+printf '%s\n' '["What does this do?", "Find bugs"]' | rook ask --batch --jobs 2 --file src/main.rs
+# --file is repeatable and relative to -C. Files and question share 128 KiB.
+# --estimate is local and approximate. It does not contact the provider.
 printf '%s\n' uptime | rook check-command --stance autonomous --json  # Evaluate a command against the local rules without executing it
 # With no prompt argument, ask reads up to 128 KiB from stdin.
 # Use --instruction for a system prompt or --json for {"answer": "..."}.
 # Use --max-output-tokens 8192 for a longer answer. The default is 4096 per call.
 # Each call fits the estimated remaining context, including MCP schemas and results.
-# Empty, unconfirmed or truncated answers fail without printing a partial answer.
+# Plain output stays empty on failure. With --json, check ok and partial_answer.
 # Provider and response errors include a local request_id, stage and round.
 # JSON also includes usage.input and usage.output across all rounds, or null when unavailable.
 # For embedding, rook ask --mcp-stdio reads a {"prompt":"..."} line,

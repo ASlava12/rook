@@ -127,6 +127,11 @@ impl Provider for Responses {
                 .await?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| LlmError::Decode(format!("Responses JSON: {error}")))?;
+        let detail = |path| value.pointer(path).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        crate::meter::detail(
+            detail("/usage/output_tokens_details/reasoning_tokens"),
+            detail("/usage/input_tokens_details/cached_tokens"),
+        );
         request.trace.observe_usage(observed_usage(&value));
         let response = decode(&value, &self.inner.model, &self.context_key)?;
         Ok(crate::Completion {

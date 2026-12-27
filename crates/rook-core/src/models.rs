@@ -63,6 +63,21 @@ pub fn provider_for(config: &Config, vault: &Vault, name: &str) -> Result<Box<dy
     Ok(Box::new(crate::phase_routing::Selected::new(name, &source.implementation_model, inner)))
 }
 
+/// A single request for callers that manage their own generation budget.
+/// Do not construct fallback sources or replay at a different endpoint.
+pub fn single_attempt_provider(
+    config: &Config,
+    vault: &Vault,
+    name: &str,
+) -> Result<Box<dyn Provider>, LlmError> {
+    validate_route(config, name)?;
+    let endpoint = endpoints_with_chain(config, vault, name, Some(&[]))?.remove(0);
+    let inner = rook_llm::endpoint_provider(endpoint.clone(), config.agent.stream_idle())?;
+    let provider = crate::model_catalog::Snapshot::new(config).decorate(config, vault, &endpoint, inner);
+    provider.visit_connection_secrets(&mut |value| vault.also_hide(value));
+    Ok(provider)
+}
+
 fn validate_route(config: &Config, name: &str) -> Result<(), LlmError> {
     if let Some(source) = config.models.get(name) {
         crate::model_route::validate_prices(source)?;

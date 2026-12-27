@@ -52,8 +52,8 @@ pub(crate) enum Command {
         #[arg(long)]
         model: Option<String>,
         /// Maximum output tokens per request, including reasoning. Limited by available context.
-        #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..))]
-        max_output_tokens: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        max_output_tokens: Option<u32>,
         /// Question (reads stdin when omitted).
         prompt: Vec<String>,
     },

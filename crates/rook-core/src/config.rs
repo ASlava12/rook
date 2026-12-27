@@ -22,6 +22,9 @@ pub enum ConfigError {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Named, opt-in presets for standalone ask. No credentials or messages.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ask_profiles: std::collections::BTreeMap<String, AskProfile>,
     pub agent: AgentConfig,
     pub work: WorkConfig,
     pub storage: StorageConfig,
@@ -319,12 +322,23 @@ pub struct ModelSource {
     pub proxy: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AskProfile {
+    pub model: Option<String>,
+    pub max_output_tokens: Option<u32>,
+    pub budget: Option<u32>,
+    pub timeout: Option<u32>,
+    pub effort: Option<rook_llm::Effort>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         // Spelled out rather than derived: a `#[serde(default = "…")]` applies
         // when a field is missing from a file, and says nothing about the
         // config a machine with no file at all gets.
         Self {
+            ask_profiles: Default::default(),
             agent: AgentConfig::default(),
             work: WorkConfig::default(),
             storage: StorageConfig::default(),

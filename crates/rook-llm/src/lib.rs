@@ -668,12 +668,13 @@ pub(crate) fn json_bytes(value: &impl serde::Serialize, limit: usize) -> Result<
 /// How much of a failing endpoint's body is worth repeating back.
 const MOST_QUOTED_BYTES: usize = 2000;
 
+pub mod meter;
+
 tokio::task_local! {
     static RESPONSE_BYTES: std::sync::Arc<std::sync::atomic::AtomicU64>;
 }
 
 /// Count received HTTP body bytes in this future, including provider retries.
-/// The observer never receives the body, headers or authentication material.
 pub async fn with_response_meter<F: std::future::Future>(
     counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     operation: F,
@@ -684,6 +685,9 @@ pub async fn with_response_meter<F: std::future::Future>(
 fn received(bytes: usize) {
     let _ =
         RESPONSE_BYTES.try_with(|count| count.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed));
+    if bytes != 0 {
+        meter::phase("body", bytes);
+    }
 }
 
 /// The whole body, refused as it arrives rather than measured once it is here.
@@ -705,7 +709,10 @@ pub(crate) async fn whole_text(
         // client to end it.
         match tokio::time::timeout(patience, response.chunk()).await {
             Err(_) => return Err(LlmError::Stalled { secs: patience.as_secs() }),
-            Ok(Ok(None)) => return Ok(String::from_utf8_lossy(&body).into_owned()),
+            Ok(Ok(None)) => {
+                meter::phase("complete", 0);
+                return Ok(String::from_utf8_lossy(&body).into_owned());
+            }
             Ok(Ok(Some(chunk))) => {
                 received(chunk.len());
                 body.extend_from_slice(&chunk);
@@ -716,7 +723,10 @@ pub(crate) async fn whole_text(
                     )));
                 }
             }
-            Ok(Err(e)) => return Err(LlmError::unreachable(url, e)),
+            Ok(Err(e)) => {
+                meter::failed(&e);
+                return Err(LlmError::unreachable(url, e));
+            }
         }
     }
 }
@@ -738,6 +748,7 @@ pub(crate) async fn quoted_text(mut response: reqwest::Response, patience: std::
             _ => break,
         }
     }
+    meter::phase("complete", 0);
     truncate(&String::from_utf8_lossy(&body), MOST_QUOTED_BYTES)
 }
 
@@ -1171,7 +1182,8 @@ pub fn endpoint_from_spec(spec: &str, context_window: Option<usize>) -> Result<E
     from_environment(spec, context_window)
 }
 
-fn endpoint_provider(endpoint: Endpoint, stream_idle: std::time::Duration) -> Result<Box<dyn Provider>> {
+/// Construct one physical route without automatic generation retries or failover.
+pub fn endpoint_provider(endpoint: Endpoint, stream_idle: std::time::Duration) -> Result<Box<dyn Provider>> {
     let Endpoint {
         name,
         api,
@@ -1410,7 +1422,7 @@ fn client_for(base: &str, proxy: &Proxy) -> Result<reqwest::Client> {
         // model has to read first; and a stream going quiet mid-answer, by
         // `stream_idle_timeout`, which resets as bytes arrive. A reply that is
         // still arriving is not late, however long it has been going.
-        .connect_timeout(std::time::Duration::from_secs(15));
+        .connect_timeout(std::time::Duration::from_secs(u64::from(meter::connect_seconds())));
     // The address still decides first — a request to this network never takes
     // a proxy, which is what `beside_us` was written for and is now asked
     // inside [`Proxy::on`] so all four callers get the same answer.

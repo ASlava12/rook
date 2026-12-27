@@ -236,6 +236,12 @@ impl Provider for OpenAiCompatible {
         // Ollama can finish a valid call with `stop`.
         let stop_reason = stop_reason.with_tool_calls(!tool_calls.is_empty());
 
+        if let Some(u) = &wire.usage {
+            crate::meter::detail(
+                u.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens),
+                u.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+            );
+        }
         let usage_reported =
             wire.usage.as_ref().is_some_and(|u| u.prompt_tokens.is_some() && u.completion_tokens.is_some());
         Ok(crate::Completion {
@@ -245,9 +251,16 @@ impl Provider for OpenAiCompatible {
             response: Response {
                 message: Message {
                     role: Role::Assistant,
-                    content: visible::answer(
-                        choice.message.content.map(Text::into_string).unwrap_or_default(),
-                    )?,
+                    content: {
+                        let visible = visible::answer(
+                            choice.message.content.map(Text::into_string).unwrap_or_default(),
+                        );
+                        if stop_reason == StopReason::MaxTokens && crate::meter::active() {
+                            visible.unwrap_or_default()
+                        } else {
+                            visible?
+                        }
+                    },
                     tool_calls,
                     tool_call_id: None,
                     cache: false,
@@ -965,7 +978,12 @@ struct WireDeltaFunction {
 }
 
 #[derive(Deserialize)]
+struct WireOutputDetails {
+    reasoning_tokens: Option<u32>,
+}
+#[derive(Deserialize)]
 struct WireUsage {
+    completion_tokens_details: Option<WireOutputDetails>,
     #[serde(default)]
     prompt_tokens: Option<u32>,
     #[serde(default)]
