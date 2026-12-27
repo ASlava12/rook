@@ -686,7 +686,7 @@ fn received(bytes: usize) {
     let _ =
         RESPONSE_BYTES.try_with(|count| count.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed));
     if bytes != 0 {
-        meter::phase("body", bytes);
+        meter::phase("body");
     }
 }
 
@@ -710,7 +710,7 @@ pub(crate) async fn whole_text(
         match tokio::time::timeout(patience, response.chunk()).await {
             Err(_) => return Err(LlmError::Stalled { secs: patience.as_secs() }),
             Ok(Ok(None)) => {
-                meter::phase("complete", 0);
+                meter::phase("complete");
                 return Ok(String::from_utf8_lossy(&body).into_owned());
             }
             Ok(Ok(Some(chunk))) => {
@@ -748,7 +748,7 @@ pub(crate) async fn quoted_text(mut response: reqwest::Response, patience: std::
             _ => break,
         }
     }
-    meter::phase("complete", 0);
+    meter::phase("complete");
     truncate(&String::from_utf8_lossy(&body), MOST_QUOTED_BYTES)
 }
 

@@ -1,5 +1,8 @@
 //! Per-operation HTTP observations. Never retain prompts, bodies or headers.
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::{sync::watch, time::Instant};
 
 #[derive(Clone, Copy)]
@@ -13,6 +16,7 @@ pub struct Observation {
 }
 
 pub struct Meter {
+    bytes: Arc<AtomicU64>,
     state: watch::Sender<Observation>,
     connect: Option<u32>,
 }
@@ -23,6 +27,7 @@ impl Meter {
     pub fn new(connect: Option<u32>) -> Arc<Self> {
         Arc::new(Self {
             connect,
+            bytes: Arc::default(),
             state: watch::channel(Observation {
                 failure: None,
                 phase: "pending",
@@ -49,7 +54,7 @@ impl Meter {
         *self.state.borrow()
     }
     pub async fn scope<F: std::future::Future>(self: &Arc<Self>, operation: F) -> F::Output {
-        ACTIVE.scope(self.clone(), operation).await
+        crate::with_response_meter(self.bytes.clone(), ACTIVE.scope(self.clone(), operation)).await
     }
 }
 
@@ -59,7 +64,7 @@ pub(crate) fn active() -> bool {
 pub(crate) fn connect_seconds() -> u32 {
     ACTIVE.try_with(|m| m.connect).ok().flatten().unwrap_or(15)
 }
-pub(crate) fn phase(name: &'static str, bytes: usize) {
+pub(crate) fn phase(name: &'static str) {
     let _ = ACTIVE.try_with(|m| {
         m.state.send_modify(|s| {
             if name == "headers" {
@@ -67,7 +72,7 @@ pub(crate) fn phase(name: &'static str, bytes: usize) {
             }
             s.phase = name;
             s.since = Instant::now();
-            s.bytes += bytes as u64;
+            s.bytes = m.bytes.load(Ordering::Relaxed);
         })
     });
 }

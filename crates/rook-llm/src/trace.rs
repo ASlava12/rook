@@ -93,15 +93,15 @@ impl RequestTrace {
             let facts = WireRequestFacts::inspect(api, bytes);
             self.evidence.lock().unwrap_or_else(|e| e.into_inner()).wire_request = Some(facts);
         }
-        crate::meter::phase("headers", 0);
+        crate::meter::phase("headers");
         let result = client.execute(request).await;
         if let Err(error) = &result {
             crate::meter::failed(error);
         }
         match &result {
-            Ok(_) => crate::meter::phase("first_byte", 0),
-            Err(e) if e.is_connect() && e.is_timeout() => crate::meter::phase("connect_timeout", 0),
-            Err(e) if e.is_connect() => crate::meter::phase("connect", 0),
+            Ok(_) => crate::meter::phase("first_byte"),
+            Err(e) if e.is_connect() && e.is_timeout() => crate::meter::phase("connect_timeout"),
+            Err(e) if e.is_connect() => crate::meter::phase("connect"),
             _ => {}
         }
         result
