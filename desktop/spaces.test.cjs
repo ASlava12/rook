@@ -36,6 +36,15 @@ test('one project cannot be accidentally bound twice or store notes inside itsel
   await assert.rejects(bindings({spaces:[{...item,directory:item.workspace}]}),/outside/);
 });
 
+test('a project alias cannot hide a nested memory directory',async t=>{
+  const item=await fixture(t);
+  const alias=join(item.directory,'..','alias');
+  await fs.symlink(item.workspace,alias,process.platform==='win32'?'junction':'dir');
+  const nested={...item,directory:join(alias,'missing','notes')};
+  await assert.rejects(bindings({spaces:[nested]}),/outside/);
+  await assert.rejects(fs.stat(nested.directory),{code:'ENOENT'});
+});
+
 test('exclude global, ancestor and descendant facts',async t=>{
   const {workspace}=await fixture(t);
   const rows=[{kind:'global'},...[workspace,join(workspace,'..'),join(workspace,'src')].map(path=>({kind:'project',path}))]

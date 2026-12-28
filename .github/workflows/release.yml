@@ -209,7 +209,8 @@ jobs:
   desktop:
     name: Windows Desktop preview
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !inputs.publish_draft
+    # A missing macOS runner must not discard an already verified Windows build.
+    if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !inputs.publish_draft
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -233,7 +234,8 @@ jobs:
           npm --prefix desktop ci
           node desktop/node_modules/electron/install.js
           node desktop/phone.mjs
-          node desktop/setup-voice.mjs
+          # Git Bash bundles GNU tar, which cannot extract the Whisper ZIP.
+          PATH="/c/Windows/System32:$PATH" node desktop/setup-voice.mjs
           cargo build --manifest-path desktop/rterm/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
         env:
           RUSTFLAGS: -C target-feature=+crt-static
