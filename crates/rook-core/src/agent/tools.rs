@@ -1143,7 +1143,7 @@ impl<'a> AgentLoop<'a> {
                     string("query").ok_or_else(|| CoreError::Other("recall needs a query string".into()))?;
                 let facts = self
                     .rook
-                    .recall(query, self.rook.config.memory.context_budget_tokens * 2)
+                    .recall_for_agent(query, self.rook.config.memory.context_budget_tokens * 2)
                     .map_err(|error| CoreError::Other(format!("could not recall: {error}")))?;
                 if facts.is_empty() {
                     return Ok("nothing remembered about that".into());

@@ -1,17 +1,325 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'">
-<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
-<style>
-*{box-sizing:border-box}body{margin:0;background:#15191f;color:#c3ccd9;font:13px system-ui;display:flex;flex-direction:column;height:100vh}
-header{display:flex;align-items:center;gap:12px;padding:7px 16px;border-bottom:1px solid #303541}
-strong{color:#f3f6fc}#where{color:#9ba8ba;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
-button{color:inherit;background:transparent;border:0;padding:5px 9px;border-radius:6px;cursor:pointer}
-button:hover{background:#303541;color:white}#ask:disabled{opacity:.5}#ask,#shell{color:#89dfc4}main{flex:1;min-height:0;padding:8px 14px}
-</style></head>
-<body><header><strong>›_ &nbsp; Rterm</strong><span id="where">Starting…</span>
-<button id="ask" title="Select output first. Review it in the draft before sending." disabled>Ask Rook ↗</button><button id="shell">Stop shell</button><button id="clear">Clear</button><button id="expand">Resize</button><button id="hide" title="Hide terminal">Hide ↓</button></header>
-<main id="console"></main>
-<script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
-<script src="node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
-<script src="terminal.js"></script></body></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'"
+    />
+    <link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css" />
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        --bg: #101113;
+        --bar: #191c19;
+        --line: #343834;
+        --fg: #e4e6df;
+        --dim: #a1aba4;
+        --accent: #94dbb0;
+        color-scheme: dark;
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 12px system-ui;
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        overflow: hidden;
+        user-select: none;
+      }
+      body.light {
+        --bg: #fafaf7;
+        --bar: #eeede7;
+        --fg: #282b26;
+        --dim: #60685f;
+        --accent: #356e55;
+        --line: #d5d9d3;
+        color-scheme: light;
+      }
+      header,
+      footer,
+      #tabs,
+      .tab {
+        display: flex;
+        align-items: center;
+      }
+      header,
+      footer {
+        background: var(--bar);
+        gap: 2px;
+        padding: 0 6px;
+      }
+      header {
+        height: 40px;
+        border-bottom: 1px solid var(--line);
+        flex: none;
+      }
+      footer {
+        height: 26px;
+        gap: 8px;
+        padding: 0 12px;
+        color: var(--dim);
+        font-size: 11px;
+        border-top: 1px solid var(--line);
+      }
+      #where,
+      .label {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #where {
+        flex: 1;
+      }
+      #tabs {
+        min-width: 0;
+        overflow: auto;
+        scrollbar-width: none;
+        gap: 3px;
+        height: 100%;
+      }
+      .tab {
+        border: 1px solid transparent;
+        flex: none;
+        max-width: min(210px, 42vw);
+        padding-left: 6px;
+        border-radius: 6px;
+        gap: 1px;
+        color: var(--dim);
+      }
+      .tab.selected {
+        color: var(--fg);
+        background: var(--bg);
+        border-color: var(--line);
+      }
+      .tab:before {
+        content: '›_';
+        font: 600 11px monospace;
+      }
+      .tab.unread:before {
+        content: '●';
+        color: var(--accent);
+      }
+      .tab.error:before {
+        content: '!';
+        color: #ec807b;
+      }
+      .tab.off:before {
+        content: '○';
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+        background: transparent;
+        border: 0;
+        padding: 5px 6px;
+        border-radius: 5px;
+      }
+      button {
+        cursor: pointer;
+        flex: none;
+      }
+      button.label {
+        flex: 1;
+        min-width: 0;
+        text-align: left;
+      }
+      button:hover,
+      button.active {
+        background: color-mix(in srgb, var(--accent) 12%, transparent);
+        color: var(--accent);
+      }
+      button:focus-visible,
+      #split:focus-visible {
+        outline: 1px solid var(--accent);
+      }
+      header > button {
+        font-size: 16px;
+        width: 26px;
+        line-height: 18px;
+        padding: 5px 0;
+      }
+      #grip {
+        cursor: grab;
+        min-width: 12px;
+        height: 100%;
+        flex: 1;
+      }
+      #console {
+        flex: 1;
+        min-height: 0;
+        position: relative;
+      }
+      .screen {
+        position: absolute;
+        inset: 10px 10px 6px 12px;
+      }
+      .xterm {
+        height: 100%;
+      }
+      .xterm .xterm-viewport {
+        background-color: var(--bg);
+        scrollbar-width: thin;
+        scrollbar-color: #717b7580 transparent;
+      }
+      #split {
+        position: absolute;
+        z-index: 5;
+        inset: 0 auto 0 0;
+        width: 8px;
+        cursor: col-resize;
+        border-left: 1px solid var(--line);
+        touch-action: none;
+      }
+      body[data-mode='bottom'] #split {
+        inset: 0 0 auto;
+        width: auto;
+        height: 8px;
+        cursor: row-resize;
+        border: 0;
+        border-top: 1px solid var(--line);
+      }
+      body[data-mode='maximized'] #split {
+        display: none;
+      }
+      #split:after {
+        content: '⠿';
+        position: absolute;
+        top: 50%;
+        left: -2px;
+        color: var(--dim);
+        background: var(--line);
+        border-radius: 3px;
+      }
+      body[data-mode='bottom'] #split:after {
+        top: -5px;
+        left: 50%;
+        transform: rotate(90deg);
+      }
+      #split:hover,
+      #split.drag {
+        background: #84b89559;
+        border-color: var(--accent);
+      }
+      #menu,
+      dialog,
+      #ask {
+        background: var(--bar);
+        border: 1px solid var(--line);
+        padding: 5px;
+        border-radius: 9px;
+        color: var(--fg);
+        box-shadow: 0 8px 26px #0003;
+      }
+      #menu {
+        position: fixed;
+        z-index: 10;
+        right: 8px;
+        top: 36px;
+        width: 195px;
+        max-height: calc(100vh - 42px);
+        overflow: auto;
+      }
+      #menu button,
+      #menu select {
+        display: block;
+        text-align: left;
+        width: 100%;
+        padding: 6px 9px;
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+      }
+      #menu [data-cmd='close'],
+      #menu [data-cmd='stop'] {
+        color: #e07770;
+      }
+      #ask {
+        position: absolute;
+        right: 18px;
+        bottom: 34px;
+        color: var(--accent);
+        z-index: 4;
+        padding: 6px 10px;
+      }
+      #retry,
+      #home,
+      #share {
+        color: var(--accent);
+      }
+      dialog {
+        padding: 14px;
+      }
+      input {
+        background: var(--bg);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        body.show #console {
+          animation: appear 0.14s ease-out;
+        }
+        @keyframes appear {
+          from {
+            opacity: 0.55;
+          }
+        }
+      }
+      body[data-preview]:not([data-preview=''])::after {
+        position: fixed;
+        inset: 30% 10%;
+        content: 'Maximize';
+        display: grid;
+        place-items: center;
+        pointer-events: none;
+        background: color-mix(in srgb, var(--accent) 21%, var(--bar));
+        border: 1px solid var(--accent);
+        border-radius: 8px;
+        z-index: 20;
+      }
+      body[data-preview='right']::after {
+        content: 'Dock right';
+        left: 40%;
+      }
+      body[data-preview='bottom']::after {
+        content: 'Dock bottom';
+        top: 60%;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="split" role="separator" aria-label="Resize terminal" tabindex="0"></div>
+    <header>
+      <div id="tabs"></div>
+      <button data-cmd="new" title="New terminal">+</button>
+      <div id="grip" title="Drag to dock"></div>
+      <button data-cmd="right" title="Dock right">◫</button
+      ><button data-cmd="bottom" title="Dock bottom">⬒</button>
+      <button data-cmd="maximized" title="Maximize / restore">□</button>
+      <button data-cmd="more" title="More terminal actions">•••</button>
+      <button data-cmd="hide" id="hide" title="Hide terminal · Ctrl + backtick">×</button>
+    </header>
+    <main id="console"></main>
+    <button id="ask" data-cmd="ask" hidden>Ask Rook ↗</button>
+    <footer>
+      <span id="where"></span><button hidden id="retry" data-cmd="restart">Restart</button
+      ><button hidden id="home" data-cmd="home">Try home</button
+      ><button hidden id="share" data-cmd="ask">Ask Rook ↗</button><span id="size"></span>
+    </footer>
+    <div id="menu" hidden><select id="shells" aria-label="New terminal with shell"></select></div>
+    <dialog id="rename">
+      <form method="dialog">
+        <input maxlength="64" aria-label="Terminal name" /><button value="save">Rename</button>
+      </form>
+    </dialog>
+    <script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
+    <script src="node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
+    <script src="terminal.js"></script>
+  </body>
+</html>

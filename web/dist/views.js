@@ -1,5 +1,6 @@
 // The read-mostly tabs: search, memory, skills, jobs and the store.
-import { $, el, api, ago, bytes, state } from './lib.js';
+import { $, el, api, ago, bytes, state, nav } from './lib.js';
+import { sleepPanel } from './sleep.js';
 import { recallPanel } from './recall.js';
 
 export async function renderSearch() {
@@ -47,7 +48,10 @@ export async function renderSearch() {
 // point: a fact nobody can remove is one that quietly steers every later turn.
 export async function renderMemory() {
   const all = state.memoryAll;
-  const { items } = await api(`/api/memory?all=${all}`);
+  const workspace=state.chat.workspace || (await api('/api/health')).workspace;
+  const query=new URLSearchParams({all:String(!!all)});
+  if(!all)query.set('workspace',workspace);
+  const { items } = await api('/api/memory?'+query);
 
   const forget = async (fact) => {
     if (!confirm(`Forget "${fact.text}"?`)) return;
@@ -65,7 +69,7 @@ export async function renderMemory() {
     const text = typed.value.trim();
     if (!text) return;
     try {
-      await api('/api/memory/add', { text, global: everywhere.checked });
+      await api('/api/memory/add', { text, workspace, global: everywhere.checked });
       renderMemory();
     } catch (e) {
       alert(e.error || e);
@@ -86,7 +90,9 @@ export async function renderMemory() {
       el('label', {},
         el('input', { type: 'checkbox', checked: all,
           onchange: (e) => { state.memoryAll = e.target.checked; renderMemory(); } }),
-        ' every workspace')),
+        ' every workspace'),
+      el('button', { onclick:()=>nav.go('store') }, 'Memory sleep'),
+      el('span',{class:'muted'},workspace)),
     // Adding, not only forgetting: what the agent believes is corrected where
     // it is read, and a fact only the command line could write was one more
     // window to go and find.
@@ -446,7 +452,7 @@ export async function renderStore() {
   const max = Math.max(1, ...s.per_kind.map(k => k.bytes_stored));
   const ratio = s.bytes_stored ? (s.bytes_raw / s.bytes_stored) : 1;
 
-  $('#view').replaceChildren(el('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
+  $('#view').replaceChildren(sleepPanel(state.chat.workspace),el('div', { class: 'grid', style: 'grid-template-columns:1fr 1fr' },
     el('div', { class: 'card' }, el('h2', {}, 'footprint'),
       el('dl', { class: 'kv' },
         el('dt', {}, 'logical'), el('dd', {}, bytes(s.bytes_raw)),

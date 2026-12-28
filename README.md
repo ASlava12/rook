@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.26.1](docs/releases/0.26.1.md) keeps explicitly confirmed tool calls when a compatible model leaves a leading `[thinking]` block open.
+[Rook 0.27.0](docs/releases/0.27.0.md) adds session terminals, a settings editor, optional automatic memory reviews and recovery for interrupted chats.
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 

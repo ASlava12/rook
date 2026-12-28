@@ -33,7 +33,7 @@ await writeFile(join(app,'package.json'),JSON.stringify({
 for(const file of ['web/dist','web/serve.mjs','LICENSE-MIT','LICENSE-APACHE'])
   await copy(join(root,file),join(app,file));
 await copy(join(here,'whisper'),join(bundle,'whisper'));
-for(const file of ['whisper.cjs','dictation.cjs','recorder.html','recorder.js','pcm.js','recorder-preload.cjs','main.cjs','bridge.cjs','pty.cjs','terminal.html','terminal.js','spaces.cjs','memory.mjs','worker.cjs','devices.html','devices-preload.cjs','devices.js','devices.cjs','peer-actions.js'])
+for(const file of ['whisper.cjs','dictation.cjs','recorder.html','recorder.js','pcm.js','recorder-preload.cjs','main.cjs','dock.cjs','settings.cjs','settings-preload.cjs','settings.html','settings.js','settings.css','bridge.cjs','pty.cjs','terminal.html','terminal.js','spaces.cjs','replication.cjs','memory.mjs','worker.cjs','devices.html','devices-preload.cjs','devices.js','devices.cjs','peer-actions.js'])
   await copy(join(here,file),join(app,'desktop',file));
 for(const file of ['example-local.json','example-module.json','spaces.example.json','README.md','licenses','Rook Phone.html'])
   await copy(join(here,file),join(dest,file));

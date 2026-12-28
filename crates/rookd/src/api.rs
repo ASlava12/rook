@@ -139,6 +139,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/{id}/goal", post(set_goal))
         .route("/api/sessions/{id}/rewind", post(rewind))
         .route("/api/sessions/{id}/move", post(move_session))
+        .route("/api/memory/sleep", get(sleep_view).post(sleep_action))
         .route("/api/memory", get(memory).post(forget))
         .route("/api/memory/search", get(memory_search))
         .route("/api/memory/add", post(remember))
@@ -1279,6 +1280,37 @@ struct MemoryQuery {
     workspace: Option<std::path::PathBuf>,
 }
 
+#[derive(Deserialize)]
+struct SleepQuery {
+    workspace: Option<std::path::PathBuf>,
+    #[serde(default)]
+    global: bool,
+}
+async fn sleep_view(State(s): State<Shared>, Query(q): Query<SleepQuery>) -> ApiResult<serde_json::Value> {
+    s.config_if_changed().await;
+    Ok(Json(s.rook.read().await.sleep_view(q.global, q.workspace.as_deref())?))
+}
+async fn sleep_action(
+    State(s): State<Shared>,
+    Json(choice): Json<rook_core::service::sleep::Selection>,
+) -> ApiResult<serde_json::Value> {
+    s.config_if_changed().await;
+    let engine = &s.rook;
+    let review = engine.read().await.prepare_sleep(&choice)?;
+    if let Some(review) = review {
+        let _permit = crate::auto_sleep::RUN
+            .try_acquire()
+            .map_err(|_| CoreError::Other("A review is already running".into()))?;
+        let results = review.run().await?;
+        if let Some(text) = results.draft() {
+            return Ok(Json(serde_json::json!({"draft":text})));
+        }
+        let count = engine.read().await.finish_sleep(results)?;
+        return Ok(Json(serde_json::json!({"reviewed":count})));
+    }
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+
 async fn memory(
     State(s): State<Shared>,
     Query(query): Query<MemoryQuery>,
@@ -1635,6 +1667,8 @@ async fn memory_search(
 
 #[derive(Deserialize)]
 struct Remember {
+    #[serde(default)]
+    exact_project: bool,
     text: String,
     #[serde(default)]
     tags: Vec<String>,
@@ -1657,7 +1691,14 @@ async fn remember(State(s): State<Shared>, Json(body): Json<Remember>) -> ApiRes
     let mut fact = rook_core::Fact::new(body.text, scope).with_tags(body.tags);
     fact.pinned = body.pinned;
     let id = fact.id.clone();
-    let learned = rook.remember(fact, Some("added over the API".into()))?;
+    let learned = if body.exact_project {
+        if body.global || body.pinned || fact.text.is_empty() || fact.text.len() > 65536 {
+            return Err(CoreError::Other("Invalid project note".into()).into());
+        }
+        rook.remember_project_fact(&fact.text)?
+    } else {
+        rook.remember(fact, Some("added over the API".into()))?
+    };
     Ok(Json(serde_json::json!({ "id": id, "learned": learned })))
 }
 
@@ -2494,6 +2535,69 @@ mod tests {
             stopping: tokio::sync::Notify::new(),
         });
         Fixture { _home: home, _workspace: workspace, router: router(state.clone()), state, session }
+    }
+
+    #[tokio::test]
+    async fn auto_sleep_uses_dedicated_model_only_when_due() {
+        let f = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sent, mut requests) = tokio::sync::mpsc::channel(4);
+        let upstream = tokio::spawn(async move {
+            let app = Router::new().route("/v1/chat/completions", axum::routing::post(move |Json(request): Json<serde_json::Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send(request).await.unwrap();
+                    let answer = serde_json::json!([{"index":0,"decision":"delete","reason":"old milestone"}]).to_string();
+                    let msg = serde_json::json!({"role":"assistant","content":answer});
+                    let frame = serde_json::json!({"model":"night","choices":[{"index":0,"delta":msg,"message":msg,"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":4}});
+                    Json(frame)
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let save = |mode: &str| {
+            std::fs::write(
+                &f.state.config_path,
+                format!(
+                    r#"
+[memory]
+sleep_mode="{mode}"
+sleep_model="reviewer"
+[models.reviewer]
+api="openai"
+model="night"
+url="http://{address}/v1"
+context_window=128000
+"#
+                ),
+            )
+            .unwrap()
+        };
+        let mut fact = rook_core::Fact::new("past deadline", rook_core::Scope::Global);
+        fact.created_at = 1;
+        f.state.rook.read().await.remember(fact, None).unwrap();
+        save("never");
+        crate::auto_sleep::tick(&f.state).await.unwrap();
+        let active = f.state.turn_started();
+        save("idle");
+        crate::auto_sleep::tick(&f.state).await.unwrap();
+        assert!(requests.try_recv().is_err());
+        save("always");
+        crate::auto_sleep::tick(&f.state).await.unwrap();
+        assert_eq!(requests.try_recv().unwrap()["model"], "night");
+        drop(active);
+        save("idle");
+        crate::auto_sleep::tick(&f.state).await.unwrap();
+        assert!(requests.try_recv().is_err());
+        let view = f.state.rook.read().await.sleep_view(true, None).unwrap();
+        assert_eq!(view["rows"][0]["proposal"]["decision"], "delete");
+        let mut next = rook_core::Fact::new("second past deadline", rook_core::Scope::Global);
+        next.created_at = 2;
+        f.state.rook.read().await.remember(next, None).unwrap();
+        crate::auto_sleep::tick(&f.state).await.unwrap();
+        assert_eq!(requests.try_recv().unwrap()["model"], "night");
+        upstream.abort();
     }
 
     #[derive(Clone, Copy)]

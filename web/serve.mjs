@@ -46,7 +46,7 @@ export async function startWeb({ daemon = 'http://127.0.0.1:7717', port = 3000, 
         clearTimeout(deadline);response.writeHead(reply.statusCode,reply.headers);reply.pipe(response);
         reply.on('error',()=>response.destroy());
       });
-      const deadline=setTimeout(()=>{upstream.destroy();fail(response,504,'Daemon did not respond. A write may already be accepted; inspect its receipt before retrying.');},30000);
+      const deadline=setTimeout(()=>{upstream.destroy();fail(response,504,'Daemon did not respond. A write may already be accepted; inspect its receipt before retrying.');},request.url==='/api/memory/sleep'?130000:30000);
       upstream.on('error',()=>{clearTimeout(deadline);fail(response,502,'Cannot reach Rook daemon. Start rookd or check --daemon.');});
       request.on('aborted',()=>upstream.destroy());response.on('close',()=>upstream.destroy());
       request.pipe(upstream);return;

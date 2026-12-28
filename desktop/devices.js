@@ -96,6 +96,40 @@ function attach(conn,outbound) {
           }
         }finally{reading=false;}
       }
+      async function mergeStorage(space){
+        if(!host || reading)return;
+        reading=true;
+        try{
+          note('Merging project storage…');
+          const exchange=async push=>{
+            const action=push?'archive-push':'archive-pull';
+            let offset=0;
+            while(conn.open){
+              const op={action,space,offset};
+              const page=push?await host.call('export',{fp,op}):await rpc(op);
+              if(!page || typeof page.chunk!=='string'|| !page.chunk.length || page.chunk.length>8192 ||
+                 typeof page.done!=='boolean')throw Error('Invalid storage page');
+              const packet={...op,chunk:page.chunk,done:page.done};
+              const count=push?await rpc(packet):await host.call('receive',{fp,op:packet});
+              if(page.done){
+                if(!Number.isSafeInteger(count)||count<0)throw Error('Missing storage receipt');
+                return count;
+              }
+              offset+=page.chunk.length;
+            }
+            throw Error('Disconnected. Retry to finish merging.');
+          };
+          const op={action:'archive-status',space};
+          const [here,there]=await Promise.all([host.call('compare',{fp,op}),rpc(op)]);
+          if(here.source===here.saved && there?.source===here.saved && there?.saved===here.saved){
+            note(space+' · Already in sync. No records transferred.');
+            return;
+          }
+          const received=await exchange(false);
+          const sent=await exchange(true);
+          note(space+' · '+received+' added here · '+sent+' added there. Open Project memory → Browse archive.');
+        }finally{reading=false;}
+      }
       async function refresh(){
         const remote=await rpc({action:'catalog'});
         const valid=(list,max)=>Array.isArray(list) && list.length<=max &&
@@ -105,6 +139,11 @@ function attach(conn,outbound) {
         const local=host?await host.call('info'):{shared:[]};
         for(const space of remote.spaces.filter(s=>local.shared.includes(s)))
           jobs.append(button('Sync '+space,()=>pull(space)));
+        if(host && valid(remote.archives,32)){
+          const grants=await host.call('grants',{fp});
+          if(grants.includes('storage'))for(const space of remote.archives.filter(s=>local.shared.includes(s)))
+            jobs.append(button('Merge storage · '+space,()=>mergeStorage(space),'primary'));
+        }
         for(const worker of remote.workers)await controls(jobs,rpc,worker);
         if(!jobs.childElementCount)jobs.append(ui('p','No shared routes available. Check access on the other device.'));
       }
@@ -115,7 +154,7 @@ function attach(conn,outbound) {
         },'primary'));
         if(trusted){
           actions.append(button('Show jobs & spaces',refresh,'primary'));
-          if(host)for(const scope of ['tasks','memory']){
+          if(host)for(const scope of ['tasks','memory','storage']){
             actions.append(button('Grant '+scope,async()=>{
               if(await host.call('approve',{fp,scope})){note('Granted '+scope);send({ready:true});}
             }));
@@ -186,6 +225,41 @@ async function renderSpaces(){
         await invoke('remember');
         input.value='';results.replaceChildren(ui('p','Saved in '+id));
       }),results);
+    if(mode==='peer'){
+      const archive=ui('div');
+      const call=(action,extra={})=>host.call(action,{id,binding,...extra});
+      const browse=async()=>{
+        const records=await call('archive');
+        const search=ui('input'),list=ui('div');
+        search.placeholder='Filter notes and saved answers';
+        const render=()=>{
+          const hits=records.filter(r=>r.text.toLowerCase().includes(search.value.toLowerCase()));
+          list.replaceChildren(ui('small',hits.length+' records · showing up to 100'));
+          for(const record of hits.slice(0,100)){
+            const item=ui('details');
+            item.append(ui('summary',record.kind+' · '+record.text.slice(0,85)),ui('pre',record.text),
+              button('Add to Rook memory',async()=>{
+                if(!confirm('Use this untrusted text as a project note? Review it first.'))return;
+                const saved=await call('adopt',{key:record.id});
+                note('Saved project note · '+saved);
+              }));
+            list.append(item);
+          }
+        };
+        search.oninput=render;render();
+        archive.replaceChildren(ui('p','Untrusted archive. Only approved notes enter model context.'),search,list);
+      };
+      row.append(button('Browse archive',browse),button('Publish saved answer',async()=>{
+        const sessions=await call('answers');
+        if(!sessions.length){note('No sessions in this project');return;}
+        const pick=ui('select');
+        pick.style.maxWidth='100%';
+        for(const s of sessions)pick.add(new Option(s.title.slice(0,100)+' · '+s.id.slice(-6),s.id));
+        archive.replaceChildren(pick,button('Review before sharing',async()=>{
+          if(await call('publish',{session:pick.value})){await browse();note('Published to '+id);}
+        }));
+      }),archive);
+    }
     $('projects').append(row);
   }
   for(const [key,mode] of [['personal','local'],['shared','peer']]){

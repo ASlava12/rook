@@ -26,6 +26,10 @@ class Node {
   set textContent(value) { this.replaceChildren(); this.text = value; }
   get isConnected() { return this === stream || !!this.parent?.isConnected; }
   get childElementCount() { return this.children.filter(c => c.nodeType === 1).length; }
+  get firstChild() { return this.children[0]; }
+  get lastElementChild() { return this.children.at(-1); }
+  get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this)+1]; }
+  appendData(text) { this.text += text; }
   get firstElementChild() { return this.children.find(c => c.nodeType === 1); }
   all() { return this.children.flatMap(c => [c, ...c.all()]); }
   querySelectorAll(selector) {
@@ -281,4 +285,22 @@ test('an unpriced external executor remains visibly unfinished with its report a
   assert.match(stream.textContent, /Inspect external-child/);
   assert.doesNotMatch(stream.textContent, /subrecipe_cost_unknown/);
   assert.equal(socket.sent.filter(m => m.type === 'prompt').length, 0, 'a UI outcome cannot retry an external operation');
+});
+
+test('a long reasoning stream and a live refresh preserve earlier conversation and the latest prompt',()=>{
+  const socket=start();
+  socket.receive({type:'interjected',text:'first prompt'});
+  finish(socket,'first reply');
+  socket.receive({type:'interjected',text:'next prompt'});
+  for(let i=0;i<2200;i++)socket.receive({type:'reasoning',text:'x'});
+  assert.equal(stream.children.filter(node=>node.className==='think').length,1);
+  assert.match(stream.textContent,/first prompt.*first reply.*next prompt/);
+  socket.receive(snapshot());
+  text(socket,'replayed answer');frame();
+  assert.deepEqual(answers().map(n=>n.textContent),['first reply','replayed answer']);
+  assert.equal(stream.children.filter(n=>n.className==='you').length,2);
+  assert.doesNotMatch(stream.textContent,/xxx/);
+  socket.receive(snapshot('different'));
+  assert.doesNotMatch(stream.textContent,/first prompt|first reply|next prompt/);
+  socket.receive({type:'cancelled'});
 });

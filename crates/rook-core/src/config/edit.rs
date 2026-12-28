@@ -66,6 +66,96 @@ impl Editor {
         Ok(editor)
     }
 
+    /// Local Desktop only. Never serve this over the daemon or the workspace bridge.
+    pub fn desktop_form(&mut self, input: &str) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct Change {
+            path: Vec<String>,
+            value: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Draft {
+            revision: Option<String>,
+            #[serde(default)]
+            changes: Vec<Change>,
+            toml: Option<String>,
+            #[serde(default)]
+            reveal: bool,
+        }
+        let draft: Draft = serde_json::from_str(input).map_err(|_| "Invalid settings request")?;
+        if draft.toml.is_some() || !draft.changes.is_empty() {
+            if draft.revision.as_deref() != Some(&self.revision()) {
+                return Err("Settings changed on disk. Reload before saving.".into());
+            }
+            if let Some(text) = draft.toml {
+                self.doc = text.parse().map_err(|e: toml_edit::TomlError| e.message().to_owned())?;
+                check_sizes(&self.raw()?)?;
+            }
+            for change in draft.changes {
+                if change.path.is_empty() {
+                    return Err("Missing field".into());
+                }
+                if let Some(value) = change.value {
+                    self.set(&change.path, &value)?;
+                } else {
+                    self.remove(&change.path)?;
+                }
+            }
+            self.save()?;
+        }
+        if draft.reveal {
+            return Ok(json!({"revision":self.revision(),"toml":self.doc.to_string()}));
+        }
+        let raw = self.raw()?;
+        let mut fields = Vec::new();
+        let mut stack = vec![(Vec::<String>::new(), effective(&raw)?)];
+        while let Some((path, node)) = stack.pop() {
+            let mut push = |key: String, value: Value| {
+                let mut child = path.clone();
+                child.push(key);
+                stack.push((child, value));
+            };
+            match node {
+                Value::Object(map) => {
+                    for (key, value) in map {
+                        push(key, value);
+                    }
+                }
+                Value::Array(values) => {
+                    for (i, value) in values.into_iter().enumerate() {
+                        push(i.to_string(), value);
+                    }
+                }
+                value => {
+                    let info = self.field_help(&path, &value);
+                    if !matches!(info.kind.as_str(), "integer" | "number" | "boolean" | "string") {
+                        continue;
+                    }
+                    let sensitive = path.iter().any(|k| {
+                        matches!(
+                            k.as_str(),
+                            "env"
+                                | "headers"
+                                | "key"
+                                | "proxy"
+                                | "password"
+                                | "token"
+                                | "args"
+                                | "command"
+                                | "url"
+                                | "base_url"
+                        )
+                    });
+                    fields.push(json!({"path":path, "value":if sensitive {Value::Null} else {value},
+                        "secret":sensitive, "explicit":at(&raw,&path).is_some(),
+                        "kind":info.kind,"help":info.help,"choices":info.choices}));
+                }
+            }
+        }
+        fields.reverse();
+        Ok(json!({"revision":self.revision(),"fields":fields,"file":self.path}))
+    }
+
     pub fn file_path(&self) -> &Path {
         &self.path
     }
@@ -293,14 +383,15 @@ impl Editor {
             let previous: toml::Value = toml::from_str(original).map_err(|e| e.message().to_owned())?;
             if let Some(models) = previous.get("models").and_then(toml::Value::as_table) {
                 for (field, selection) in [
-                    ("model", &config.agent.model),
-                    ("compaction_model", &config.agent.compaction_model),
-                    ("errand_model", &config.agent.errand_model),
+                    ("agent.model", &config.agent.model),
+                    ("agent.compaction_model", &config.agent.compaction_model),
+                    ("agent.errand_model", &config.agent.errand_model),
+                    ("memory.sleep_model", &config.memory.sleep_model),
                 ] {
                     let alias = selection.trim();
                     if !alias.is_empty() && models.contains_key(alias) && !config.models.contains_key(alias) {
                         return Err(format!(
-                            "agent.{field} still selects removed model {alias:?}. Choose another model or restore the alias before saving."
+                            "{field} still selects removed model {alias:?}. Choose another model or restore the alias before saving."
                         ));
                     }
                 }

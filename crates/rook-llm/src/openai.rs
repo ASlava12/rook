@@ -41,16 +41,19 @@ fn visible_or_native(result: Result<String>, stop: Option<StopReason>, calls: &[
     }
 }
 
-/// Only a clean stop before any answer or native call can qualify.
+const CUT_THINKING: &str = "unterminated [thinking] block in model content (stop=max_tokens)";
+
+/// Only an explicit stop before any answer or native call can qualify.
+/// The boolean marks a confirmed length stop.
 /// The turn owner decides whether it can pay for another generation.
-pub fn unfinished_answer(error: &LlmError) -> Option<&Usage> {
+pub fn unfinished_answer(error: &LlmError) -> Option<(&Usage, bool)> {
     match error.terminal_cause() {
         LlmError::IncompleteResponse {
             provider: "chat completions",
-            reason: UNCLOSED,
+            reason: reason @ (UNCLOSED | CUT_THINKING),
             usage: Some(usage),
             ..
-        } => Some(usage),
+        } => Some((usage, *reason == CUT_THINKING)),
         _ => None,
     }
 }
@@ -262,6 +265,12 @@ impl Provider for OpenAiCompatible {
         }
         let usage_reported =
             wire.usage.as_ref().is_some_and(|u| u.prompt_tokens.is_some() && u.completion_tokens.is_some());
+        let usage = Usage {
+            input_tokens: wire.usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0),
+            output_tokens: wire.usage.as_ref().and_then(|u| u.completion_tokens).unwrap_or(0),
+            cache_read_tokens: wire.usage.as_ref().map(WireUsage::cached).unwrap_or(0),
+            ..Default::default()
+        };
         Ok(crate::Completion {
             dispatch: self.dispatch_identity(),
             usage_reported,
@@ -276,7 +285,22 @@ impl Provider for OpenAiCompatible {
                         if stop_reason == StopReason::MaxTokens && crate::meter::active() {
                             visible.unwrap_or_default()
                         } else {
-                            visible_or_native(visible, wire_stop, &tool_calls)?
+                            visible_or_native(visible, wire_stop, &tool_calls).map_err(|error| {
+                                if wire_stop == Some(StopReason::EndTurn)
+                                    && tool_calls.is_empty()
+                                    && usage_reported
+                                    && matches!(&error, LlmError::Decode(message) if message == UNCLOSED)
+                                {
+                                    LlmError::IncompleteResponse {
+                                        provider: "chat completions",
+                                        reason: UNCLOSED,
+                                        retryable: false,
+                                        usage: Some(usage.clone()),
+                                    }
+                                } else {
+                                    error
+                                }
+                            })?
                         }
                     },
                     tool_calls,
@@ -286,12 +310,7 @@ impl Provider for OpenAiCompatible {
                     reasoning: Vec::new(),
                 },
                 stop_reason,
-                usage: Usage {
-                    input_tokens: wire.usage.as_ref().and_then(|u| u.prompt_tokens).unwrap_or(0),
-                    output_tokens: wire.usage.as_ref().and_then(|u| u.completion_tokens).unwrap_or(0),
-                    cache_read_tokens: wire.usage.as_ref().map(WireUsage::cached).unwrap_or(0),
-                    ..Default::default()
-                },
+                usage,
                 model: wire.model.unwrap_or_else(|| self.model.clone()),
             },
         })
@@ -515,10 +534,11 @@ impl Provider for OpenAiCompatible {
                 Vec::new()
             };
             let tail = visible_or_native(visible.finish(), stop, &calls).map_err(|error| {
-                if stop == Some(StopReason::EndTurn) && !has_tools && usage_reported {
+                if matches!(stop,Some(StopReason::EndTurn | StopReason::MaxTokens)) && !has_tools && usage_reported
+                    && matches!(&error, LlmError::Decode(message) if message == UNCLOSED) {
                     LlmError::IncompleteResponse {
                         provider: "chat completions",
-                        reason: UNCLOSED,
+                        reason: if stop == Some(StopReason::MaxTokens) {CUT_THINKING} else {UNCLOSED},
                         retryable: false,
                         usage: Some(usage.clone()),
                     }

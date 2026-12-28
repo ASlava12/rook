@@ -63,15 +63,18 @@ export function workbench(tools, putDraft) {
   }
   function drawChanges(changes, session) {
     const panel=panels.changes,files=(changes.files||[]).slice(0,256);
-    panel.replaceChildren();toolbar(panel,'Changes recorded for this session');
+    panel.replaceChildren();
     if(!files.length)empty(panel,'changes','No file edits yet','Changes made by this session will appear here.');
     else {
-      panel.append(el('div',{class:'change-summary'},el('span',{},`${files.length} changed ${files.length===1?'file':'files'}`),el('span',{},`+${files.reduce((n,file)=>n+file.lines_added,0)} / −${files.reduce((n,file)=>n+file.lines_removed,0)}`)),
-        ...files.map(file=>el('button',{class:'file-change',type:'button',onclick:()=>capture(session,[file.path])},icon('changes'),el('span',{class:'file-name'},file.path),el('span',{class:'added'},`+${file.lines_added}`),el('span',{class:'removed'},`−${file.lines_removed}`))),
+      toolbar(panel,el('span',{class:'change-summary'},
+        el('span',{},`${files.length} ${files.length===1?'file':'files'}`),
+        el('span',{},`+${files.reduce((n,file)=>n+file.lines_added,0)} / −${files.reduce((n,file)=>n+file.lines_removed,0)}`)));
+      panel.append(
+        ...files.map(file=>el('button',{class:'file-change',type:'button',title:file.path,onclick:()=>capture(session,[file.path])},icon('changes'),el('span',{class:'file-name'},file.path),el('span',{class:'added'},`+${file.lines_added}`),el('span',{class:'removed'},`−${file.lines_removed}`))),
         el('div',{class:'row'},el('button',{type:'button',onclick:()=>capture(session,files.map(file=>file.path))},'Review these changes')));
     }
     if(changes.files?.length>files.length)panel.append(el('p',{class:'muted'},'More paths are available in Session history.'));
-    if(changes.watched===false)panel.append(el('p',{class:'warn'},'Workspace scan was limited; additional command changes may be unrecorded.'));
+    if(changes.watched===false)panel.append(el('p',{class:'warn'},'Limited scan. Some command changes may be missing.'));
     if(changes.written_by_commands?.length)panel.append(el('details',{},el('summary',{},'Paths observed after commands'),el('p',{class:'muted'},'These observations do not provide a saved diff.'),...changes.written_by_commands.slice(0,128).map(path=>el('p',{class:'sub'},path))));
   }
   function capture(session, paths) {
@@ -122,15 +125,29 @@ export function workbench(tools, putDraft) {
     if(tab==='changes'&&review)return;
     request(`/api/sessions/${encodeURIComponent(session)}/${tab==='changes'?'changes':'context'}`,undefined,session,tab,reply=>tab==='changes'?drawChanges(reply,session):drawContext(reply));
   }
+  // Auto-open only when the inspector fits beside the conversation. A manual
+  // choice survives terminal and sidebar resizes.
+  const layout = $('#view');
+  function autoVisible(){
+    return !!state.chat.session && layout.clientWidth>1000 && layout.dataset.dock!=='maximized';
+  }
+  const resize = new ResizeObserver(()=>{
+    if(disposed||chosenVisibility||!root.isConnected||shown===autoVisible())return;
+    shown=autoVisible();
+    root.hidden=!shown;
+    $('#inspector-toggle')?.setAttribute('aria-expanded',String(shown));
+    if(shown)load();else cancel();
+  });
+  resize.observe(layout);
   function update() {
     const session=state.chat.session, changed=session!==owner;
     if(changed){cancel();owner=session;review=null;Object.entries(panels).forEach(([name,node])=>{if(name!=='tools')node.replaceChildren();});
-      if(!chosenVisibility)shown=!!session&&!window.matchMedia('(max-width:1180px)').matches;
+      if(!chosenVisibility)shown=autoVisible();
       root.hidden=!shown;$('#inspector-toggle')?.setAttribute('aria-expanded',String(shown));}
     if(changed||previousBusy!==state.chat.busy){if(tab==='changes')review=null;load();}
     root.hidden=!shown;$('#inspector-toggle')?.setAttribute('aria-expanded',String(shown));
     previousBusy=state.chat.busy;schedule();
   }
   root.addEventListener('keydown',event=>{if(event.key==='Escape'&&!event.defaultPrevented){event.preventDefault();toggle(false);}});
-  return {root,update,toggle,dispose:()=>{disposed=true;cancel();}};
+  return {root,update,toggle,dispose:()=>{disposed=true;resize.disconnect();cancel();}};
 }

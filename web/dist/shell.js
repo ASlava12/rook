@@ -72,7 +72,17 @@ export function workspaceShell(openSession) {
       el('span', { class:'session-age' }, attention.has(row.id) ? 'Waiting for you' : `${ago(row.updated_at)}${row.workspace&&row.workspace!==workspace?` · ${folderName(row.workspace)}`:''}${row.parent ? ' · branch' : ''}`)))));
     if (!rows.length) $('#recent-sessions').append(el('p', { class:'sidebar-empty' }, loaded ? 'Your sessions will appear here.' : 'Loading sessions…'));
   }
+  let lastTerminal;
   function update() {
+    if(window.rookDesktop){
+      const ctx={workspace:state.chat.workspace||'',session:state.chat.session||'',active:state.tab==='chat'};
+      if(JSON.stringify(ctx)!==lastTerminal){
+        window.rookDesktop.context({...ctx,adopt:!!state.chat.adoptTerminal});
+        lastTerminal=JSON.stringify(ctx);
+      }
+      state.chat.adoptTerminal=false;
+      $('#local-terminal').hidden=!ctx.active;
+    }
     const session = state.chat.session, item = recent.find(row => row.id === session);
     $('#workspace-name').textContent = folderName(state.chat.workspace || healthWorkspace);
     $('#workspace-location').title = state.chat.workspace || healthWorkspace || 'Choose a project';

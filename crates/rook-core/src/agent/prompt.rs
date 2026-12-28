@@ -427,7 +427,7 @@ impl<'a> AgentLoop<'a> {
         if !self.rook.config.memory.enabled {
             return None;
         }
-        let facts = self.rook.recall(prompt, self.rook.config.memory.context_budget_tokens).ok()?;
+        let facts = self.rook.recall_for_agent(prompt, self.rook.config.memory.context_budget_tokens).ok()?;
         if facts.is_empty() {
             return None;
         }

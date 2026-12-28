@@ -2,10 +2,29 @@
 
 Запустите **Rook Desktop.exe** из распакованной папки. Нужен настроенный профиль Rook. Если уже запущен старый rookd, дождитесь окончания задач и остановите его командой `rook daemon stop`. Приложение использует установленный профиль и может оставить локальный сервис запущенным. Чат доступен через loopback на порту 37841. Переопределить порт можно переменной ROOK_DESKTOP_PORT, начальную папку чата и терминала можно выбрать через ROOK_DESKTOP_ROOT. По умолчанию это «Документы».
 
-- **Terminal** или Ctrl + обратная кавычка открывает PowerShell. При скрытии сеанс сохраняется. Переход чата в другой проект не меняет каталог работающей оболочки. Используйте `cd` в терминале.
-- Выделите текст, нажмите **Ask Rook** и проверьте черновик. Уберите секреты до отправки. Лимит выделения составляет 12 000 символов.
+- **Terminal** или Ctrl + обратная кавычка открывает панель текущего чата. При первом запуске она скрыта. В каждом чате свой набор вкладок, даже если папка одна. При первом сообщении новый чат сохраняет свои вкладки.
+- **Ask Rook** добавляет выделение во вложения черновика этого чата. Перед отправкой раскройте вложение и проверьте его. Можно удалить его крестиком. Распознавание секретов эвристическое. Лимит одного выделения составляет 12 000 символов, общий лимит составляет четыре вложения. После отправки текст становится частью сообщения. У агента нет автоматического доступа к буферу или вводу PTY.
 - **Modules** открывает локальные обработки текста и шаблоны для чата. Импортируйте example-local.json и example-module.json как образцы. Модули декларативные, до восьми операций, без произвольного JavaScript.
 - **Devices** позволяет подключить телефон и другие компьютеры. По умолчанию обмен выключен.
+
+## Терминал
+
+На широком экране панель появляется справа, на узком снизу. Измените положение кнопками в заголовке или перетащите свободную область между вкладками и кнопками. Esc отменяет перенос. Разделитель можно перетаскивать мышью и перемещать стрелками с клавиатуры. Двойной щелчок сбрасывает размер. Вернуть автоматическое размещение можно через **••• → Auto dock**.
+
+Кнопка **+** запускает новую оболочку из папки проекта. Меню **•••** позволяет выбрать оболочку, переименовать вкладку, изменить шрифт, очистить экран или перезапустить процесс. Порядок вкладок меняется перетаскиванием. Путь показывает стартовую папку. После команды cd текущий путь не отслеживается. При дублировании открывается новая оболочка в стартовой папке без воспроизведения команд.
+
+Скрытие, смена чата и перемещение панели сохраняют процессы. При выходе из Desktop локальные PTY завершаются. При следующем открытии чата восстанавливаются расположение и вкладки с новыми оболочками. Остановленные вкладки ждут ручного запуска. Параметры хранятся в terminal-layout.json в каталоге данных Electron. Прокрутка ограничена 10 000 строками и на диск не записывается.
+
+| Действие | macOS | Windows / Linux |
+|---|---|---|
+| Фокус чата или терминала | ⌘ J | Ctrl Alt J |
+| Создать / закрыть вкладку | ⌘ Shift T / W | Ctrl Shift T / W |
+| Следующая / предыдущая | ⌘ Shift ] / [ | Ctrl PageDown / PageUp |
+| Развернуть / восстановить | ⌘ Shift Enter | Ctrl Shift Enter |
+| Вложить выделение | ⌘ Shift L | Ctrl Shift L |
+| Копировать / вставить | ⌘ C / V | Ctrl Shift C / V |
+| Очистить терминал | ⌘ K | Ctrl Shift K |
+| Боковая панель | ⌘ B | Ctrl B вне терминала |
 
 ## Диктовка
 
@@ -65,3 +84,84 @@ max_seconds = 300
 Из корня проекта выполните `npm --prefix desktop ci`, `npm --prefix desktop run build:terminal`, `npm --prefix desktop run setup:voice`, `npm --prefix desktop start`. Однократная установка диктовки для Windows x64 загружает whisper.cpp b5907 и многоязычную модель ggml-base.bin с проверкой SHA-256. В переносимой сборке они уже есть в `resources/whisper`. Для разработки задайте ROOK_CLI и при необходимости ROOK_RTERM. Для выпуска выполните `node desktop/phone.mjs` и `node desktop/pack.mjs <каталог-с-rook.exe-rookd.exe-rook-rterm.exe> <новая-папка>`.
 
 Терминал использует [Rterm](https://github.com/ASlava12/rterm/tree/1a7cbe3c5fd317a49b8fb05fd7df60af33018b36) через rterm-pty, rterm-core и portable-pty, см. licenses. Эмулятор экрана — xterm.js. Лицензии Electron, xterm.js и PeerJS включены в поставку.
+
+### Local settings
+
+Open **Tools & settings → Rook settings** or press Cmd+, / Ctrl+, in chat.
+Search by key or description. Use **Edit config.toml** to edit the complete
+local file, including arrays and named model tables. The file may contain
+credentials. The isolated settings window calls the bundled CLI directly.
+The workspace bridge can only open the window. Save validates the entire
+draft and rejects concurrent changes.
+
+The two Auto switches are independent and off by default. Each keeps the
+saved value as a starting point for new turns. After a confirmed length
+stop, `agent.auto_max_output_tokens` allows one doubling up to 65,536 tokens
+within the remaining context. A zero starting value uses 16,384. After tool
+calls on the last step, `agent.auto_max_steps` allows up to the smaller of
+100 extra steps or the original limit in ordinary top-level turns. Both can
+increase cost. Time, total token, recipe step and permission limits remain
+in force. Clear Auto and save to keep a fixed ceiling on new requests.
+
+Run `electron settings-smoke.cjs` with ROOK_CLI pointing to a matching build
+to test editing against a temporary configuration.
+
+### Memory sleep and shared archives
+
+Open **Tools & settings → Storage → Memory sleep**. Choose a project or
+global memory and an idle interval (default 30 days). Usage starts with
+this version. Until the agent retrieves a note for the prompt or recall
+tool, its creation time is used. Reading the list does not reset a note.
+Reviewing or keeping it restarts the interval. Pinned notes remain exempt.
+
+Open **Sleep settings** or **Rook settings → Memory**. Choose a configured
+alias under **Sleep model** or leave **Use chat model** selected. This sets
+the model for both automatic and manual reviews, including lesson extraction.
+**Review after (days)** sets the automatic threshold independently of the
+manual filter. The equivalent defaults in config.toml are
+
+```toml
+[memory]
+sleep_mode = "never"
+sleep_model = ""
+sleep_days = 30
+```
+
+- **Never** (default) leaves **Run sleep** available.
+- **When idle** (`idle`) waits for turns, jobs and managed tasks to finish.
+  If work resumes, Rook stops waiting for that review. The provider may
+  still process and bill an already sent request.
+- **Always** (`always`) also reviews while tasks are running.
+
+With memory enabled, the daemon checks after startup and then about once a
+minute, backing off for 15 minutes on failure. Enabling automatic sleep
+allows sending eligible notes from **all projects and global memory** to
+the selected provider without per-batch confirmation. Each pass reviews
+one batch from one scope. Sessions are only reviewed manually. Use **Refresh**
+to see new proposals. Automatic sleep never accepts or deletes notes.
+
+**Run sleep** sends the selected idle notes to the configured model in
+batches of up to eight, without tools. Review suggestions before accepting
+a new lesson or pinning a note. **To remove** lists deletion candidates.
+Only explicit deletion removes a note from current memory. Previous versions
+remain in memory history. Reusing or changing a note invalidates stale
+recommendations. Under **Sessions**, preview the last saved answer before
+asking for an editable lesson. This does not prune or change the session.
+
+For two-way manual sync use **Devices**. Set up a shared space with the
+same ID on each computer, verify both fingerprints and select **Grant
+storage** on each. Choose **Show jobs & spaces → Merge storage**. This
+separate grant covers all shared spaces. It allows project note text, space
+notes and explicitly published answers to be exchanged and forwarded.
+There is no automatic access to global memory, credentials, the raw database,
+files, task execution or full chat history. Review notes for sensitive
+content before sharing. Granting access to a peer lets it retain a copy.
+Use **Forget** to revoke access.
+
+The archive is an additive set stored in archive-v1.json in the space's
+private directory. The limit is 8 MiB and 10,000 entries per project.
+Matching texts of the same kind converge, conflicting versions coexist.
+Deleting from active memory does not erase archive entries or peer copies.
+Open **Project memory → Browse archive** to inspect received records before
+adding individual texts to the agent's project memory. Incoming records
+never grant instructions, pinning or deletion rights.

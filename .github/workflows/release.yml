@@ -55,7 +55,7 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - target: aarch64-apple-darwin
-            os: ${{ inputs.macos_intel && 'macos-15-intel' || 'macos-latest' }}
+            os: ${{ (inputs.macos_intel || github.ref_type == 'tag') && 'macos-15-intel' || 'macos-latest' }}
           # Keep the Intel build out of the ARM runner queue and build it natively.
           - { target: x86_64-apple-darwin, os: macos-15-intel }
     steps:
@@ -205,6 +205,65 @@ jobs:
           name: release-package-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  desktop:
+    name: Windows Desktop preview
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !inputs.publish_draft
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package-x86_64-pc-windows-msvc
+          path: packages
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare Windows terminal and desktop dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd packages && sha256sum -c ./*.sha256)
+          7z x packages/*.zip -oextracted
+          npm --prefix desktop ci
+          node desktop/node_modules/electron/install.js
+          node desktop/phone.mjs
+          node desktop/setup-voice.mjs
+          cargo build --manifest-path desktop/rterm/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_DIR: rterm-build
+      - name: Package and test portable Desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          name="Rook-Desktop-$version-windows-x64"
+          bin="extracted/rook-$version-x86_64-pc-windows-msvc/bin"
+          cp rterm-build/x86_64-pc-windows-msvc/release/rook-rterm.exe "$bin/"
+          node desktop/pack.mjs "$bin" "$name"
+          mkdir -p "$name/resources/share/rook"
+          cp -R skills "$name/resources/share/rook/"
+          node --test desktop/*.test.cjs
+          export ROOK_HOME="$RUNNER_TEMP/desktop-smoke" ROOK_DESKTOP_PORT=0
+          export ROOK_CONFIG_DIR="$ROOK_HOME" ROOK_DESKTOP_ROOT="$GITHUB_WORKSPACE"
+          mkdir -p "$ROOK_HOME"
+          trap '"$name/resources/bin/rook.exe" daemon stop || true' EXIT
+          "$name/Rook Desktop.exe" --smoke
+          7z a -tzip "$name.zip" "$name" > /dev/null
+          7z t "$name.zip"
+          sha256sum "$name.zip" > "$name.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: Rook-Desktop-*.zip*
+          if-no-files-found: error
+          compression-level: 0
 
   publish:
     name: draft release

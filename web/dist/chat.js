@@ -1,3 +1,6 @@
+import {historyRow,readConversation} from './chat-history.js';
+import {checkSummary,disclosure,turnDetails} from './turn-summary.js';
+import {renderClips,terminalFiles,clearClips} from './terminal-context.js';
 // The chat: one socket for the tab's lifetime, a session that can be resumed,
 // a turn that can be stopped, and the agent's questions answered in place.
 import { $, el, api, ago, md, state, nav, notify, askToNotify, jsonWithin } from './lib.js';
@@ -137,6 +140,63 @@ function block(kind, ...kids) {
   return n;
 }
 
+// The marker owns its asynchronous reads. A later snapshot or navigation
+// detaches it, so a late page cannot be inserted into another conversation.
+function historyMarker(out,session,replay){
+  const button=el('button',{class:'older-messages',type:'button'},'Loading conversation…');
+  out.append(button);
+  let cursor={replay};
+  const owns=()=>button.isConnected&&chatOut()===out&&state.chat.session===session;
+  async function load(initial){
+    if(!owns()||button.disabled)return;
+    button.disabled=true;
+    try{
+      const page=await readConversation(session,owns,cursor);
+      if(!page||!owns())return;
+      const nodes=page.items.map(e=>historyRow(session,e)).filter(Boolean);
+      let bytes=0;
+      for(const row of [...out.children,...nodes])bytes+=Number(row.dataset.modelCharacters||0);
+      if(out.childElementCount+nodes.length>MAX_SCROLLBACK_BLOCKS||bytes>MAX_SCROLLBACK_MODEL_CHARACTERS){
+        button.textContent='Earlier messages in Session history';
+        button.onclick=()=>nav.go('sessions');
+        return;
+      }
+      const following=initial&&scrollFollow?.before();
+      const anchor=button.nextElementSibling;
+      const y=anchor?.getBoundingClientRect().top;
+      button.after(...nodes);
+      cursor={before:page.before,replay:page.replay};
+      if(cursor.before==null)button.remove();
+      else button.textContent='Load earlier messages';
+      if(following)scrollFollow.latest();
+      else if(anchor)out.scrollTop+=anchor.getBoundingClientRect().top-y;
+    }catch(error){
+      if(owns()){button.textContent='Retry loading conversation';button.title=error.error||String(error);}
+    }finally{button.disabled=false;}
+  }
+  button.onclick=()=>load(false);
+  return load(true);
+}
+
+function reasoning(text){
+  finishModel();
+  const out=chatOut();
+  if(!out||!text)return;
+  // A reasoning delta may be only one token. Counting it as a message
+  // used to evict the entire conversation during a single long response.
+  const last=out.lastElementChild;
+  const length=Number(last?.dataset.reasoningLength);
+  if(last?.className==='think'&&length+text.length<=65536){
+    const following=scrollFollow?.before();
+    last.firstElementChild.lastElementChild.firstChild.appendData(text);
+    last.dataset.reasoningLength=String(length+text.length);
+    if(following)scrollFollow.latest();
+    return;
+  }
+  const node=block('think',disclosure('Reasoning',text));
+  if(node)node.dataset.reasoningLength=String(text.length);
+}
+
 function say(kind, text) {
   finishModel();
   return block(kind, text);
@@ -238,8 +298,32 @@ function working() {
   renderStopRetry();
 }
 
+let routeBlocked = null;
+const blockedKey = 'rook:blocked-model-prompt';
+try {
+  const saved = retryPrompt.candidate();
+  if (saved && sessionStorage.getItem(blockedKey) === saved.id) routeBlocked = saved;
+} catch { /* Tab storage can be disabled. */ }
+function setRouteBlocked(frame) {
+  routeBlocked = frame;
+  try {
+    if (frame) sessionStorage.setItem(blockedKey, frame.id);
+    else sessionStorage.removeItem(blockedKey);
+  } catch { /* Keep recovery available in this window. */ }
+}
+let confirmingRoute = false;
 function renderPromptRetry() {
-  const visible = !!retryPrompt.candidate() && !state.chat.busy;
+  const retry = $('#retry-prompt');
+  const pending = retryPrompt.candidate();
+  if (retry) {
+    const blocked = pending && routeBlocked === pending;
+    retry.textContent = blocked ? 'Confirm model and retry' : 'Retry saved prompt';
+    retry.title = blocked ? 'Review the model connection before resending' : 'Resend the exact previous prompt and caller ID after uncertain delivery';
+    retry.disabled = confirmingRoute;
+  }
+  if ($('#discard-prompt')) $('#discard-prompt').disabled = confirmingRoute;
+  if (routeBlocked && routeBlocked !== pending) setRouteBlocked(null);
+  const visible = !!pending && !state.chat.busy;
   for (const id of ['#retry-prompt', '#discard-prompt']) {
     const button = $(id);
     if (button) button.hidden = !visible;
@@ -362,9 +446,19 @@ export function connect() {
         const visible = out ? [...out.querySelectorAll('[data-input-key]')] : [];
         const candidates = [...retainedInputs, ...visible.map(node => [node.dataset.inputKey, node])];
         retainedInputs = new Map(candidates.filter(([key]) => active.has(key)));
-        if (out) out.replaceChildren();
-        callStatus = null; pendingCalls = [];
+        const prompt=state.chat.session===e.session && out && [...out.children].findLast(row=>row.className==='you');
         state.chat.session = e.session;
+        if(out){
+          if(prompt){
+            // Replace only this turn. Keep the submitted prompt and all
+            // completed turns, even if the latest prompt is not yet durable.
+            while(prompt.nextSibling)prompt.nextSibling.remove();
+          }else{
+            out.replaceChildren();
+            if(scrollFollow?.viewport===out)void historyMarker(out,e.session,true);
+          }
+        }
+        callStatus = null; pendingCalls = [];
         state.chat.spent = null; state.chat.context = null; state.chat.modelRequest = null;
         state.chat.waiting = false;
         if (e.running) working(); else done();
@@ -373,7 +467,7 @@ export function connect() {
         renderSettings(); renderPicker(); refreshModelSelection(e.session);
         break;
       }
-      case 'started': finishModel(false); if (state.chat.session !== e.session) resetExtensions(); clearPendingCalls(); goalGeneration = null; goalObserved = false; turnId = null; retryPrompt.started(e.session); state.chat.session = e.session; state.chat.spent = null; state.chat.context = null; state.chat.modelRequest = null; renderSettings(); renderPicker(); refreshModelSelection(e.session); break;
+      case 'started': finishModel(false); if (state.chat.session !== e.session) resetExtensions(); clearPendingCalls(); goalGeneration = null; goalObserved = false; turnId = null; retryPrompt.started(e.session); state.chat.adoptTerminal = !state.chat.session; state.chat.session = e.session; state.chat.spent = null; state.chat.context = null; state.chat.modelRequest = null; renderSettings(); renderPicker(); refreshModelSelection(e.session); break;
       // Joined a turn this page did not start. Said out loud either way: a
       // page that quietly starts streaming looks like it is answering
       // something you did not ask, and one that says nothing after asking
@@ -412,12 +506,13 @@ export function connect() {
         state.chat.spent = null; state.chat.context = null; state.chat.modelRequest = null;
         working(); renderSettings(); break;
       case 'text': saidByModel(e.text); break;
-      case 'reasoning': say('think', e.text); break;
+      case 'reasoning': reasoning(e.text); break;
       case 'activity': {
         const a = e.state;
         const phase = activityPhase(a);
         const text = `${a.session}: ${phase}${a.operation ? ` · ${a.operation}` : ''}; no observed progress for ${a.idle_secs}s (notice after ${a.threshold_secs}s)`;
-        say(a.stalled ? 'err' : 'stat', text);
+        if (phase==='finished'&&!a.stalled) block('stat',disclosure('Finished',text));
+        else say(a.stalled ? 'err' : 'stat', text);
         const notice = `${a.session}:${a.generation}:${a.last_progress_at}:${a.notifications}`;
         if (a.stalled && a.owner_live && state.chat.activityNotice !== notice) {
           state.chat.activityNotice = notice;
@@ -446,7 +541,11 @@ export function connect() {
       case 'context': state.chat.context = e; renderSettings(); break;
       case 'remembered': say('stat', `remembered: ${e.text}`); break;
       case 'forgot': say('stat', `forgot: ${e.text}`); break;
-      case 'failed': retryPrompt.disconnected(); say('err', e.message); done(); break;
+      case 'failed':
+        if (retryPrompt.sending() && e.message?.includes('selected model route or credential source changed')) {
+          setRouteBlocked(retryPrompt.candidate());
+        }
+        retryPrompt.disconnected(); say('err', e.message); done(); break;
       case 'error': say('err', e.message); break;
       case 'cancelled': retryPrompt.disconnected(); say('stat', '[stopped]'); done(); break;
       case 'interjected':
@@ -484,20 +583,16 @@ export function connect() {
         }
         // What it wrote, before what it cost: a turn that says it did the work
         // and one that did it read the same from the outside.
-        const wrote = e.files_changed || [];
-        if (wrote.length) {
-          say('stat', wrote.length === 1 ? `wrote ${wrote[0]}`
-            : `wrote ${wrote.length} files: ${wrote.slice(0, 5).join(', ')}` +
-              (wrote.length > 5 ? `, and ${wrote.length - 5} more` : ''));
-        }
-        say('stat', `[${e.steps} steps · ${e.input_tokens} in / ${e.output_tokens} out` +
-          (e.compactions ? ` · ${e.compactions} compactions` : '') +
-          (e.delegated.length ? ` · ${e.delegated.length} sub-agent(s)` : '') + ']');
+        block('stat',turnDetails(e));
         // Sorted by what they are: a decision is settled, an open question is
         // waiting for whoever reads this — and is worth a notification.
         for (const d of e.decisions || []) block('decided', el('span', { class: 'tag' }, 'decided'), ' ', d);
-        for (const q of e.open_questions || []) block('open', el('span', { class: 'tag' }, 'open question'), ' ', q);
-        if ((e.open_questions || []).length) notify('rook: an open question', e.open_questions[0]);
+        for (const q of e.open_questions || []) {
+          const label=checkSummary(q);
+          if(label)block('open',disclosure(label,q));
+          else block('open', el('span', { class: 'tag' }, 'open question'), ' ', q);
+        }
+        if ((e.open_questions || []).length) notify('rook: an open question', checkSummary(e.open_questions[0]) || e.open_questions[0]);
         done();
         break;
       }
@@ -793,13 +888,14 @@ async function refreshModelSelection(session) {
   } catch { /* Older daemons have no durable model-selection endpoint. */ }
 }
 let pendingModelPick = null;
-async function pickSessionModel(model, retry = false, effort = null) {
+async function pickSessionModel(model, retry = false, effort = null, expected = null) {
   const session = state.chat.session;
   if (!session) { send({ type: 'setting', name: 'model', value: model }); if(effort) send({type:'setting',name:'effort',value:effort}); return true; }
   try {
     if (!retry) {
       if (pendingModelPick) throw new Error('Retry or discard the previous model selection first.');
-      const view = await api(`/api/sessions/${encodeURIComponent(session)}/model-selection`);
+      const view = expected ?? await api(`/api/sessions/${encodeURIComponent(session)}/model-selection`);
+      if (state.chat.session !== session) return false;
       pendingModelPick = { session, request: { id: crypto.randomUUID(), expected_revision: view.revision, model, ...(effort ? {effort} : {}) } };
     }
     const pick = pendingModelPick;
@@ -808,6 +904,8 @@ async function pickSessionModel(model, retry = false, effort = null) {
     if (pendingModelPick !== pick) return false;
     pendingModelPick = null;
     if (session !== state.chat.session) return true;
+    if (routeBlocked?.session === session) setRouteBlocked(null);
+    renderPromptRetry();
     state.chat.settings.model = receipt.model;
     if(receipt.effort) state.chat.settings.effort = receipt.effort;
     state.chat.modelPickNotice = `${receipt.model}${receipt.effort ? ` / ${receipt.effort}` : ''} saved as revision ${receipt.revision}; applies at the next turn boundary.`;
@@ -824,12 +922,29 @@ function renderSettings() {
   const s = state.chat.settings;
   if (!bar || !s) return;
   const pick = (name, values, selected) => el('label', {},
-    `${name === 'effort' ? 'requested effort' : name} `,
-    el('select', { onchange: (e) => name === 'model' ? pickSessionModel(e.target.value) : name === 'effort' && state.chat.session ? pickSessionModel(s.model, false, e.target.value) : send({ type: 'setting', name, value: e.target.value }) },
+    name+' ',
+    el('select', { title:name==='effort'?'Requested effort':name, onchange: (e) => name === 'model' ? pickSessionModel(e.target.value) : name === 'effort' && state.chat.session ? pickSessionModel(s.model, false, e.target.value) : send({ type: 'setting', name, value: e.target.value }) },
       values.map(v => el('option', { value: v, selected: v === selected }, v))));
-  const spent = state.chat.spent;
+  const {spent,context,modelRequest,modelPickNotice:notice}=state.chat;
+  const selected=notice?.startsWith('Selected:');
+  const metrics=$('#request-info');
+  const summary=$('#request-summary');
+  if(metrics && summary){
+    const percent=context?.size>0 ? Math.round(context.used/context.size*100) : null;
+    summary.textContent=percent===null?'Usage':'Context '+percent+'%';
+    summary.hidden=!(selected||context||modelRequest||spent);
+    metrics.replaceChildren(...[
+      selected && el('div',{},notice),
+      modelRequest && el('div',{'data-testid':'model-request'},
+        `Last request (${modelRequest.model}): requested ${modelRequest.requested_effort}; ${modelRequest.effort}`),
+      context && el('div',{},`Context: ${context.used} / ${context.size} tokens`),
+      spent && el('div',{},`${spent.input_tokens} in / ${spent.output_tokens} out`+
+        (spent.cached_tokens ? ` (${spent.cached_tokens} cached)` : '')),
+    ].filter(Boolean));
+  }
   const controls = [
-    state.chat.modelPickNotice ? el('span', { class: 'sub', 'aria-live': 'polite' }, state.chat.modelPickNotice) : null,
+    selected && notice.includes('queued for next turn') ? el('span',{class:'sub'},'Queued for next turn') : null,
+    notice && !selected ? el('span', { class: 'sub', 'aria-live': 'polite' }, state.chat.modelPickNotice) : null,
     pendingModelPick ? el('button', { onclick: () => pickSessionModel(pendingModelPick.request.model, true) }, 'Retry model selection') : null,
     pendingModelPick ? el('button', { onclick: () => { pendingModelPick = null; state.chat.modelPickNotice = 'Local retry discarded; inspect the saved selection before choosing again.'; renderSettings(); } }, 'Discard retry') : null,
     pick('stance', s.stances && s.stances.length ? s.stances : [s.mode], s.mode),
@@ -845,17 +960,9 @@ function renderSettings() {
     (() => {
       const named = s.models || [];
       const all = named.includes(s.model) ? named : [s.model, ...named];
-      return all.length > 1 ? pick('model', all, s.model) : null;
+      return all.length > 1 ? pick('model', all, s.model) : s.model ? el('span',{class:'single-model'},s.model) : null;
     })(),
-    // Beside the settings rather than in the transcript: it changes on every
-    // step, and a running total that scrolled away would be no use.
-    state.chat.modelRequest ? el('span', { class: 'sub', 'data-testid': 'model-request' },
-      `last request (${state.chat.modelRequest.model}): requested ${state.chat.modelRequest.requested_effort}; ${state.chat.modelRequest.effort}`) : null,
-    state.chat.context ? el('span', { class: 'sub' },
-      `context ${state.chat.context.used} / ${state.chat.context.size} tokens`) : null,
-    spent ? el('span', { class: 'sub' },
-      `${spent.input_tokens} in / ${spent.output_tokens} out` +
-      (spent.cached_tokens ? ` (${spent.cached_tokens} cached)` : '')) : null];
+  ];
   bar.replaceChildren(...controls.filter(node => node !== null));
 }
 
@@ -936,28 +1043,12 @@ export async function resume(session) {
   if (!session) return;
   await restoreExtensions(session);
   if (!ownsHistory()) return;
-  try {
-    const { items } = await api(`/api/sessions/${session}/history`);
-    if (!ownsHistory()) return;
-    for (const e of items) {
-      if (e.kind === 'user') say('you', `› ${e.body}`);
-      else if (e.kind === 'assistant') { saidByModel(e.body); finishModel(); }
-      else if (e.kind === 'tool-call' || e.kind === 'tool-result') block('tool', savedToolCard(session, e));
-      // `wrote` is JSON for `changes` to read, not prose for anybody. The same
-      // question is `note_is_for_a_person` in rook-core, which the window asks.
-      // New daemons classify notes centrally. Keep the old exclusion only for
-      // historical servers that predate that additive wire field.
-      else if (e.kind === 'note' && !e.internal && !(e.internal===undefined&&['wrote', 'rook:extension-ui:v1', 'rook:model-aux:v1', 'rook:model-attempt:v1', 'rook:model-delegation:v1', 'compaction usage', 'branch summary usage'].includes(e.label))) {
-        if(e.label==='rook:agent-message:v1'){
-          try{const message=JSON.parse(e.body);block('agent',el('div',{class:'peer-message'},el('strong',{},`Agent ${String(message.from||'peer').slice(0,8)}`),el('p',{},String(message.text||''))));}
-          catch{say('agent','Saved agent message has a longer body. Open Session history to read it.');}
-        }else say('stat',`${e.label}: ${e.body}`);
-      }
-    }
-    say('stat', `— ${items.length} earlier entries; the next prompt continues this session —`);
-  } catch (e) {
-    if (ownsHistory()) say('err', e.error || String(e));
-  }
+  if(!out)return;
+  if(scrollFollow?.viewport===out)return historyMarker(out,session,false);
+  try{
+    const page=await readConversation(session,ownsHistory);
+    if(page&&ownsHistory())out.append(...page.items.map(e=>historyRow(session,e)).filter(Boolean));
+  }catch(error){if(ownsHistory())say('err',error.error||String(error));}
 }
 
 // What follows the last `@` of the word the caret is in, or null when no file
@@ -1064,12 +1155,39 @@ export async function renderChat() {
       el('button', {onclick:()=>drainAction({action:'start', id:crypto.randomUUID(), timeout_secs:300, restart:true})}, 'Drain and restart'),
       el('button', {onclick:()=>{if(drainId)drainAction({action:'cancel', id:drainId});}}, 'Cancel observed drain')), drainStatus);
   const input = el('textarea', { id: 'chat-input' , rows: 2, 'aria-label': 'Prompt', placeholder: 'Ask Rook to build, fix, or explain something…', autofocus: true }, state.chat.draft || '');
-  const sendButton = el('button', { id: 'send', type: 'submit' }, 'Send');
+  const sendButton = el('button', { id: 'send', type: 'submit', title:'Enter to send · Shift Enter for a new line' }, 'Send');
   const followupButton = el('button', { type: 'submit', value: 'follow_up', title: 'Start a separate turn after this turn or goal finishes' }, 'Queue follow-up');
   const retryButton = el('button', { id: 'retry-prompt', type: 'button', hidden: true,
     title: 'Resend the exact previous prompt and caller ID after uncertain delivery',
-    onclick: () => {
-      if (state.chat.busy) return;
+    onclick: async () => {
+      const pending = retryPrompt.candidate();
+      if (!pending || state.chat.busy || confirmingRoute) return;
+      if (pending === routeBlocked) {
+        const session = pending.session;
+        if (!session || session !== state.chat.session) {
+          say('err', 'Open the original session to confirm its model.');
+          return;
+        }
+        confirmingRoute = true;
+        renderPromptRetry();
+        const current = () => retryPrompt.candidate() === pending && session === state.chat.session && !state.chat.busy && retryButton.isConnected;
+        try {
+          const view = await api(`/api/sessions/${encodeURIComponent(session)}/model-selection`);
+          if (!current()) return;
+          if (!view.selected || pendingModelPick) {
+            say('err', 'Resolve the session model selection before retrying.');
+            return;
+          }
+          if (!confirm(`The route or credential source for “${view.selected}” changed. Check its connection in Settings before proceeding.\n\nTrust the current connection and resend the saved prompt with session context?`)) return;
+          if (!await pickSessionModel(view.selected, false, null, view) || !current()) return;
+        } catch (error) {
+          say('err', error.error || error.message || String(error));
+          return;
+        } finally {
+          confirmingRoute = false;
+          renderPromptRetry();
+        }
+      }
       const frame = retryPrompt.retry();
       if (!frame) return;
       send(frame);
@@ -1134,7 +1252,7 @@ export async function renderChat() {
     if(state.chat.connection==='project'){connectionChanged({kind:'project'});return;}
     if (loadingAttachments) return;
     let files;
-    try { files = admitDraftFiles(attachmentsInput.files?.length ? attachmentsInput.files : retainedDraftFiles,
+    try { files = admitDraftFiles([...(attachmentsInput.files?.length ? attachmentsInput.files : retainedDraftFiles), ...terminalFiles()],
       state.chat.historicalAttachments || []); }
     catch (error) { say('err', String(error)); return; }
     const text = input.value.trim() || (recipePath.value.trim() ? `Run recipe ${recipePath.value.trim()}` : files.length ? 'Analyse the attachments' : '');
@@ -1218,6 +1336,7 @@ export async function renderChat() {
       say('stat', 'Browser storage could not retain this prompt across reloads; keep this tab open to retry it.');
     }
     send(message);
+    clearClips();
     input.value = '';
     state.chat.draft = '';
     attachmentsInput.value = '';
@@ -1233,7 +1352,7 @@ export async function renderChat() {
     if (state.chat.busy) return;
     say('you', `› ${text}`);
     working();
-  } }, input,naming,historicalAttachments,pendingFiles,
+  } }, input,naming,historicalAttachments,pendingFiles,el('div',{id:'terminal-clips'}),
   el('div',{class:'composer-toolbar'},
     el('button',{type:'button',class:'icon-button','aria-label':'Attach images or text files',title:'Attach images or text files',onclick:()=>attachmentsInput.click()},icon('paperclip')),
     ...(window.rookDesktop?.dictate ? [el('button',{id:'dictate',type:'button',class:'icon-button',
@@ -1253,7 +1372,10 @@ export async function renderChat() {
         }catch(error){say('stat',error.message);}
         finally{button.disabled=false;}
       }},icon('mic'))] : []),
-    el('details',{class:'composer-more'},el('summary',{},'Options'),el('div',{class:'composer-options'},outputSettings,presets)),
+    el('button',{class:'composer-more',type:'button',popovertarget:'composer-options'},'Options'),
+    el('div',{class:'composer-options',id:'composer-options',popover:'auto',onkeydown:e=>{
+      if(e.key==='Enter'&&e.target.tagName==='INPUT')e.preventDefault();
+    }},outputSettings,presets),
     el('span',{class:'toolbar-spacer'}),followupButton,stopButton,sendButton),
   el('div',{class:'composer-recovery'},retryButton,discardButton,retryStopButton,discardStopButton));
   // Naming a file meant knowing the path and typing it, which in a browser
@@ -1316,7 +1438,12 @@ export async function renderChat() {
     el('div',{class:'row'},el('button',{onclick:()=>copyAnswer(false)},'Copy last answer'),el('button',{onclick:()=>copyAnswer(true)},'Copy internal summary'),
       el('button',{onclick:async()=>{if(!state.chat.session)return;try{const results=await api(`/api/sessions/${encodeURIComponent(state.chat.session)}/delegated-results`);say('stat',JSON.stringify(results,null,2));}catch(error){say('stat',error.error||error.message||String(error));}}},'Delegated results')));
   inspector=workbench([actions,history,branches,background,mcp,queue,drain],quoteIntoDraft);
-  nav.inspect=()=>inspector?.toggle();
+  nav.inspect=()=>{
+    if($('#view').dataset.dock==='maximized'){
+      window.rookDesktop?.restoreDock?.();
+      inspector?.toggle(true);
+    }else inspector?.toggle();
+  };
   const welcome=el('div',{class:'chat-welcome'},el('div',{class:'welcome-mark'},icon('rook')),
     el('h2',{},'What are we working on?'),el('p',{},'Start with a message, a file, or a workflow.'),
     el('div',{class:'suggestions'},[
@@ -1335,9 +1462,11 @@ export async function renderChat() {
         el('div',{class:'connection-actions'},el('button',{id:'connection-project',type:'button',hidden:true,onclick:()=>$('#workspace-location')?.click()},'Choose folder'),reconnectButton)),
       el('div',{class:'composer-card'},
       el('p',{id:'branch-draft-note',class:'sub',role:'status'},state.chat.branchNotice||''),form),
-      el('div',{class:'composer-footer'},el('div',{class:'row',id:'settings'}),el('span',{class:'keyboard-hint'},'Enter to send · ',el('kbd',{},'Shift Enter'),' for a new line')),
+      el('div',{class:'composer-footer'},el('div',{class:'row',id:'settings'}),el('button',{id:'request-summary',type:'button',hidden:true,popovertarget:'request-info',title:'Model and token usage'}),
+        el('div',{id:'request-info',popover:'auto','aria-label':'Model and token usage'})),
       el('p',{id:'draft-notice',class:'muted',hidden:true,role:'status'})));
   $('#view').replaceChildren(el('div',{class:'chat-layout'},main,inspector.root));
+  renderClips();
   scrollFollow=followViewport(stream,unread=>{jump.hidden=!unread;});
   recovery=connectionRecovery({inspect:inspectConnection,reopen:connect,changed:connectionChanged,
     visible:()=>!document.hidden&&state.tab==='chat'});
@@ -1381,6 +1510,7 @@ export function continueIn(session, prepared = null) {
   done();
   callStatus = null;
   state.chat.spent = null; state.chat.context = null; state.chat.modelRequest = null;
+  state.chat.modelPickNotice=null;
   state.chat.session = session;
   state.chat.workspace=workspace;
   nav.go('chat');

@@ -1,5 +1,4 @@
 /* Desktop dock and shared browser workbench. */
-body,.workspace-shell,.sidebar {height:calc(100dvh - var(--dock-height,0px))}
 .sidebar nav {min-height:0;max-height:53%;overflow:auto;scrollbar-width:thin}
 .sidebar nav button#modules-open {display:flex;align-items:center;gap:11px}
 .sidebar .nav-more {margin-top:0}
@@ -57,3 +56,105 @@ body:has(#local-terminal[aria-pressed=true]) .chat-main[data-empty=true] {overfl
 .chat-main .composer-footer {font-size:12px}
 #settings select {font-size:12px}
 .studio .tile:focus:not(:focus-visible) {outline:0}
+
+/* The native view sits beside the chat, below the shared header. */
+main#view[data-tab=chat] { margin-right:var(--dock-width,0px);margin-bottom:var(--dock-height,0px);container-type:size }
+#view[data-dock=maximized] .chat-layout {visibility:hidden}
+#view[data-preview]:not([data-preview=""])::after {
+  content:"Maximize";position:absolute;inset:10%;display:grid;place-items:center;pointer-events:none;
+  background:color-mix(in srgb,var(--accent) 25%,var(--panel));border:2px solid var(--accent);border-radius:12px;z-index:20
+}
+#view[data-preview=right]::after {content:"Dock right";left:55%}
+#view[data-preview=bottom]::after {content:"Dock bottom";top:65%}
+@media(min-width:1280px){:root{--sidebar-width:clamp(220px,15vw,310px)}}
+@container (max-width:740px) {
+  .composer-footer .keyboard-hint {display:none}
+  .chat-main .composer-dock {padding-inline:14px}
+  .chat-main .chat-welcome h2 {font-size:clamp(21px,4cqw,30px)}
+  .chat-main #settings select {max-width:120px}
+}
+@container (max-height:430px) {
+  .chat-main .chat-welcome,.chat-main[data-empty=true] .chat-welcome {display:none}
+  .chat-main form.ask #chat-input {min-height:44px;max-height:80px}
+  .chat-main .composer-dock {padding-block:5px}
+  .chat-main[data-empty=true] .composer-dock {margin-block:auto}
+}
+.chat-main .composer-dock {min-width:0;max-height:100%;overflow:auto;scrollbar-width:thin}
+form.ask .composer-toolbar>button:not(#send,#stop){background:transparent;border:0;padding:5px 8px;font-size:12px}
+form.ask .composer-toolbar>.icon-button {display:grid;place-items:center;padding:4px}
+form.ask .composer-toolbar>button:hover:not(#send,#stop){background:var(--hover)}
+form.ask .composer-more {anchor-name:--options;color:var(--dim)}
+#composer-options {
+  position:fixed;position-anchor:--options;inset:auto;margin:0;
+  bottom:calc(anchor(top) + 6px);left:max(anchor(left),8px);position-try-fallbacks:flip-block;
+  width:min(385px,calc(100cqw - 135px));max-height:min(350px,48cqh);overflow:auto;
+  color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:8px;box-shadow:var(--shadow)
+}
+#composer-options:not(:popover-open){display:none}
+#composer-options :is(input,textarea,select){min-width:0;max-width:100%}
+#composer-options .row {flex-wrap:wrap}
+#terminal-clips:empty{display:none}
+#terminal-clips{max-height:130px;overflow:auto}
+#terminal-clips>div{display:flex;align-items:flex-start;gap:8px;background:var(--you);border-radius:9px;padding:6px 10px;margin-bottom:3px;font-size:12px}
+#terminal-clips details{flex:1;min-width:0;overflow-wrap:anywhere}
+#terminal-clips summary{cursor:pointer}
+#terminal-clips pre{white-space:pre-wrap}
+form.ask #terminal-clips button{border:0;background:none;padding:0 6px}
+/* The native terminal is a sibling view. Keep the drawer inside the chat. */
+.chat-layout {position:relative}
+.chat-layout .inspector {top:0}
+.chat-layout .inspector[data-wide=true] {width:min(720px,calc(100% - 480px))}
+@container (max-width:1000px){
+  .chat-layout .inspector {position:absolute;inset:0 0 0 auto;z-index:20;width:min(460px,100%);box-shadow:-12px 0 36px #0002}
+  .chat-layout .inspector[data-wide=true] {width:min(720px,100%)}
+}
+
+/* Keep exact request metadata available without expanding the composer. */
+#request-summary {anchor-name:--usage;flex:none;padding:4px 7px;background:var(--you);border:0;border-radius:6px;color:var(--fg);font-size:11px}
+#request-summary::after {content:" ⌃";color:var(--dim)}
+#request-info {position:fixed;position-anchor:--usage;inset:auto;margin:0;bottom:calc(anchor(top) + 6px);right:anchor(right);
+  width:min(340px,90cqw);max-height:65cqh;overflow:auto;overflow-wrap:anywhere;white-space:normal;
+  background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:12px;box-shadow:var(--shadow);font-size:12px}
+#request-info>div+div {border-top:1px solid var(--line);margin-top:7px;padding-top:7px}
+#settings {min-width:0}
+#settings label {white-space:nowrap}
+#settings .single-model {font-size:12px;overflow-wrap:anywhere}
+.chat-main .composer-footer {margin-top:6px;gap:6px}
+.stream .turn-details {font:12px/1.5 system-ui;color:var(--dim);white-space:normal}
+.stream .turn-details summary {cursor:pointer;width:fit-content}
+.stream .turn-details summary:hover {color:var(--fg)}
+.stream .open .turn-details summary {color:var(--warn);font-weight:550}
+.stream .turn-details pre {font:11px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--fg);margin:7px 0 0}
+.chat-main>.stream {gap:10px}
+.stream .md {line-height:1.65;padding-bottom:2px}
+.stream .md>:last-child {margin-bottom:0}
+.inspector .change-summary {display:flex;align-items:center;gap:12px;flex:1;margin:0;border:0;padding:0 10px 0 0;font-size:12px}
+.inspector .inspector-toolbar:has(.change-summary) {margin:0 0 4px;border-bottom:1px solid var(--line)}
+.inspector .file-change {padding-block:6px!important}
+.stream .older-messages {align-self:center;flex:none;color:var(--dim);background:var(--panel);border:1px solid var(--line);border-radius:8px;font-size:12px;padding:5px 12px}
+.stream .older-messages:hover {color:var(--accent)}
+.stream .think .turn-details {font-size:11px}
+
+/* Storage · memory review */
+.sleep-panel{margin-bottom:16px;min-width:0;overflow-wrap:anywhere}
+.sleep-top,.sleep-tabs,.sleep-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sleep-top strong{font-size:18px;letter-spacing:-.03em;margin-right:8px}
+.sleep-panel :is(button,select,textarea){background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 11px;font-size:13px;max-width:100%}
+.sleep-panel select:first-of-type{flex:1;min-width:130px;text-overflow:ellipsis}
+.sleep-panel button:hover{background:var(--hover)}
+.sleep-tabs{border-bottom:1px solid var(--line);padding:16px 0 10px;gap:4px}
+.sleep-tabs button{border:0;color:var(--dim)}
+.sleep-tabs [aria-pressed=true],.sleep-panel .sleep-primary{color:var(--accent);background:var(--you);font-weight:600}
+.sleep-panel .sleep-danger{color:var(--bad)}
+.sleep-line{margin:12px 0}
+.sleep-line span{flex:1;min-width:160px;font-size:13px}
+.sleep-list{max-height:46vh;overflow:auto;padding-right:6px}
+.sleep-list article{border-top:1px solid var(--line);padding:12px 0 0}
+.sleep-panel small,.sleep-panel .muted{color:var(--dim)}
+.sleep-list p,.sleep-list blockquote{margin:6px 0 10px;white-space:pre-wrap;line-height:1.55}
+.sleep-list blockquote{padding:10px 14px;border-left:3px solid var(--accent);background:var(--you)}
+.sleep-reason{font-size:13px;color:var(--dim)}
+.sleep-reason strong,.sleep-status{color:var(--accent)}
+.sleep-panel textarea{width:100%;margin:12px 0}
+.sleep-panel summary{cursor:pointer;margin:8px 0}
+.sleep-status:not(:empty){padding:10px 0;font-size:13px}

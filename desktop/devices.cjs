@@ -3,6 +3,7 @@ const {join,resolve}=require('node:path');
 const {pathToFileURL}=require('node:url');
 const fs=require('node:fs/promises');
 const spaces=require('./spaces.cjs');
+const storage=require('./replication.cjs');
 const {catalog,worker}=require('./worker.cjs');
 
 module.exports=function devices(daemon,cli,show=true) {
@@ -54,6 +55,18 @@ module.exports=function devices(daemon,cli,show=true) {
       if(!space||spaces.digest(space)!==data.binding)throw Error('Space changed. Reopen Devices.');
       return action==='notes'?spaces.search(space,data.text,cli):spaces.remember(space,data.text);
     }
+    if(['archive','adopt','publish','answers'].includes(action)){
+      const space=configData.spaces.get(data.id);
+      spaces.shared(space);
+      if(spaces.digest(space)!==data.binding)throw Error('Project changed');
+      if(action==='answers')return storage.answers(space,daemon);
+      if(action==='archive')return (await storage.archive(space)).map(row=>({...row,id:storage.keyOf(row)}));
+      if(action==='adopt')return storage.adopt(space,daemon,data.key);
+      return storage.publish(space,daemon,data.session,data.seq,async text=>
+        (await dialog.showMessageBox(window,{type:'warning',buttons:['Cancel','Publish'],defaultId:0,cancelId:0,
+          message:'Publish this saved answer to the shared archive for '+space.id+'?',
+          detail:'Storage peers may retain and forward it. Check the full text for secrets.\n\n'+text})).response===1);
+    }
     const {fp}=data;
     if(!valid(fp))throw Error('Missing device certificate');
     const path=join(dir,'devices',fp+'.json');
@@ -65,13 +78,13 @@ module.exports=function devices(daemon,cli,show=true) {
     const identity=spaces.digest([[...configData.spaces.values()].filter(s=>s.mode==='peer'),[...configData.workers.values()]]);
     if(action==='approve'){
       const {scope}=data;
-      if(scope!=='tasks' && scope!=='memory')throw Error('Invalid permission');
+      if(!['tasks','memory','storage'].includes(scope))throw Error('Invalid permission');
       const labels=scope==='tasks'?routes:shared;
       if(!labels.length)throw Error('No matching resources in '+file);
       const old=await spaces.readFile(path).catch(()=>null);
       const result=await dialog.showMessageBox(window,{type:'warning',buttons:['Deny','Allow this device'],
         defaultId:0,cancelId:0,message:'Compare this SHA-256 fingerprint on the other device',
-        detail:fp+'\n\n'+(scope==='tasks'?'Start, inspect, steer and cancel jobs on ':'Exchange all project facts and notes in ')+labels.join(', ')+'.\nThe authorization persists until revoked.'});
+        detail:fp+'\n\n'+(scope==='tasks'?'Start, inspect, steer and cancel jobs on ':scope==='storage'?'Read all project notes and published answers, merge incoming records into the archive and share copies with other storage peers in ':'Exchange all project facts and notes in ')+labels.join(', ')+'.\nThe authorization persists until revoked.'});
       if(result.response!==1)return false;
       const grants=new Set(old?.identity===identity?old.scopes:[]);
       grants.add(scope);
@@ -86,41 +99,54 @@ module.exports=function devices(daemon,cli,show=true) {
     busy.add(fp);
     try {
       if(action==='request' && op.action==='catalog')
-        return {workers:scopes.includes('tasks')?routes:[],spaces:scopes.includes('memory')?shared:[]};
+        return {workers:scopes.includes('tasks')?routes:[],spaces:scopes.includes('memory')?shared:[],archives:scopes.includes('storage')?shared:[]};
       if(action==='request' && op.worker && scopes.includes('tasks')){
         const route=configData.workers.get(op.worker);
         if(!route)throw Error('Unknown worker');
         return await worker({base:daemon,dir,device:fp,route},op);
       }
-      if(!scopes.includes('memory'))throw Error('Memory access disabled');
+      const archive=['archive-pull','archive-push','archive-status'].includes(op.action);
+      if(!scopes.includes(archive?'storage':'memory'))throw Error('Access disabled');
+      const transfer=archive?'archive':'memory';
       const space=configData.spaces.get(op.space);
       spaces.shared(space);
-      if(action==='request' && op.action==='pull'){
+      if(op.action==='archive-status' && (action==='request'||action==='compare')){
+        const current=await storage.snapshot(space,cli);
+        const stored=await storage.archive(space);
+        return {source:spaces.digest(current.records),saved:spaces.digest(stored)};
+      }
+      if((action==='request' && ['pull','archive-pull'].includes(op.action)) ||
+         (action==='export' && op.action==='archive-push')){
         if(op.offset===0){
           if(!snapshots.has(fp)&&snapshots.size>=8)throw Error('Too many transfers');
-          snapshots.set(fp,{identity,space:op.space,text:JSON.stringify(await spaces.snapshot(space,cli)),offset:0});
+          const payload=archive?await storage.snapshot(space,cli):await spaces.snapshot(space,cli);
+          if(action==='export')await storage.merge(space,payload);
+          snapshots.set(fp,{identity,transfer,space:op.space,text:JSON.stringify(payload),offset:0});
         }
         const item=snapshots.get(fp);
-        if(!item||item.identity!==identity||item.space!==op.space||item.offset!==op.offset)throw Error('Restart transfer');
-        const chunk=item.text.slice(item.offset,item.offset+8192);
+        if(!item||item.transfer!==transfer||item.identity!==identity||item.space!==op.space||item.offset!==op.offset)throw Error('Restart transfer');
+        // PeerJS JSON frames must stay under 16,300 encoded bytes, even
+        // for escaped controls, non-ASCII text and split surrogate pairs.
+        const chunk=item.text.slice(item.offset,item.offset+2048);
         item.offset+=chunk.length;
         const done=item.offset===item.text.length;
         if(done)snapshots.delete(fp);
         return {chunk,done};
       }
-      // Only a locally initiated download can replace a cached replica.
-      if(action==='receive'){
+      // Published archives merge by set union. Legacy replica replacement stays local-only.
+      if(action==='receive'||(action==='request' && op.action==='archive-push')){
         if(op.offset===0){
           if(!incoming.has(fp)&&incoming.size>=8)throw Error('Too many transfers');
-          incoming.set(fp,{identity,space:op.space,text:''});
+          incoming.set(fp,{identity,transfer,space:op.space,text:''});
         }
         const item=incoming.get(fp);
-        if(!item || item.identity!==identity || item.space!==op.space || item.text.length!==op.offset ||
+        if(!item || item.transfer!==transfer || item.identity!==identity || item.space!==op.space || item.text.length!==op.offset ||
            typeof op.chunk!=='string'|| !op.chunk.length || op.chunk.length>8192 ||
            op.offset+op.chunk.length>9*1024*1024)throw Error('Invalid page');
         item.text+=op.chunk;
         if(op.done){
           incoming.delete(fp);
+          if(archive)return await storage.merge(space,JSON.parse(item.text));
           return await spaces.receive(space,fp,JSON.parse(item.text));
         }
         return null;

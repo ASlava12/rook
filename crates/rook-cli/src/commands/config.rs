@@ -165,6 +165,16 @@ pub(crate) fn cmd_models(
 /// minute ago.
 pub(crate) fn cmd_config(cmd: ConfigCmd, json: bool) -> Result<()> {
     match cmd {
+        ConfigCmd::DesktopForm => {
+            use std::io::Read;
+            let mut input = String::new();
+            std::io::stdin().take(8 << 20).read_to_string(&mut input)?;
+            let mut editor = rook_core::config::edit::Editor::open(rook_core::paths::config_file())
+                .map_err(anyhow::Error::msg)?;
+            let result = editor.desktop_form(&input).map_err(anyhow::Error::msg)?;
+            println!("{result}");
+            Ok(())
+        }
         ConfigCmd::Extensions { set, revision } => {
             let path = rook_core::paths::config_file();
             let mut editor = rook_core::config::edit::Editor::open(path)

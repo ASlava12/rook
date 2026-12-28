@@ -10,6 +10,8 @@ enum Mode {
     InvisibleSummary,
     ToolStopOnly,
     TaggedAnswer,
+    ChatCheck,
+    ChatLength,
     BrokenOnce,
     BrokenLargeUsage,
     BrokenTwice,
@@ -85,6 +87,17 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
             let index = counted.fetch_add(1, Ordering::SeqCst);
             assert!(index < 4, "an unconfirmed response must not start another model request");
             let streaming = body["stream"].as_bool().unwrap_or(false);
+            if index > 1 && matches!(mode, Mode::ChatCheck | Mode::ChatLength) {
+                assert!(!streaming, "only the existing completion classifier may follow the confirmation");
+            }
+            if index == 1 && matches!(mode, Mode::ChatCheck | Mode::ChatLength) {
+                let prompt =
+                    body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+                assert!(prompt.contains("Is the user's task complete?"));
+                assert!(!body["messages"].to_string().contains("private"));
+                assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
+                assert_eq!(body["max_tokens"], if matches!(mode, Mode::ChatLength) { 2048 } else { 1024 });
+            }
             let (mime, data) = if index == 0 && matches!(mode, Mode::TaggedAnswer) {
                 assert!(streaming);
                 ("text/event-stream", concat!(
@@ -96,7 +109,9 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
             } else if (index == 0
                 && matches!(
                     mode,
-                    Mode::BrokenOnce
+                    Mode::ChatCheck
+                        | Mode::ChatLength
+                        | Mode::BrokenOnce
                         | Mode::BrokenLargeUsage
                         | Mode::BrokenLength
                         | Mode::BrokenWithTool
@@ -112,7 +127,7 @@ async fn endpoint(mode: Mode) -> (String, Arc<AtomicUsize>) {
                     chunk["usage"] = serde_json::json!({"prompt_tokens":421609,"completion_tokens":453,
                         "prompt_tokens_details":{"cached_tokens":416000}});
                 }
-                if matches!(mode, Mode::BrokenLength) {
+                if matches!(mode, Mode::BrokenLength | Mode::ChatLength) {
                     chunk["choices"][0]["finish_reason"] = "length".into();
                 }
                 if matches!(mode, Mode::BrokenWithTool) {
@@ -707,5 +722,36 @@ async fn retry_only_a_clean_tool_free_stop_with_accounted_usage() {
     broken(Mode::BrokenTwice, false, 2).await;
     for mode in [Mode::BrokenLength, Mode::BrokenWithTool, Mode::BrokenBudget, Mode::BrokenUnknownUsage] {
         broken(mode, false, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn chat_rechecks_once_without_tools_and_only_raises_a_confirmed_length_limit() {
+    for mode in [Mode::ChatCheck, Mode::ChatLength, Mode::ConfirmedTool] {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut rook = engine(home.path(), workspace.path());
+        rook.config.agent.max_output_tokens = 1024;
+        rook.config.agent.auto_max_output_tokens = true;
+        rook.config.agent.auto_max_steps = true;
+        if matches!(mode, Mode::ConfirmedTool) {
+            rook.config.agent.max_steps = 1;
+        }
+        let session = rook.start_session("chat").unwrap();
+        let (url, requests) = endpoint(mode).await;
+        let provider = rook_llm::openai::OpenAiCompatible::new(
+            "fixture",
+            "fixture",
+            rook_llm::openai::Config::new(url, None, 500_000),
+        )
+        .unwrap();
+        let result = AgentLoop::new(&rook, Arc::new(provider), session)
+            .run("Write the controlled fixture file.")
+            .await
+            .unwrap();
+        assert_eq!(result.reply, "done");
+        assert_eq!(result.steps, 2);
+        assert!((2..=3).contains(&requests.load(Ordering::SeqCst)), "{mode:?}");
+        assert_eq!(workspace.path().join("must-not-exist.txt").exists(), matches!(mode, Mode::ConfirmedTool));
     }
 }

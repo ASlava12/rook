@@ -10,6 +10,7 @@ mod a2a;
 mod acp;
 mod agent_api;
 mod api;
+mod auto_sleep;
 mod chat;
 #[cfg(windows)]
 mod controllers;
@@ -503,6 +504,7 @@ async fn serve() -> Result<()> {
     publish_address(&address_file, &format!("http://{addr}"));
     println!("rook API:     http://{addr}/api/health");
 
+    let sleeper = tokio::spawn(auto_sleep::run(state.clone()));
     let stopping = state.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -523,6 +525,8 @@ async fn serve() -> Result<()> {
     if let Some(editors) = editors {
         editors.stop().await;
     }
+    sleeper.abort();
+    let _ = sleeper.await;
     drain.abort();
     let _ = drain.await;
     telegram.abort();

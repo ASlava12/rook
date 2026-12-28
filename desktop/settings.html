@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Rook Settings</title><link rel="stylesheet" href="settings.css"></head>
+<body>
+<header><h1>Settings</h1><input id="search" type="search" placeholder="Search all settings" aria-label="Search all settings">
+<button id="advanced">Edit config.toml</button>
+<button id="close-settings" aria-label="Close settings" title="Close settings (Esc)">×</button></header>
+<main><nav aria-label="Sections"></nav><section id="fields"></section></main>
+<section id="raw" hidden><p>Full local file, including credentials. Edit tables, arrays, models and custom entries here.</p>
+<textarea spellcheck="false" autocomplete="off" aria-label="config.toml"></textarea></section>
+<footer><div><div id="status" role="status">Loading…</div><small id="file"></small></div>
+<button id="reload">Reload</button><button id="save" disabled>Save</button></footer>
+<script src="settings.js"></script></body></html>

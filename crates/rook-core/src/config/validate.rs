@@ -7,6 +7,9 @@ impl Config {
     /// so a broken file can still be inspected and repaired.
     pub fn validation_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
+        if !(1..=36500).contains(&self.memory.sleep_days) {
+            errors.push("memory.sleep_days must be between 1 and 36500".into());
+        }
         errors.extend(self.telemetry.runtime_diagnostics.errors());
         errors.extend(self.remote_agents.errors());
         for route in &self.remote_agents.routes {

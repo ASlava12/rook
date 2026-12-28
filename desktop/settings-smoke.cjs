@@ -1,0 +1,82 @@
+// Run with Electron and a matching Rook CLI. Never use the operator's profile.
+const {app, BrowserWindow} = require('electron');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'rook-settings-')));
+Object.assign(process.env,{ROOK_HOME:root,ROOK_CONFIG_DIR:root,ROOK_DESKTOP_ROOT:root,ROOK_DESKTOP_PORT:'0'});
+app.setPath('userData',root);
+const config = path.join(root,'config.toml');
+fs.writeFileSync(config,'# saved comment\n[agent]\nmax_steps = 24\n');
+async function until(test) {
+  for (let i=0;i<150;i++) {
+    if(await test())return;
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  throw Error('Timed out waiting for '+test.toString());
+}
+app.whenReady().then(async()=>{
+  const win = await require('./main.cjs').start({show:false,connect:false});
+  const chat = source => win.webContents.executeJavaScript(source);
+  await until(()=>chat('!!document.querySelector("#settings-open")'));
+  assert.equal(await chat('typeof window.settingsAPI'),'undefined');
+  await chat('document.querySelector("#settings-open").click()');
+  const panel = BrowserWindow.getAllWindows().find(w=>w!==win);
+  const run = source => panel.webContents.executeJavaScript(source);
+  await until(async()=>!panel.webContents.isLoading() && run('!!document.querySelector("article")'));
+  assert.equal(await run('document.querySelector("#file").textContent'),config);
+  const value = 'document.querySelector(\'[aria-label="agent.max_steps"]\')';
+  const auto = 'document.querySelector(\'[aria-label="Auto agent.max_steps"]\')';
+  assert.equal(await run(value+'.value'),'24');
+  await run(auto+'.click()');
+  assert.ok(await run(value+'.disabled'));
+  const save = async()=>{
+    await run('document.querySelector("#save").click()');
+    await until(()=>run('document.querySelector("#status").textContent.startsWith("Saved")'));
+  };
+  await save();
+  assert.ok(await run(auto+'.checked'));
+  assert.match(fs.readFileSync(config,'utf8'),/auto_max_steps = true/);
+  await run(auto+'.click();'+value+'.value="39";'+value+'.dispatchEvent(new Event("input"));');
+  await save();
+  const text = fs.readFileSync(config,'utf8');
+  assert.match(text,/# saved comment/);
+  assert.match(text,/auto_max_steps = false/);
+  assert.match(text,/max_steps = 39/);
+  assert.equal(await run(value+'.disabled'),false);
+  await run('window.confirm=()=>true;document.querySelector("#advanced").click()');
+  await until(()=>run('!document.querySelector("#raw").hidden'));
+  assert.equal(await run('document.querySelector("textarea").value'),text);
+  await run('document.querySelector("textarea").value="[broken";document.querySelector("textarea").dispatchEvent(new Event("input"));document.querySelector("#save").click()');
+  await until(()=>run('document.querySelector("#status").classList.contains("error")'));
+  assert.equal(fs.readFileSync(config,'utf8'),text);
+  await run('document.querySelector("#reload").click()');
+  await until(()=>run('document.querySelector("textarea").value.includes("max_steps = 39")'));
+  await run('document.querySelector("#advanced").click()');
+  await until(()=>run('document.querySelector("#raw").hidden'));
+  fs.appendFileSync(config,'# external edit\n');
+  await run(auto+'.click();document.querySelector("#save").click()');
+  await until(()=>run('document.querySelector("#status").textContent.includes("changed on disk")'));
+  assert.match(fs.readFileSync(config,'utf8'),/external edit/);
+  const {dialog} = require('electron');
+  let prompted = false;
+  const previous = dialog.showMessageBoxSync;
+  dialog.showMessageBoxSync = () => { prompted = true; return 0; };
+  await run('document.querySelector("#close-settings").click()');
+  await until(()=>prompted);
+  assert.ok(!panel.isDestroyed());
+  dialog.showMessageBoxSync = previous;
+  await run('document.querySelector("#reload").click()');
+  await until(()=>run('document.querySelector("#status").textContent === "Local settings"'));
+  await run('document.querySelector("#close-settings").click()');
+  await until(()=>panel.isDestroyed());
+  await chat('document.querySelector("#settings-open").click()');
+  const next = BrowserWindow.getAllWindows().find(w=>w!==win);
+  await until(async()=>!next.webContents.isLoading() && next.webContents.executeJavaScript('!!document.querySelector("article")'));
+  await next.webContents.executeJavaScript('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}))');
+  await until(()=>next.isDestroyed());
+  assert.ok(!win.isDestroyed());
+  console.log('Settings smoke passed');
+  app.exit(0);
+}).catch(error=>{console.error(error);app.exit(1);});

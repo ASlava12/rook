@@ -27,7 +27,7 @@ pub struct Counts {
     pub unknown: usize,
 }
 impl Counts {
-    fn quiet(self) -> bool {
+    pub fn quiet(self) -> bool {
         self.turns == 0
             && self.managed == 0
             && self.jobs == 0

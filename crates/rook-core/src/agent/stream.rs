@@ -85,7 +85,7 @@ impl AgentLoop<'_> {
                             }
                         }
                         Err(e) => {
-                            broke = Some(if (self.options.output.is_some() && rook_llm::openai::unfinished_answer(&e).is_some())
+                            broke = Some(if rook_llm::openai::unfinished_answer(&e).is_some()
                                 || (nothing_yet && rook_llm::retry::names_the_context(&e)) {
                                 CoreError::Llm(e)
                             } else {

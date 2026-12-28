@@ -731,6 +731,21 @@ pub struct AgentLoop<'a> {
 }
 
 impl<'a> AgentLoop<'a> {
+    fn raise_output(&self, raised: &mut Option<u32>, output_budget: u32) -> crate::Result<()> {
+        if self.rook.config.agent.auto_max_output_tokens && raised.is_none() {
+            let cap = output_budget.saturating_mul(2).min(65536);
+            if cap > self.room_for_output(usize::MAX, 0)? {
+                *raised = Some(cap);
+                let note = format!(
+                    "Auto · max_output_tokens {output_budget} → {cap} for this turn, subject to available context"
+                );
+                self.rook.log(self.session, EventKind::Note, "auto", &note)?;
+                self.report(Reported::Open(note));
+            }
+        }
+        Ok(())
+    }
+
     fn inherit_recording(&self, child: &mut AgentLoop<'a>) {
         child.model_call_budget = self.model_call_budget.clone();
         child.options.record_model_calls = Some(
@@ -1468,12 +1483,23 @@ impl<'a> AgentLoop<'a> {
         // meet the same wall.
         let mut shrunk = false;
         let mut retried_output = false;
+        let mut confirm_completion = false;
+        let limits = &self.rook.config.agent;
+        let mut step_limit = self.max_steps;
+        let auto_steps = limits.auto_max_steps
+            && step_limit == limits.max_steps
+            && self.depth == 0
+            && !self.checking
+            && self.selected_recipe.is_none()
+            && self.managed_work.is_none();
+        let auto_output = limits.auto_max_output_tokens;
+        let mut raised_output = None;
         let mut checked_window = false;
         let mut needs_live_window_refresh = false;
         // How much the last trustworthy provider count exceeded our estimate
         // of the same request. Calibrate until the request prefix changes.
         let mut input_overhead = 0;
-        'turn: while outcome.steps < self.max_steps {
+        'turn: while outcome.steps < step_limit {
             if self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire) {
                 let reason = "A delegated executor returned without a complete cost report; no further model allowance can be proven. Inspect its original child session before a new request.";
                 self.rook.log(self.session, EventKind::Note, "subrecipe cost", reason)?;
@@ -1512,7 +1538,7 @@ impl<'a> AgentLoop<'a> {
                 break;
             }
             outcome.steps += 1;
-            on_progress(Progress::Step { at: outcome.steps, of: self.max_steps });
+            on_progress(Progress::Step { at: outcome.steps, of: step_limit });
 
             // Before the request rather than after the tool results: this is the
             // one place a user message may go, and it is what makes a turn
@@ -1565,6 +1591,9 @@ impl<'a> AgentLoop<'a> {
             let native_tools = self.native_tools();
             let (mut advertised, mut focused) =
                 self.step_catalog(latest_user_instruction.as_deref().unwrap_or(prompt), &outcome);
+            if confirm_completion {
+                advertised.clear();
+            }
             let live_window = self.provider.live_context_window();
             // Prompt-encoded schemas are already part of the messages above.
             let schema_cost = |tools: &Vec<_>| {
@@ -1729,10 +1758,21 @@ impl<'a> AgentLoop<'a> {
             } else {
                 used
             };
+            let used = if confirm_completion {
+                request.messages.push(Message::user(
+                    "Your previous response ended inside [thinking]. Is the user's task complete? Based on the existing evidence, give the requested final answer in the requested format if complete. Otherwise say what remains unverified or unfinished. Do not repeat actions, call tools or include a thinking block."
+                ));
+                measure(&request.messages).saturating_add(tool_tokens).saturating_add(input_overhead)
+            } else {
+                used
+            };
             on_progress(Progress::Context { used, size: self.budget.window });
             // The default reserve guides compaction. If the remaining prompt fits,
             // spend only the actual space left for output.
-            let output_budget = self.room_for_output(self.budget.window, used)?;
+            let output_budget = match raised_output {
+                Some(cap) => budget::cap_output(self.budget.window, used, cap)?,
+                None => self.room_for_output(self.budget.window, used)?,
+            };
             if used > usable
                 && self
                     .provider
@@ -1762,7 +1802,7 @@ impl<'a> AgentLoop<'a> {
                 ));
             }
             let format_revision = open_goal_check.as_ref().is_some_and(checks::GoalRejection::format_only);
-            if format_revision {
+            if format_revision || confirm_completion {
                 advertised.clear();
             }
             if native_tools {
@@ -1868,9 +1908,8 @@ impl<'a> AgentLoop<'a> {
                 },
                 None,
             );
-            if self.options.output.is_some()
-                && let Err(CoreError::Llm(e)) = &assembled
-                && let Some(usage) = rook_llm::openai::unfinished_answer(e)
+            if let Err(CoreError::Llm(e)) = &assembled
+                && let Some((usage, length_stop)) = rook_llm::openai::unfinished_answer(e)
             {
                 outcome.input_tokens += usage.input_tokens;
                 outcome.output_tokens += usage.output_tokens;
@@ -1881,21 +1920,27 @@ impl<'a> AgentLoop<'a> {
                     cached: outcome.cached_tokens,
                 });
                 let reason = self.vault.redact(&format!(
-                    "{e} (stop=end_turn, tool_calls=false, input={}, output={}, attempt={})",
+                    "{e} (stop={}, tool_calls=false, input={}, output={}, attempt={})",
+                    if length_stop { "max_tokens" } else { "end_turn" },
                     usage.input_tokens,
                     usage.output_tokens,
                     if retried_output { 2 } else { 1 }
                 ));
                 if retried_output
-                    || outcome.steps >= self.max_steps
+                    || (length_stop && !auto_output)
+                    || outcome.steps >= step_limit
                     || self.overspent(&outcome)
                     || self.out_of_time()
                 {
                     self.rook.log(self.session, EventKind::Note, "failed", &reason).ok();
                     return Err(CoreError::Other(reason));
                 }
+                if length_stop {
+                    self.raise_output(&mut raised_output, output_budget)?;
+                }
                 retried_output = true;
-                let note = format!("{reason}. Retrying once before writing the output file.");
+                confirm_completion = true;
+                let note = format!("{reason}. Asking once whether the task is complete.");
                 self.rook.log(self.session, EventKind::Note, "output retry", &note)?;
                 self.report(Reported::Open(note));
                 continue;
@@ -2001,6 +2046,23 @@ impl<'a> AgentLoop<'a> {
                 response.message.reasoning.clear();
             }
 
+            if confirm_completion && !response.message.tool_calls.is_empty() {
+                return Err(CoreError::Other(
+                    "Expected a completion report. No tools were run for the confirmation.".into(),
+                ));
+            }
+            confirm_completion = false;
+            if auto_steps
+                && step_limit == self.max_steps
+                && outcome.steps == step_limit
+                && !response.message.tool_calls.is_empty()
+                && !format_revision
+            {
+                step_limit = step_limit.saturating_add(step_limit.min(100));
+                let note = format!("Auto · max_steps {} → {step_limit} for this turn", self.max_steps);
+                self.rook.log(self.session, EventKind::Note, "auto", &note)?;
+                self.report(Reported::Open(note));
+            }
             // A format-only retry must never replay a side effect, even if a
             // provider emits a call that was not offered.
             if format_revision && !response.message.tool_calls.is_empty() {
@@ -2212,7 +2274,10 @@ impl<'a> AgentLoop<'a> {
                     };
                     let cut =
                         response.stop_reason == rook_llm::StopReason::MaxTokens || incomplete_call.is_some();
-                    if cut && !asked_to_go_on && outcome.steps < self.max_steps {
+                    if cut && !asked_to_go_on && outcome.steps < step_limit {
+                        if response.stop_reason == rook_llm::StopReason::MaxTokens && route_complete {
+                            self.raise_output(&mut raised_output, output_budget)?;
+                        }
                         asked_to_go_on = true;
                         let instruction = if let Some(name) = &incomplete_call {
                             format!(
@@ -2235,7 +2300,7 @@ impl<'a> AgentLoop<'a> {
                     if !cut
                         && response.stop_reason.allows_tool_calls()
                         && (did_something || (self.depth == 0 && !self.checking))
-                        && outcome.steps < self.max_steps
+                        && outcome.steps < step_limit
                         && !self.overspent(&outcome)
                         && !self.out_of_time()
                         && completion_retries == 0
@@ -2384,7 +2449,7 @@ impl<'a> AgentLoop<'a> {
                         )?;
                         self.rook.log(self.session, EventKind::Note, "open checklist", &gap.open)?;
                         if !*reminded
-                            && outcome.steps < self.max_steps
+                            && outcome.steps < step_limit
                             && !self.overspent(&outcome)
                             && !self.out_of_time()
                         {

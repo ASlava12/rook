@@ -46,8 +46,12 @@ fn main() -> Result<()> {
             } else if let (Some(cols @ 1..=1000), Some(rows @ 1..=1000)) =
                 (command["cols"].as_u64(), command["rows"].as_u64())
             {
-                if control.resize(Size { cols: cols as u16, rows: rows as u16 }).is_err() {
-                    break;
+                let size = Size { cols: cols as u16, rows: rows as u16 };
+                if control.resize(size).is_err() {
+                    thread::sleep(Duration::from_millis(30));
+                    if let Err(e) = control.resize(size) {
+                        eprintln!("Resize failed: {e}");
+                    }
                 }
             } else {
                 break;

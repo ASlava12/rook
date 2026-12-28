@@ -173,6 +173,8 @@
     "kind": "number",
     "help": "Fraction of the context window used before compacting the conversation. Between 0.1 and 0.9 inclusive; a margin is kept for replies and tool results."
   },
+  "agent.auto_max_steps": {"kind":"boolean","help":"On reaching the step limit after tool calls, allow one extension of up to 100 steps per ordinary turn. May increase cost."},
+  "agent.auto_max_output_tokens": {"kind":"boolean","help":"After an explicit length stop, double the output cap once for this turn, up to 65536 tokens within available context. May increase cost."},
   "agent.max_steps": {
     "kind": "integer",
     "help": "Maximum tool/model steps in one turn. Durable goals may continue in another turn."
@@ -530,6 +532,19 @@
   "telemetry.stall_after_secs": {
     "kind": "integer",
     "help": "Daemon inactivity notice after this many seconds without observed model/tool progress (30..86400, default 300). Zero disables notices. Approval and question waits are excluded; this does not cancel work."
+  },
+  "memory.sleep_mode": {
+    "kind": "string",
+    "choices": ["never", "idle", "always"],
+    "help": "Automatic sleep reviews unpinned notes across all projects and global memory in separate batches. Model fees may apply. Idle waits for tasks to finish. Never keeps manual review available. No automatic deletion."
+  },
+  "memory.sleep_model": {
+    "kind": "string",
+    "help": "Model for automatic and manual memory reviews and session summaries. Default follows the configured chat model."
+  },
+  "memory.sleep_days": {
+    "kind": "integer",
+    "help": "Days since last use or review before automatic sleep (1–36500). Manual review has its own age filter."
   },
   "memory.enabled": {
     "kind": "boolean",

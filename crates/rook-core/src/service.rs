@@ -1,6 +1,7 @@
 //! The façade both the CLI and the daemon drive. Everything a user can inspect
 //! or change goes through here, so the three front ends cannot drift apart.
 
+pub mod sleep;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};

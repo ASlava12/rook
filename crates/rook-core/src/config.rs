@@ -572,6 +572,8 @@ pub struct AgentConfig {
     /// Fraction of the model's context the agent will fill before compacting.
     pub compact_at: f32,
     pub max_steps: u32,
+    pub auto_max_steps: bool,
+    pub auto_max_output_tokens: bool,
     /// How much the model may write in one reply, thinking included.
     ///
     /// Zero automatically caps output at 16,384 tokens. Both this default and
@@ -778,6 +780,9 @@ pub struct AgentConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
+    pub sleep_mode: SleepMode,
+    pub sleep_model: String,
+    pub sleep_days: u32,
     pub enabled: bool,
     /// Ceiling on what recalled facts may cost in a request. Memory that
     /// silently grows into the context window is the failure this prevents.
@@ -789,9 +794,30 @@ pub struct MemoryConfig {
     pub context_budget_tokens: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleepMode {
+    #[default]
+    Never,
+    Idle,
+    Always,
+}
+impl Config {
+    pub fn sleep_model(&self) -> &str {
+        let name = self.memory.sleep_model.trim();
+        if name.is_empty() { &self.agent.model } else { name }
+    }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
-        Self { enabled: true, context_budget_tokens: 600 }
+        Self {
+            enabled: true,
+            context_budget_tokens: 600,
+            sleep_mode: SleepMode::Never,
+            sleep_model: String::new(),
+            sleep_days: 30,
+        }
     }
 }
 
@@ -1042,6 +1068,8 @@ impl Default for AgentConfig {
             model: "ollama/qwen3-coder:30b".into(),
             compact_at: 0.75,
             max_steps: 200,
+            auto_max_steps: false,
+            auto_max_output_tokens: false,
             lazy_skills: true,
             lazy_tools: true,
             effort: "high".into(),

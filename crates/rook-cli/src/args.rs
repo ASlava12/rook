@@ -426,6 +426,8 @@ pub(crate) enum DocsCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum ConfigCmd {
+    #[command(hide = true)]
+    DesktopForm,
     /// Inspect user MCP and hook settings without exposing commands or credentials.
     Extensions {
         /// Update one field, e.g. mcp.0.enabled=false or hooks.1.timeout_secs=30.
