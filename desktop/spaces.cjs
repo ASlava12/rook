@@ -35,6 +35,25 @@ async function configuration(file) {
   if (!file || !path.isAbsolute(file)) throw Error('Set ROOK_SPACES to an absolute operator config file');
   return bindings(await readFile(file));
 }
+// Normalize both sides of the containment check. Windows short names and
+// symlinked temp directories may otherwise appear to be separate projects.
+// The storage directory need not exist until the first note is written.
+async function storagePath(directory) {
+  const missing=[];
+  for (;;) {
+    try {
+      await fs.lstat(directory);
+    } catch (error) {
+      const parent=path.dirname(directory);
+      if (error.code!=='ENOENT'||parent===directory) throw error;
+      missing.unshift(path.basename(directory));
+      directory=parent;
+      continue;
+    }
+    // Fail closed on dangling links and inaccessible directories.
+    return path.join(await fs.realpath(directory),...missing);
+  }
+}
 async function bindings(raw) {
   if (!Array.isArray(raw.spaces)||raw.spaces.length>32) throw Error('Invalid spaces');
   const spaces=new Map();
@@ -44,7 +63,7 @@ async function bindings(raw) {
       throw Error('Invalid or duplicate space');
     const workspace=await fs.realpath(item.workspace);
     if([...spaces.values()].some(s=>same(s.workspace,workspace)))throw Error('Duplicate workspace binding');
-    const directory=path.join(item.directory,item.id,digest([workspace,item.mode]));
+    const directory=await storagePath(path.join(item.directory,item.id,digest([workspace,item.mode])));
     const relative=path.relative(workspace,directory);
     if (!relative.startsWith('..'+path.sep) && relative!=='..' && !path.isAbsolute(relative))
       throw Error('Store external memory outside the project');
