@@ -39,7 +39,7 @@ jobs:
           npm --prefix desktop ci
           node desktop/node_modules/electron/install.js
           node desktop/phone.mjs
-          node desktop/setup-voice.mjs
+          PATH="/c/Windows/System32:$PATH" node desktop/setup-voice.mjs
           cargo build --manifest-path desktop/rterm/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
         env:
           RUSTFLAGS: -C target-feature=+crt-static
