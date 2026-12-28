@@ -1,6 +1,6 @@
 # Rook
 
-[Rook 0.27.0](docs/releases/0.27.0.md) adds session terminals, a settings editor, optional automatic memory reviews and recovery for interrupted chats.
+[Rook 0.27.1](docs/releases/0.27.1.md): periodic patch release
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
 
