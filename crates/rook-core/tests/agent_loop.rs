@@ -1678,9 +1678,10 @@ async fn agent_messages_connect_siblings_and_parent_with_attributed_replay() {
 
 #[tokio::test]
 async fn per_task_tool_allowlists_apply_to_both_delegation_paths() {
-    for wait in [true, false] {
+    for (wait, read_only) in [(true, false), (false, false), (true, true), (false, true)] {
         struct Restricted {
             wait: bool,
+            read_only: bool,
             checked: std::sync::atomic::AtomicBool,
         }
         #[async_trait]
@@ -1699,12 +1700,12 @@ async fn per_task_tool_allowlists_apply_to_both_delegation_paths() {
                 Ok(if last.ends_with("RESTRICTED_ROOT") {
                     call(
                         "delegate",
-                        serde_json::json!({"tasks":[{"task":"RESTRICTED_CHILD","tools":["read_file","agent_message"]}],"wait":self.wait}),
+                        serde_json::json!({"tasks":[{"task":"RESTRICTED_CHILD","tools":["read_file","agent_message"]}],"wait":self.wait,"read_only":self.read_only}),
                     )
                 } else if last.ends_with("RESTRICTED_CHILD") {
                     assert_eq!(
                         request.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-                        ["agent_message", "read_file"]
+                        if self.read_only { vec!["read_file"] } else { vec!["agent_message", "read_file"] }
                     );
                     self.checked.store(true, std::sync::atomic::Ordering::Relaxed);
                     call("write_file", serde_json::json!({"path":"protected.txt","content":"overwrite"}))
@@ -1724,7 +1725,7 @@ async fn per_task_tool_allowlists_apply_to_both_delegation_paths() {
         let f = fixture();
         std::fs::write(f.workspace.path().join("protected.txt"), "original bytes").unwrap();
         let session = f.rook.start_session("restricted delegation").unwrap();
-        let provider = Arc::new(Restricted { wait, checked: false.into() });
+        let provider = Arc::new(Restricted { wait, read_only, checked: false.into() });
         let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
         let outcome = agent.run("RESTRICTED_ROOT").await.unwrap();
         assert_eq!(outcome.reply, "restriction verified", "wait={wait}");

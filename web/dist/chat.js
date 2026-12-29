@@ -23,6 +23,7 @@ import { icon } from './icons.js';
 import { drafts } from './drafts.js';
 import { workbench } from './workbench.js';
 import { followViewport } from './scroll-follow.js';
+import { openRecovery, refreshRecovery } from './execution-recovery.js';
 import { connectionRecovery } from './connection-recovery.js';
 
 // Scrollback, not the record: the session holds every word of this and the
@@ -403,6 +404,7 @@ function done(keepInputs = false) {
   if (stop) stop.hidden = true;
   renderPromptRetry();
   renderStopRetry();
+  void refreshRecovery();
 }
 
 export function connect() {
@@ -621,6 +623,27 @@ export function connect() {
     }
   };
   return socket;
+}
+
+function showRecovery() {
+  openRecovery((session,plan)=>{
+    if (state.chat.session!==session || state.chat.busy || state.chat.connection==='project' ||
+        retryPrompt.candidate() || retryStop.candidate() || pendingSubmission() || submissionError())
+      throw Error('Resolve pending requests and reconnect before continuing.');
+    if (!plan) return;
+    const steps=plan.map(({op,action})=>'#'+Number(op.call_seq)+' '+action).join(', ');
+    const text='Continue the original task after interruption. Recovery plan ('+steps+'). '+
+      'Check current state first. Reuse verified results. For recheck, repeat only missing read-only work, using read_only=true for delegation. '+
+      'Never replay previous writes or commands with uncertain effects. Ask before any possible duplicate side effect. Answer in the original language.';
+    const message={type:'prompt',session,text,id:crypto.randomUUID(),options:{attachments:[]}};
+    if (!retryPrompt.remember(message)) say('stat','Keep this tab open to retry recovery.');
+    send(message);
+    say('you','› '+text);
+    working();
+  }, async view=>{
+    if (!await pickSessionModel(view.selected,false,null,view))
+      throw Error(state.chat.modelPickNotice || 'Refresh and check the selected model.');
+  });
 }
 
 function send(message) {
@@ -1033,6 +1056,7 @@ export async function resume(session) {
   if (state.chat.busy) return;
   finishModel(false);
   state.chat.session = session;
+  void refreshRecovery();
   resetExtensions();
   const out = chatOut();
   if (out) out.replaceChildren();
@@ -1249,6 +1273,12 @@ export async function renderChat() {
   });
   const form = el('form', { class: 'ask', onsubmit: async (event) => {
     event.preventDefault();
+    if (input.value.trim() === '/recovery') {
+      input.value='';
+      input.dispatchEvent(new Event('input'));
+      showRecovery();
+      return;
+    }
     if(state.chat.connection==='project'){connectionChanged({kind:'project'});return;}
     if (loadingAttachments) return;
     let files;
@@ -1457,6 +1487,7 @@ export async function renderChat() {
   const main=el('section',{class:'chat-main',id:'chat-main','data-empty':String(!state.chat.session&&!state.chat.busy)},welcome,stream,jump,
     el('div',{id:'extension-widget',style:'max-height:20rem;overflow:auto',hidden:true}),
     el('div',{class:'composer-dock'},
+      el('button',{id:'review-execution',type:'button',hidden:true,onclick:showRecovery}),
       el('aside',{id:'chat-connection',class:'chat-connection',hidden:true,role:'status','aria-live':'polite'},
         icon('link'),el('div',{class:'connection-copy'},el('strong',{id:'connection-title'}),el('p',{id:'connection-description'})),
         el('div',{class:'connection-actions'},el('button',{id:'connection-project',type:'button',hidden:true,onclick:()=>$('#workspace-location')?.click()},'Choose folder'),reconnectButton)),

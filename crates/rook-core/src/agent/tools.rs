@@ -145,7 +145,9 @@ impl<'a> AgentLoop<'a> {
         }
         let checkpoint = [crate::work::managed::deferred::TOOL, crate::work::managed::blocked::TOOL]
             .contains(&call.name.as_str());
-        let effects = if checkpoint {
+        let effects = if call.name == DELEGATE {
+            !self.hooks.is_empty() || !super::delegation::inspection_only(&call.arguments)
+        } else if checkpoint {
             // The wait itself is one atomic metadata transaction. Only a hook
             // that can actually run before it introduces an external effect;
             // observer and closing hooks have separate ownership receipts.
@@ -158,7 +160,9 @@ impl<'a> AgentLoop<'a> {
                     .map(|tool| tool.risk(&call.arguments) != rook_tools::policy::Risk::ReadOnly)
                     .unwrap_or_else(|| CHANGES_THINGS.contains(&call.name.as_str()))
         };
-        if effects && let Some(reason) = self.rook.recovery_block(self.session)? {
+        if (effects || call.name == DELEGATE)
+            && let Some(reason) = self.rook.recovery_block(self.session)?
+        {
             self.rook.log(
                 self.session,
                 EventKind::ToolCall,

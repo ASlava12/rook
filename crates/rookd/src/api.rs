@@ -1063,6 +1063,8 @@ async fn side_question(
 ) -> std::result::Result<Response, Fail> {
     request.validate().map_err(|why| Fail(StatusCode::BAD_REQUEST, ApiError::new("bad_request", why)))?;
     let session = session_id(&id)?;
+    // Review the same route as the next foreground turn, even after a settings edit.
+    s.config_if_changed().await;
     let workspace = s
         .rook
         .read()

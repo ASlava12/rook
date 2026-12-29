@@ -13,7 +13,9 @@ let isolated=false;
 const server=http.createServer(async(req,res)=>{
  let raw='';for await(const part of req)raw+=part;
  const body=JSON.parse(raw);
- const answer=body.model==='updated'?'resumed ok':'test answer';
+ const review=raw.includes('Review interrupted operations');
+ if(review)assert.ok(!body.tools?.length);
+ const answer=review?JSON.stringify([{index:0,action:'reuse',reason:'Result found'},{index:1,action:'recheck',reason:'Audit incomplete'}]):body.model==='updated'&&raw.includes('Recovery plan (')?'recovery continued':raw.includes('retry me')?'resumed ok':'test answer';
  assert.ok(['test','updated'].includes(body.model));
  const msg={role:'assistant',content:answer};
  const chunk={choices:[{delta:msg,message:msg,finish_reason:'stop'}],usage:{prompt_tokens:100,completion_tokens:10,total_tokens:110}};
@@ -41,6 +43,36 @@ app.whenReady().then(async()=>{
  const response=await fetch(endpoint,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:'explicit',expected_revision:rev,model:'local'})});
  assert.ok(response.ok);
  fs.writeFileSync(root+'/config.toml',fs.readFileSync(root+'/config.toml','utf8').replace("model='test'","model='updated'"));
+ // Intercept only recovery receipts. The child owns its own acknowledgement.
+ await run(`window.inspections=[];
+ window.originalFetch=window.fetch;
+ window.fetch=async (path,options={})=>{
+   if(!String(path).endsWith('/recovery'))return originalFetch(path,options);
+   if(options.method==='POST'){
+     inspections.push([path,JSON.parse(options.body)]);
+     return Response.json({});
+   }
+   return Response.json(['${id}','child'].map(session=>({
+     session,status:'needs_review',task:'audit',background:[],completed_operations:0,
+     unknown:inspections.some(([url])=>url==='/api/sessions/'+session+'/recovery')?[]:
+       [{id:'operation-'+session,tool:'delegate',arguments:'{}',call_seq:1}]
+   })));
+ };void 0`);
+ await send('/recovery');
+ await until('document.querySelectorAll("#execution-dialog[open] article").length===2');
+ await run(`document.querySelector('#chat-input').value='draft';document.querySelector('#execution-dialog > button').click()`);
+ await until('document.querySelector("#execution-dialog > button")?.textContent==="Trust local and continue"');
+ assert.equal(await run('inspections.length'),0);
+ assert.equal((await get()).revision,rev+1);
+ await run('document.querySelector("#execution-dialog > button").click()');
+ await until('document.querySelector("#stream").textContent.includes("recovery continued")');
+ assert.equal(await run('document.querySelector("#chat-input").value'),'draft');
+ assert.equal(await run('inspections.length'),2);
+ assert.deepEqual(await run('inspections[1]'),['/api/sessions/child/recovery',{operation:'operation-child',note:'Model review · recheck · Audit incomplete'}]);
+ await run('window.fetch=originalFetch;void 0');
+ await until('!document.querySelector("#execution-dialog")');
+ console.log('Reviewed both operations and resumed once without submitting the draft');
+ fs.writeFileSync(root+'/config.toml',fs.readFileSync(root+'/config.toml','utf8').replace("model='updated'","model='test'"));
  await send('retry me');
  await until('document.querySelector("#retry-prompt")?.textContent==="Confirm model and retry"');
  const saved=await run('sessionStorage.getItem("rook:pending-prompt")');
@@ -52,10 +84,10 @@ app.whenReady().then(async()=>{
  await run('window.confirm=()=>false;document.querySelector("#retry-prompt").click()');
  await until('!document.querySelector("#retry-prompt").disabled');
  assert.equal(await run('sessionStorage.getItem("rook:pending-prompt")'),saved);
- assert.equal((await get()).revision,rev+1);
+ assert.equal((await get()).revision,rev+2);
  await run('window.confirm=()=>true;document.querySelector("#retry-prompt").click()');
  await until('document.querySelector("#stream").textContent.includes("resumed ok")');
- assert.equal((await get()).revision,rev+2);
+ assert.equal((await get()).revision,rev+3);
  assert.equal(await run('sessionStorage.getItem("rook:pending-prompt")'),null);
  console.log('Confirmed model and resumed original prompt');
 }).then(()=>0,e=>{console.error(e);return 1}).then(code=>{if(isolated)cli('daemon','stop');server.close();app.exit(code)});

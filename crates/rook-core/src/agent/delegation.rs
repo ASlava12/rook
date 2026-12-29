@@ -304,8 +304,38 @@ fn equipment_for(args: &serde_json::Value, task: &str) -> Result<Option<crate::r
             own = Some(tools.clone());
         }
     }
-    own.map(|tools| serde_json::from_value(serde_json::json!({"tools":tools})).map_err(CoreError::from))
-        .transpose()
+    let mut equipment: Option<crate::recipes::Equipment> =
+        own.map(|tools| serde_json::from_value(serde_json::json!({"tools":tools}))).transpose()?;
+    if let Some(flag) = args.get("read_only")
+        && flag.as_bool().ok_or_else(|| CoreError::Other("read_only must be boolean".into()))?
+    {
+        if args.get("executor").is_some() || args.get("isolation").is_some_and(|v| v != "shared") {
+            return Err(CoreError::Other("read_only requires native shared delegation".into()));
+        }
+        let mut limits = crate::recipes::Equipment::default();
+        limits.tools = Some(INSPECTION_TOOLS.iter().map(|name| name.to_string()).collect());
+        limits.mcp = Some(Default::default());
+        equipment = Some(match equipment {
+            Some(existing) => existing.intersect(&limits),
+            None => limits,
+        });
+    }
+    Ok(equipment)
+}
+
+// Only native tools with no command or write capability. Use the same
+// per-task validation and intersection as dispatch, never task wording.
+const INSPECTION_TOOLS: &[&str] = &["read_file", "list_dir", "search", "project_graph", "read_pdf"];
+
+pub(super) fn inspection_only(args: &serde_json::Value) -> bool {
+    if args.get("isolation").is_some_and(|v| v != "shared") || args.get("executor").is_some() {
+        return false;
+    }
+    let Ok(tasks) = requested_tasks(args) else { return false };
+    tasks.iter().all(|task| {
+        let Ok(Some(eq)) = equipment_for(args, task) else { return false };
+        eq.tools.is_some_and(|tools| tools.iter().all(|name| INSPECTION_TOOLS.contains(&name.as_str())))
+    })
 }
 
 /// The head of a sub-task, for a progress line. A task is a whole instruction —
@@ -1164,6 +1194,33 @@ mod audit;
 mod relay_tests {
     use super::{Interjections, relay};
     use std::sync::Arc;
+
+    #[test]
+    fn inspection_requires_enforced_limits_on_every_child() {
+        use super::{equipment_for, inspection_only};
+        use serde_json::json;
+        let args = json!({"read_only":true,"tasks":["inspect",{"task":"restricted","tools":["search","write_file"]}]});
+        assert!(inspection_only(&args));
+        let eq = equipment_for(&args, "inspect").unwrap().unwrap();
+        assert!(eq.allows("read_file"));
+        for tool in ["run_command", "write_file", "delegate", "remember", "stance"] {
+            assert!(!eq.allows(tool));
+        }
+        let restricted = equipment_for(&args, "restricted").unwrap().unwrap();
+        assert!(restricted.allows("search"));
+        assert!(!restricted.allows("write_file") && !restricted.allows("read_file"));
+        assert!(inspection_only(&json!({"tasks":[{"task":"a","tools":["read_file"]}]})));
+        for unsafe_args in [
+            json!({"tasks":["read only"]}),
+            json!({"tasks":[{"task":"a","tools":[]}, "b"]}),
+            json!({"tasks":[{"task":"a","tools":["run_command"]}]}),
+            json!({"tasks":["a"],"read_only":true,"executor":"worker"}),
+            json!({"tasks":["a"],"read_only":true,"isolation":"worktree"}),
+            json!({"tasks":["a"],"read_only":"true"}),
+        ] {
+            assert!(!inspection_only(&unsafe_args));
+        }
+    }
 
     #[test]
     fn named_role_validation_precedes_dispatch() {

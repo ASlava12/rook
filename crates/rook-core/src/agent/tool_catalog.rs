@@ -410,6 +410,7 @@ impl<'a> AgentLoop<'a> {
                         // fields also cost eighty tokens on every eager
                         // request, which is most of what the whole list has
                         // left.
+                        "read_only": {"type":"boolean","description":"Use for audits. Local reads only, no shell."},
                         "care": {
                             "type": "string",
                             "enum": ["quick", "careful"],
@@ -475,8 +476,7 @@ impl<'a> AgentLoop<'a> {
             }
             push(ToolSpec {
                 name: DELEGATE.into(),
-                description:
-                    "Delegate self-contained tasks here by default. Use fresh child context for searches or verification.".into(),
+                description: "Delegate self-contained tasks. Use read_only for audits.".into(),
                 parameters: delegate_args,
             });
             // Only where there is more to ask for.
