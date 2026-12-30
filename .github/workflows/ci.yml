@@ -218,6 +218,10 @@ jobs:
         run: cargo test --locked -p rook-contain process::tests -- --nocapture
       - run: cargo xtask ci
         timeout-minutes: 45
+      - name: scheduled report across daemon restart
+        if: runner.os == 'Windows' || runner.os == 'Linux'
+        timeout-minutes: 10
+        run: cargo test --locked -p rookd --test controller calendar_report_after_restart -- --exact --ignored --nocapture
       - name: compiler-checked maintained documentation
         shell: bash
         timeout-minutes: 12

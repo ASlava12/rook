@@ -390,7 +390,28 @@ impl Default for Config {
 /// assumed. JSON keeps the key and writes the value as null, which is all this
 /// is asked for: the names.
 fn every_key() -> Option<serde_json::Value> {
-    serde_json::to_value(Config::default()).ok()
+    let mut keys = serde_json::to_value(Config::default()).ok()?;
+    // These optional fields intentionally disappear even in serialized JSON.
+    keys["agent"]["team_budget_usd"] = serde_json::Value::Null;
+    keys["agent"]["team_roles"] = serde_json::json!({});
+    keys["remote_agents"]["worker_models"] = serde_json::json!({});
+    Some(keys)
+}
+
+fn entry_shape(table: &str) -> Option<serde_json::Value> {
+    match table {
+        "agent.team_roles" => {
+            Some(serde_json::json!({"model":"","max_steps":0,"max_tokens":0,"tools":[],"worktree":false}))
+        }
+        "remote_agents.worker_models" => Some(serde_json::json!("")),
+        "remote_agents.peers" => {
+            Some(serde_json::json!({"url":"","route":"","secret":"","description":"","allow_http":false}))
+        }
+        "inbound.routes" => Some(
+            serde_json::json!({"workspace":"","secret":"","task":"","autonomous":false,"max_iterations":0,"max_tokens":0,"max_seconds":0}),
+        ),
+        _ => None,
+    }
 }
 
 /// Every key in `written` that `known` has no name for, dotted.
@@ -435,6 +456,10 @@ fn unread(written: &serde_json::Value, known: &serde_json::Value, at: &str, out:
             true => key.clone(),
             false => format!("{at}.{key}"),
         };
+        if let Some(shape) = entry_shape(at) {
+            unread(value, &shape, &path, out);
+            continue;
+        }
         match known.get(key) {
             None => out.push(path),
             Some(known) => unread(value, known, &path, out),
@@ -493,6 +518,15 @@ fn under_a_chosen_name(table: &str) -> Option<serde_json::Value> {
 
 /// The shape a setting has, by its dotted name, from the tree of every key.
 fn at_key(known: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    let mut fields = key.split('.');
+    if let (Some(section), Some(table), Some(_name)) = (fields.next(), fields.next(), fields.next())
+        && let Some(mut shape) = entry_shape(&format!("{section}.{table}"))
+    {
+        for field in fields {
+            shape = shape.get(field)?.clone();
+        }
+        return Some(shape);
+    }
     if let Some(named) = key.strip_prefix("acp_executor.profiles.") {
         let mut parts = named.split('.');
         parts.next()?;
@@ -562,6 +596,18 @@ fn could_be(said: &str) -> Vec<toml_edit::Value> {
 /// installing from anywhere means reading what you installed.
 fn default_skill_sources() -> Vec<String> {
     vec!["https://github.com/anthropics/skills".into()]
+}
+
+/// Operator-defined limits for a native specialist on a named board.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamRole {
+    pub model: String,
+    pub max_steps: u32,
+    pub max_tokens: u64,
+    pub tools: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -699,6 +745,12 @@ pub struct AgentConfig {
     /// and the turn's model is used, because an errand that cannot start is
     /// worse than a slow one.
     pub errand_model: String,
+    /// When configured, all named-board delegation must select a listed role.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub team_roles: std::collections::BTreeMap<String, TeamRole>,
+    /// Maximum estimated USD per named team request, including native children.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_budget_usd: Option<f64>,
     /// How much of what the model was thinking is carried into the next
     /// request, per thought. A model handed back its answer and its calls but
     /// never its reasoning works the same thing out again every step; handed
@@ -1103,6 +1155,8 @@ impl Default for AgentConfig {
             compaction_timeout_secs: None,
             compaction_output_tokens: None,
             errand_model: String::new(),
+            team_roles: Default::default(),
+            team_budget_usd: None,
             max_reasoning_tokens: 800,
             max_provider_state_bytes: 4 * 1024 * 1024,
             // Four kilobytes or so: above the median result by a factor of

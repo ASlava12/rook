@@ -55,6 +55,7 @@ fn recovery_never_follows_linked_prefixes_or_replaces_a_final_link() {
     }
     assert!(RecoveryFiles::open(root.path(), Path::new("linked"), false).is_err());
     let boundary = RecoveryFiles::open(root.path(), Path::new("."), false).unwrap();
+    assert!(boundary.stage_private(Path::new("linked/held"), b"replacement").is_err());
     assert!(boundary.write_new(Path::new("linked/held"), b"replacement").is_err());
     assert_eq!(std::fs::read(outside.path().join("held")).unwrap(), b"held");
     assert!(boundary.symlink_new(Path::new("final"), Path::new("../outside-held")).unwrap());
@@ -63,10 +64,30 @@ fn recovery_never_follows_linked_prefixes_or_replaces_a_final_link() {
     #[cfg(windows)]
     std::os::windows::fs::symlink_file(outside.path().join("held"), root.path().join("outside-final"))
         .unwrap();
+    assert!(boundary.stage_private(Path::new("outside-final"), b"replacement").is_err());
     assert!(!boundary.write_new(Path::new("outside-final"), b"replacement").unwrap());
     assert!(boundary.read(Path::new("outside-final"), 10).is_err());
     assert!(!boundary.write_new(Path::new("final"), b"replacement").unwrap());
     assert!(boundary.exists(Path::new("final")).unwrap());
     assert!(boundary.read(Path::new("final"), 10).is_err());
     assert_eq!(std::fs::read(outside.path().join("held")).unwrap(), b"held");
+}
+
+#[test]
+fn private_pages_allow_immediate_checked_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let files = RecoveryFiles::open(root.path(), Path::new("inbox"), true).unwrap();
+    assert!(files.stage_private(Path::new("../escape"), b"test").is_err());
+    let first = vec![255; 4608];
+    let both = vec![255; 9216];
+    for i in 0..76 {
+        let name = format!("{i:03}.part");
+        let p = Path::new(&name);
+        files.stage_private(p, &first).unwrap();
+        let mode = rook_contain::files::file_mode(&files.metadata(p).unwrap());
+        #[cfg(unix)]
+        assert_eq!(mode & 0o077, 0);
+        assert!(files.replace_checked(p, Some(&first), Some(mode), Some(&both), 0o600).unwrap());
+        assert_eq!(files.read(p, both.len()).unwrap(), both);
+    }
 }

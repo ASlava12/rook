@@ -367,6 +367,7 @@ mod tests {
             Arc::clone(&completed),
         ));
         let live = Live {
+            started: std::time::Instant::now(),
             epoch: rook_store::format_session_id(rook_store::new_session_id()),
             task,
             helpers,

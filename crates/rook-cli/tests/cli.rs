@@ -1315,6 +1315,23 @@ fn branch_names_and_bookmarks_have_the_same_cli_result_with_and_without_the_daem
 }
 
 #[test]
+fn operator_device_jobs_are_local_and_available_through_daemon_after_revocation() {
+    let rook = Rook::new();
+    let device = "ab".repeat(16);
+    let check = || {
+        let request = serde_json::json!({"action":"controller_jobs","device":device,"after":null});
+        let page = rook.json(&["events", &request.to_string()]);
+        assert_eq!(page, serde_json::json!({"device":device,"jobs":[],"after":null}));
+        let unknown = serde_json::json!({"action":"cancel_controller_job","device":device,
+            "id":rook_store::format_session_id(rook_store::new_session_id()),"generation":null});
+        assert!(!rook.run(&["events", &unknown.to_string()]).status.success());
+    };
+    check();
+    let _daemon = Daemon::start(&rook);
+    check();
+}
+
+#[test]
 fn event_branches_return_complete_drafts_locally_and_through_the_daemon() {
     let rook = Rook::new();
     let id = rook_store::new_session_id();
@@ -3340,16 +3357,24 @@ fn recovery_inspection_and_acknowledgement_reach_the_daemon_and_reject_stale_ids
     let rook = Rook::new();
     let id = rook_store::new_session_id();
     let named = rook_store::format_session_id(id);
+    let sibling = rook_store::new_session_id();
+    let sibling_name = rook_store::format_session_id(sibling);
+    let parent = rook_store::new_session_id();
     {
         let store = rook_store::Store::open(rook.home.path().join("store")).unwrap();
-        store
-            .create_session(&rook_store::SessionMeta::new(
-                id,
+        for session in [parent, sibling, id] {
+            let mut meta = rook_store::SessionMeta::new(
+                session,
                 "interrupted",
                 rook.workspace.path().display().to_string(),
                 rook_store::now_unix(),
-            ))
-            .unwrap();
+            );
+            if session != parent {
+                meta.parent = Some(parent);
+                meta.tags.push("subtask".into());
+            }
+            store.create_session(&meta).unwrap();
+        }
         let receipt = serde_json::json!({
             "version":1,"session":named,"turn":"old-turn","owner":"dead-process","pid":0,
             "started_at":0,"updated_at":0,"status":"running","task":"write one file","start_seq":0,
@@ -3358,11 +3383,75 @@ fn recovery_inspection_and_acknowledgement_reach_the_daemon_and_reject_stale_ids
                 "started_at":0,"call_seq":0,"may_have_effects":true,"job":null,"registry":null}
         });
         store.kv_set(&format!("execution/{id:032x}"), &serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let parent_receipt = serde_json::json!({
+            "version":1,"session":rook_store::format_session_id(parent),"turn":"parent-turn",
+            "owner":"dead-process","pid":0,"started_at":0,"updated_at":0,
+            "status":"incomplete","task":"parent","start_seq":0,"completed_operations":0,
+            "last_result_seq":null,"background":[],"unknown":[],"pending":null
+        });
+        store
+            .kv_set(&format!("execution/{parent:032x}"), &serde_json::to_vec(&parent_receipt).unwrap())
+            .unwrap();
         store.flush().unwrap();
     }
     let _daemon = Daemon::start(&rook);
     let receipts = rook.json(&["session", "recovery", &named]);
     assert_eq!(receipts[0]["unknown"][0]["id"], "operation-one");
+    assert_eq!(rook.json(&["session", "recovery", &sibling_name]), serde_json::json!([]));
+    let family = rook.json(&["session", "recovery", &sibling_name, "--family"]);
+    let related = family.as_array().unwrap().iter().find(|r| r["session"] == named).unwrap();
+    assert_eq!(related["unknown"][0]["id"], "operation-one");
+
+    // A scoped observer receives the gate, never the child's receipt.
+    let observe = |cursor: Option<&str>, expected: &str| {
+        use std::{io::Write, process::Stdio};
+        let mut observer = rook
+            .command(&["mcp", "serve", "--tasks", &rook_store::format_session_id(parent), "--task-code"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = observer.stdin.take().unwrap();
+        let mut args = serde_json::json!({"open_only":true});
+        if let Some(cursor) = cursor {
+            args["cursor"] = cursor.into();
+        }
+        let query = serde_json::json!({"code":"emit(review_state()); if uncertain_count()>0 { emit(uncertain_id(1)); }"});
+        for (i, name, arguments) in [(1, "task_progress", args), (2, "task_code", query)] {
+            let frame = serde_json::json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+            writeln!(input, "{frame}").unwrap();
+        }
+        drop(input);
+        let output = observer.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        for secret in [&named[..], "operation-one", "write one file", "write_file"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        let mut replies = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(frame["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["review_state"], expected);
+            replies.insert(frame["id"].as_u64().unwrap(), body);
+        }
+        assert_eq!(replies[&2]["lines"], serde_json::json!([expected]));
+        assert_eq!(replies[&1]["evidence"]["uncertain_calls"], serde_json::json!([]));
+        replies[&1]["cursor"].as_str().unwrap().to_owned()
+    };
+    let cursor = observe(None, "required");
+    let wrong = rook.run(&[
+        "session",
+        "recovery",
+        &named,
+        "--family",
+        "--acknowledge",
+        "operation-one",
+        "--note",
+        "wrong scope",
+    ]);
+    assert!(!wrong.status.success());
     let result = rook.run(&[
         "session",
         "recovery",
@@ -3375,6 +3464,7 @@ fn recovery_inspection_and_acknowledgement_reach_the_daemon_and_reject_stale_ids
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let receipts = rook.json(&["session", "recovery", &named]);
     assert!(receipts[0]["unknown"].as_array().unwrap().is_empty());
+    assert_ne!(cursor, observe(Some(&cursor), "none_recorded"));
     let stale =
         rook.run(&["session", "recovery", &named, "--acknowledge", "operation-one", "--note", "old page"]);
     assert!(!stale.status.success());

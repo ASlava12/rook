@@ -1330,3 +1330,58 @@ fn first_prompt_and_model_selection_commit_or_roll_back_together() {
     assert!(store.kv_get("other").unwrap().is_none());
     assert!(store.get_session(2).unwrap().is_none());
 }
+
+#[test]
+fn phone_boundaries_commit_with_prompts_and_follow_fork_prefixes() {
+    use rook_store::{
+        EventKind, Kind, NewEvent, SessionMeta, Store, StoreError,
+        replay::{ATTACHMENTS, Boundary, LOCAL, PHONE},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_session(&SessionMeta::new(1, "session", "/owned", 0)).unwrap();
+    let prompt = |label| NewEvent::new(EventKind::UserMessage, Kind::Message, b"text").label(label);
+    store.append_event(1, prompt("")).unwrap();
+    let failure = store.append_event_with_receipt(1, prompt(PHONE), "receipt", |_| {
+        Err(StoreError::Encoding("rollback".into()))
+    });
+    assert!(failure.is_err());
+    assert_eq!(store.replay_boundary(1).unwrap(), Boundary::default());
+    store.append_event(1, prompt(PHONE)).unwrap();
+    store.append_event(1, prompt("while running")).unwrap();
+    assert!(store.replay_boundary(1).unwrap().phone);
+    let local = store.append_event(1, prompt(LOCAL)).unwrap();
+    store.append_event(1, prompt("")).unwrap();
+    store.append_event(1, prompt(PHONE)).unwrap();
+    let last = store.append_event(1, prompt(ATTACHMENTS)).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.replay_boundary(1).unwrap(), Boundary { phone: false, from: last });
+    for (id, cut, phone, from) in
+        [(2, 1, false, 0), (3, local, true, 0), (4, local + 1, false, local), (5, last, true, local)]
+    {
+        store.fork_session(1, id, cut, "branch").unwrap();
+        assert_eq!(store.replay_boundary(id).unwrap(), Boundary { phone, from });
+    }
+    store.delete_session(1).unwrap();
+    assert_eq!(store.replay_boundary(1).unwrap(), Boundary::default());
+}
+
+#[test]
+fn branch_companion_survives_reopen_and_conflicting_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_session(&SessionMeta::new(1, "session", "/owned", 0)).unwrap();
+    let key = "execution/00000000000000000000000000000002";
+    store
+        .fork_session_with(1, 2, 0, "protected", |tags| tags.push("protected".into()), Some((key, b"check")))
+        .unwrap();
+    assert!(store.fork_session_with(1, 2, 0, "other", |tags| tags.clear(), Some((key, b"replace"))).is_err());
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    let child = store.get_session(2).unwrap().unwrap();
+    assert_eq!(child.title, "protected");
+    assert_eq!(child.tags, ["protected"]);
+    assert_eq!(store.kv_get(key).unwrap().unwrap(), b"check");
+    assert!(store.get_session(1).unwrap().unwrap().tags.is_empty());
+}

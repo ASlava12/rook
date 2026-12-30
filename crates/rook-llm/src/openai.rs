@@ -656,47 +656,50 @@ impl OpenAiCompatible {
     }
 
     async fn send(&self, request: &Request, stream: bool, bytes: usize) -> Result<reqwest::Response> {
-        let messages = crate::images::for_wire(&request.messages);
-        let declared = crate::reasoning::effort(request)
-            .and_then(|effort| request.model_capabilities.reasoning_override.as_ref()?.parameter(effort));
-        let body = WireRequest {
-            model: &self.model,
-            messages: messages.iter().map(|message| WireMessage::from(message.as_ref())).collect(),
-            tools: request
-                .tools
-                .iter()
-                .map(|t| WireTool {
-                    r#type: "function",
-                    function: WireFunction {
-                        name: &t.name,
-                        description: &t.description,
-                        parameters: t.parameters.clone(),
-                    },
-                })
-                .collect(),
-            // Reasoning families reject the legacy token field and sampling
-            // temperature. Omitting effort after a refusal does not change that.
-            max_tokens: (!reasons(&self.model)).then_some(request.max_output_tokens),
-            max_completion_tokens: reasons(&self.model).then_some(request.max_output_tokens),
-            temperature: request.temperature.filter(|_| !reasons(&self.model)),
-            stream,
-            stream_options: stream.then_some(StreamOptions { include_usage: true }),
-            reasoning_effort: declared
-                .as_ref()
-                .filter(|(name, _)| *name == "reasoning_effort")
-                .and_then(|(_, value)| value.as_str())
-                .or_else(|| crate::reasoning::effort(request).and_then(|e| chat_effort(&self.model, e))),
-        };
+        let mut req = request.checked_body(self, |request| {
+            let messages = crate::images::for_wire(&request.messages);
+            let declared = crate::reasoning::effort(request)
+                .and_then(|effort| request.model_capabilities.reasoning_override.as_ref()?.parameter(effort));
+            let body = WireRequest {
+                model: &self.model,
+                messages: messages.iter().map(|message| WireMessage::from(message.as_ref())).collect(),
+                tools: request
+                    .tools
+                    .iter()
+                    .map(|t| WireTool {
+                        r#type: "function",
+                        function: WireFunction {
+                            name: &t.name,
+                            description: &t.description,
+                            parameters: t.parameters.clone(),
+                        },
+                    })
+                    .collect(),
+                // Reasoning families reject the legacy token field and sampling
+                // temperature. Omitting effort after a refusal does not change that.
+                max_tokens: (!reasons(&self.model)).then_some(request.max_output_tokens),
+                max_completion_tokens: reasons(&self.model).then_some(request.max_output_tokens),
+                temperature: request.temperature.filter(|_| !reasons(&self.model)),
+                stream,
+                stream_options: stream.then_some(StreamOptions { include_usage: true }),
+                reasoning_effort: declared
+                    .as_ref()
+                    .filter(|(name, _)| *name == "reasoning_effort")
+                    .and_then(|(_, value)| value.as_str())
+                    .or_else(|| crate::reasoning::effort(request).and_then(|e| chat_effort(&self.model, e))),
+            };
 
-        let mut req =
-            self.http.post(format!("{}/chat/completions", self.config.base_url.trim_end_matches('/')));
-        req = if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::OpenAi) {
-            let mut body = serde_json::to_value(body).map_err(|error| LlmError::Other(error.to_string()))?;
-            crate::reasoning::set_custom(&mut body, path, value);
-            req.json(&body)
-        } else {
-            req.json(&body)
-        };
+            let req =
+                self.http.post(format!("{}/chat/completions", self.config.base_url.trim_end_matches('/')));
+            Ok(if let Some((path, value)) = crate::reasoning::custom_for(request, crate::Api::OpenAi) {
+                let mut body =
+                    serde_json::to_value(body).map_err(|error| LlmError::Other(error.to_string()))?;
+                crate::reasoning::set_custom(&mut body, path, value);
+                req.json(&body)
+            } else {
+                req.json(&body)
+            })
+        })?;
         if let Some(key) = &self.config.api_key {
             req = req.bearer_auth(key);
         }

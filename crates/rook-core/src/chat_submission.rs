@@ -58,11 +58,42 @@ fn record(session: u128, hash: &[u8; 32]) -> [u8; RECORD] {
 }
 
 fn decode(key: String, bytes: &[u8], hash: &[u8; 32], fresh: bool) -> Result<Claim> {
+    if bytes.get(17..49) != Some(hash.as_slice()) {
+        return Err(CoreError::Other("instruction ID already belongs to a different prompt".into()));
+    }
+    parse_record(key, bytes, fresh)
+}
+
+/// Status checks do not submit text. They may only look up a key in the
+/// authenticated registration's own namespace.
+pub fn phone_id(grant: &crate::remote_agents::devices::ChatGrant, id: &str) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let mut raw = [0; 32];
+    hex::decode_to_slice(grant.id(), &mut raw[..16])
+        .and_then(|_| hex::decode_to_slice(id, &mut raw[16..]))
+        .map_err(|_| CoreError::Other("invalid phone submission ID".into()))?;
+    Ok(format!("phone-{}", URL_SAFE_NO_PAD.encode(raw)))
+}
+
+pub fn phone_status(
+    rook: &Rook,
+    session: u128,
+    grant: &crate::remote_agents::devices::ChatGrant,
+    id: &str,
+) -> Result<Option<Status>> {
+    let owner = phone_id(grant, id)?;
+    let key = format!("chat-prompt/session/{session:032x}/{owner}");
+    let Some(value) = rook.store.kv_get_limited(&key, RECORD)? else { return Ok(None) };
+    let claim = parse_record(key, &value, false)?;
+    if claim.session != session {
+        return Err(CoreError::Other("phone submission session mismatch".into()));
+    }
+    Ok(Some(claim.status))
+}
+
+fn parse_record(key: String, bytes: &[u8], fresh: bool) -> Result<Claim> {
     if bytes.len() != RECORD || !matches!(bytes[16], 0 | 1) {
         return Err(CoreError::Other("saved chat prompt receipt has an unsupported format".into()));
-    }
-    if &bytes[17..49] != hash {
-        return Err(CoreError::Other("instruction ID already belongs to a different prompt".into()));
     }
     let session = u128::from_be_bytes(
         bytes[..16]

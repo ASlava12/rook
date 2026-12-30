@@ -148,6 +148,20 @@ impl Vault {
         Self::load_from(crate::paths::secrets_file())
     }
 
+    /// A remote reader has no tool execution history. Seed the mask from
+    /// passive sources only. A read must never run commands or prompt a keychain.
+    pub fn load_for_display() -> Result<Self> {
+        let vault = Self::load()?;
+        for entry in vault.entries.values() {
+            if matches!(vault.source_of(entry), Source::Kept | Source::Env(_))
+                && let Some(value) = vault.value_of(entry)
+            {
+                vault.also_hide(&value);
+            }
+        }
+        Ok(vault)
+    }
+
     pub fn load_from(path: std::path::PathBuf) -> Result<Self> {
         use std::io::Read;
         let entries = match std::fs::File::open(&path) {

@@ -81,16 +81,19 @@ impl Rook {
             return Err(bad("unsupported remote protocol version or invalid sender session"));
         }
         envelope.operation.validate()?;
-        if let Operation::Submit { text } | Operation::Message { text, .. } = &mut envelope.operation {
+        if let Operation::Submit { text }
+        | Operation::FundedSubmit { text, .. }
+        | Operation::Message { text, .. } = &mut envelope.operation
+        {
             *text = vault.redact(text);
         }
         let mut response = match &envelope.operation {
             Operation::Info => json!({"protocol":"rook-a2a-v1","route":route,"task":handler.task,
                 "workspace":handler.workspace,"autonomous":handler.autonomous,
                 "limits":{"max_iterations":handler.max_iterations,"max_tokens":handler.max_tokens,"max_seconds":handler.max_seconds},
-                "capabilities":["submit","status","message","result","cancel"],
+                "capabilities":["submit","funded_submit","status","message","result","cancel"],
                 "max_text_bytes":16384,"request_bytes":limit}),
-            Operation::Submit { .. } => {
+            Operation::Submit { .. } | Operation::FundedSubmit { .. } => {
                 // Reuse the existing atomic source+receipt admission and ordinary
                 // supervisor. The payload cannot choose instructions or workspace.
                 let redacted = crate::persistence::encode_with_limit(
@@ -106,11 +109,20 @@ impl Rook {
                     &redacted,
                     secret.as_bytes(),
                 )?;
-                self.receive_from(
+                let allocation = match &envelope.operation {
+                    Operation::FundedSubmit { budget_nano_usd, .. } => Some(*budget_nano_usd),
+                    _ => None,
+                };
+                let mut ack = self.receive_from(
                     Delivery { route, id: delivery, timestamp, signature: &local, body: &redacted },
                     vault,
                     ingress,
-                )?
+                    allocation,
+                )?;
+                if let Some(amount) = allocation {
+                    ack["budget_nano_usd"] = json!(amount);
+                }
+                ack
             }
             operation => self.scoped_agent_operation(route, delivery, &envelope.sender, operation, vault)?,
         };
@@ -147,26 +159,7 @@ impl Rook {
             .ok_or_else(|| bad("remote task receipt is not owned by this route"))?;
         self.receipt_route(receipt).map_err(|_| bad("remote task receipt is not owned by this route"))?;
         if matches!(operation, Operation::Status { .. }) {
-            let mut result = view(self, receipt)?;
-            if let Some(identity) = &receipt.run {
-                let saved = managed::read(self, &identity.id)?;
-                if saved.run.identity() == *identity
-                    && let Some(work) = result.get_mut("work").and_then(Value::as_object_mut)
-                {
-                    for (key, text) in
-                        [("reply", &saved.run.reply), ("verification", &saved.run.verification)]
-                    {
-                        // Redact before truncating: otherwise a secret crossing
-                        // the preview boundary would leave a visible fragment.
-                        let text = vault.redact(text);
-                        let preview = rook_llm::truncate(&text, 4096);
-                        work.insert(key.into(), json!(preview));
-                        work.insert(format!("{key}_bytes"), json!(text.len()));
-                        work.insert(format!("{key}_truncated"), json!(preview.len() < text.len()));
-                    }
-                }
-            }
-            return Ok(result);
+            return super::receipt_view(self, receipt, Some(vault));
         }
         let identity = receipt.run.as_ref().ok_or_else(|| {
             bad("remote task is still pending; inspect status before messaging or reading its result")

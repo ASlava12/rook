@@ -76,6 +76,8 @@ an uncertain acknowledgement, reuse the exact route, request name, operation and
 arguments. Changed submission text under the same name is refused. Canonical
 typed arguments determine identity, so JSON field order and whitespace do not
 create another task. HTTP and MCP share those same write receipts.
+[Forgetting a submission](remote-agents.md#retiring-deliveries) permanently
+retires its request name on that route in the receiver's store.
 
 Status, messages, results and cancellation are restricted to receipts owned by
 the authenticated route. Messages and cancellation address the original worker
@@ -145,17 +147,64 @@ rook mcp serve --tasks 01ARZ3NDEKTSV4RRFFQ69G5FAV
 ```
 
 This mode exposes just `task_progress`. It reads the latest execution of the
-named session from `GET /api/sessions/{id}/tasks`. It never follows delegated
-sessions. The MCP client cannot change sessions, mark steps done, read the
+named session from `GET /api/sessions/{id}/tasks`. The recovery flag also
+reflects unresolved effects in related delegated sessions. The observer
+gets no other session's ID, checklist, prompt, call ID or receipt. The MCP client cannot change sessions, mark steps done, read the
 transcript, or invoke workspace tools. Only give this server to clients
-allowed to see checklist text, including future tasks in that session.
+allowed to see checklist text and operation metadata, including future tasks in that session.
 
 Call with `{}` for the checklist or `{"open_only":true}` for remaining work.
 Rows retain their one-based indices. Reuse the returned cursor and filter
 on the next call. An unchanged response has `unchanged: true` and no rows.
-A new turn, status, checklist revision or filter returns a fresh snapshot.
+A new turn, status, checklist revision, evidence sample or filter returns a fresh snapshot.
 A session with no execution reports `no_execution`. An empty list means no
 recorded steps. Check the execution status separately.
+
+The `next_step` field identifies the first unchecked step or is null. The
+`evidence` object references the original request in `goal_event`. Its
+`results` array samples recent dispatches, newest first. Each row has a
+`result_id`, a fixed `kind` and a nullable `failed` field. False means the tool
+returned normally. A command may still have failed its own checks. Null means
+no matching dispatch measurement was available. Review the saved output
+before treating a task as complete. The observer never receives arguments,
+result bodies, user instructions or file paths through this object.
+
+The snapshot scans at most 256 recent events plus up to 48 near an older
+last result. It decodes at most 16 timing records and keeps one inspection
+and up to two results per other kind. If these slots would hide the most
+recent measured failure, it keeps that row too (one extra across all kinds).
+A failure is historical information and may already have been resolved.
+Planning and history reads are skipped.
+`partial` flags a truncated sample. `uncertain_calls` lists up to four event
+numbers of operations with unresolved side effects within this task and
+session. Inspect the actual state before retrying. Absence of entries cannot
+prove that no work occurred. Older servers can omit these fields.
+
+A snapshot with an execution also reports `review_state`, even on an
+unchanged cursor response. Check it before proposing the next operation.
+
+- `required` means this session or a related delegation has effects awaiting
+  inspection. Run `rook session recovery ID --family` locally. An earlier
+  task or another branch can block changes without adding call IDs to the
+  current task's evidence. Checklist edits are blocked during this review.
+- `none_recorded` means the daemon found no unresolved operations in the
+  delegation tree. It does not certify success or authorize a retry.
+  Older daemons that only check the current session may miss a related blocker.
+- `unavailable` means the daemon supplied no recovery flag and the snapshot
+  contains no explicit warning. Clients of older MCP servers should treat
+  a missing field the same way.
+
+The local `--family` inspection follows parent links only for sessions tagged
+`subtask`, then includes the root and outstanding delegated work below it.
+A regular fork starts a separate tree. The flag is for inspection only.
+Inspect the actual files and command output, then record the inspection with
+`rook session recovery OWNER_ID --acknowledge OPERATION_ID --note "what was checked"`.
+Use the owning session shown in the report. Acknowledgement does not retry
+the operation. Neither task MCP tool can acknowledge an operation.
+
+The underlying HTTP flag is `evidence.review_required`. A status of
+`needs_review` or any visible uncertain call also triggers the warning.
+A change to the flag invalidates the cursor even without a goal event.
 
 The agent's native `plan` tool starts a checklist with `steps`. It reads
 the current revision and rows with `{}`. To update individual rows it sends
@@ -165,6 +214,21 @@ To append steps it resends the existing list in order plus the new steps
 and the current revision. A stale revision or duplicate index rejects the
 whole batch. The next explicit `/continue` inherits the list. A new task
 starts without it. The session-wide `todo_tool` keeps its original interface.
+
+With `agent.turn_checklist` enabled, each step can specify a `kind`.
+Use `requirement` for acceptance criteria, `assumption` for claims to check,
+and `action` for work. Older steps default to `action`. For example, start with
+
+```json
+{"steps":[{"kind":"requirement","step":"Keep the existing file format"},{"kind":"assumption","step":"The file ends with a newline"},{"step":"Save the changes"}]}
+```
+
+Appending steps preserves omitted kinds on existing rows. Changing a recorded
+kind rejects the entire edit. The kind and mark survive explicit continuation
+even if the transcript is summarized. Checking an assumption means the check
+was performed. It does not assert that the claim is true. Record the observed
+result and keep the original evidence. The labels come from the agent.
+They do not grant permission or replace the original request.
 
 ### Task Code Mode
 
@@ -178,6 +242,52 @@ while i <= total() {
     if !done(i) && contains(step(i), "verify") {
         emit(step(i));
     }
+    i += 1;
+}
+```
+
+To retrieve the first open step and the IDs of failed dispatches in the
+sample, use the following query. `next_open()` returns zero for an empty or
+fully checked list. `result_id(i)` returns a string. `result_kind(i)` returns
+`file_change`, `command`, `inspection`, `delegation` or `other`. The available
+statuses are `returned`, `failed` and `unknown`.
+
+```rhai
+let next = next_open();
+if next > 0 { emit(step(next)); }
+let i = 1;
+while i <= result_count() {
+    if result_status(i) == "failed" { emit(result_id(i)); }
+    i += 1;
+}
+```
+
+The `task_code` response includes `review_state` independently of the emitted
+lines. Inside Rhai, `goal_event()` returns the original request's event ID
+as a string, or an empty string when unavailable. `partial()` describes
+sampling. `uncertain_id(i)` returns a string for a one-based index within
+the current sample. This example prioritizes review over the next open step.
+
+```rhai
+emit(review_state());
+if review_state() == "required" {
+    let i = 1;
+    while i <= uncertain_count() {
+        emit(uncertain_id(i));
+        i += 1;
+    }
+} else if review_state() == "none_recorded" && next_open() > 0 {
+    emit(step(next_open()));
+}
+if partial() { emit("partial sample"); }
+```
+
+Query only unresolved assumptions using `step_kind(i)`.
+
+```rhai
+let i = 1;
+while i <= total() {
+    if step_kind(i) == "assumption" && !done(i) { emit(step(i)); }
     i += 1;
 }
 ```

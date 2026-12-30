@@ -53,6 +53,28 @@ pub struct Accepted {
     pub duplicate: bool,
 }
 
+/// Read-only correlation after a lost acknowledgement. Never accept task text
+/// or an operation in this frame, including after the replay window has closed.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Lookup {
+    pub request_id: String,
+    pub expires_at: u64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LookupReply {
+    pub request_id: String,
+    pub expires_at: u64,
+    pub receipt: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum WireQuery {
+    Task(Query),
+    Lookup(Lookup),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {

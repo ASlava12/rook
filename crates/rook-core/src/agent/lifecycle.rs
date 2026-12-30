@@ -132,15 +132,16 @@ impl AgentLoop<'_> {
         incoming: Vec<Incoming>,
         messages: &mut Vec<rook_llm::Message>,
         progress: &mut impl FnMut(Progress<'_>),
-    ) -> Result<Option<String>> {
+        corrections: &mut crate::completion::Corrections,
+    ) -> Result<bool> {
         let before = messages.len();
         for entry in incoming {
             self.hear(&entry, messages, progress)?;
         }
-        let accepted = &messages[before..];
-        Ok((!accepted.is_empty()).then(|| {
-            accepted.iter().map(|message| message.content.as_str()).collect::<Vec<_>>().join("\n\n")
-        }))
+        for message in &messages[before..] {
+            corrections.accept(&message.content);
+        }
+        Ok(messages.len() > before)
     }
 
     pub(super) fn prepare_recipe(&mut self, prompt: &str) -> Result<Option<String>> {
@@ -231,7 +232,7 @@ impl AgentLoop<'_> {
             Some(self.record_background("harness:prompt hooks", "configured session_start and prompt hooks")?)
         };
         self.run_session_hooks().await;
-        if self.rook.recovery_block(self.session)?.is_none() {
+        if !self.policy.is_fixed_read_only() && self.rook.recovery_block(self.session)?.is_none() {
             self.offer_language_server().await;
             self.offer_server_update().await;
         }
@@ -261,12 +262,25 @@ impl AgentLoop<'_> {
             let context = context.as_deref().unwrap_or_default();
             // The actual sequence commits with admission even when another
             // writer appended a note while the hooks were running.
+            let previous = self.rook.store.replay_boundary(self.session)?;
+            let origin = if self.policy.is_fixed_read_only() {
+                rook_store::replay::PHONE
+            } else if previous.phone {
+                if super::carrying_on(prompt) || prompt == super::CARRY_ON {
+                    return Err(CoreError::Other(
+                        "Phone session changed during admission. Retry /continue.".into(),
+                    ));
+                }
+                rook_store::replay::LOCAL
+            } else {
+                ""
+            };
             if self.turn_options().attachments.is_empty() {
                 journal.admit_prompt(
                     self.rook,
                     &self.vault.redact(prompt),
                     prompt,
-                    "",
+                    origin,
                     Some(context),
                     self.prompt_context.as_deref(),
                 )?

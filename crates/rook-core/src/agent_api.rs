@@ -217,6 +217,24 @@ mod tests {
     }
 
     #[test]
+    fn retired_api_submission_cannot_start_a_second_run_but_other_routes_are_independent() {
+        let (_root, rook, vault) = fixture();
+        let submit = json!({"request":"one","operation":{"action":"submit","text":"Inspect"}});
+        let receipt = call(&rook, &vault, "alpha", submit.clone()).unwrap();
+        let id = receipt["result"]["id"].as_str().unwrap().to_owned();
+        rook.launch_event(&id).unwrap();
+        assert!(rook.event_request(crate::inbound::Request::Forget { id: id.clone() }).is_err());
+        let cancel = json!({"request":"stop","operation":{"action":"cancel","id":id}});
+        call(&rook, &vault, "alpha", cancel).unwrap();
+        rook.event_request(crate::inbound::Request::Forget { id }).unwrap();
+        let error = call(&rook, &vault, "alpha", submit.clone()).unwrap_err();
+        assert!(error.to_string().contains("retired"), "{error}");
+        assert!(rook.pending_events().unwrap().is_empty());
+        call(&rook, &vault, "beta", submit).unwrap();
+        assert_eq!(rook.pending_events().unwrap().len(), 1);
+    }
+
+    #[test]
     fn disabled_api_route_retains_pending_work_even_when_peer_route_is_enabled() {
         let (_root, mut rook, vault) = fixture();
         let submit = json!({"request":"one","operation":{"action":"submit","text":"Inspect"}});

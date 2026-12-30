@@ -26,7 +26,10 @@ matter — names, signatures, numbers, error messages. Not a narration of steps.
 
 ## Open
 What is unfinished, what was tried and failed, and what was decided against and \
-why, so it is not retried.
+why, so it is not retried. Separate unverified assumptions from observed facts.
+
+## Next
+Give the next unfinished action and how to verify it. If an earlier action has an unknown outcome, inspect its receipt or actual state first. Keep exact result IDs when available.
 
 Be concrete and terse. Facts the agent would otherwise have to rediscover are \
 worth more than prose.";
@@ -196,6 +199,7 @@ fn summary_request(mut material: String, window: usize, output_tokens: u32) -> R
             "compaction instructions leave no usable summary space; select a larger model".into(),
         ));
     }
+    request.context_limit = Some(window);
     request.max_output_tokens = output_room.min(output_tokens.clamp(128, 131072) as usize) as u32;
     let input_limit = usable.saturating_sub(request.max_output_tokens as usize);
     loop {
@@ -236,12 +240,12 @@ impl<'a> AgentLoop<'a> {
     /// window to make it happen, which measures the budget rather than this.
     #[doc(hidden)]
     pub async fn compact_now(&self) {
-        self.compact(None, 0).await;
+        self.compact(None, 0, 0).await;
     }
 
-    pub(super) async fn compact(&self, current_turn: Option<u64>, tool_tokens: usize) -> bool {
+    pub(super) async fn compact(&self, current_turn: Option<u64>, tool_tokens: usize, fixed: usize) -> bool {
         let mut observed = None;
-        let planned = self.summarise_span(&mut observed, current_turn, tool_tokens).await;
+        let planned = self.summarise_span(&mut observed, current_turn, tool_tokens, fixed).await;
         if matches!(&planned, Ok(None)) && current_turn.is_some() {
             return false;
         }
@@ -297,6 +301,7 @@ impl<'a> AgentLoop<'a> {
         observed: &mut Option<Compaction>,
         current_turn: Option<u64>,
         tool_tokens: usize,
+        fixed: usize,
     ) -> Result<Option<Compacted>> {
         let (from_seq, previous_record, _) = self.rook.last_compaction_record(self.session)?;
         let prior_prose = previous_record
@@ -360,7 +365,36 @@ impl<'a> AgentLoop<'a> {
         // The default recent tail shares its budget with the tool schemas that
         // will still be present after automatic compaction.
         let tail_budget = self.budget.threshold().saturating_sub(tool_tokens);
-        let keep = self.budget.keep_recent_tokens.unwrap_or(tail_budget / 3);
+        let keep = match (self.budget.keep_recent_tokens, current_turn) {
+            (Some(explicit), _) => explicit,
+            (None, None) => tail_budget / 3,
+            (None, Some(first)) => {
+                let task =
+                    entries.iter().filter(|e| e.seq >= first && e.kind == "user").map(cost).sum::<usize>();
+                let remaining = self
+                    .budget
+                    .usable()
+                    .saturating_sub(tool_tokens)
+                    .saturating_sub(fixed)
+                    .saturating_sub(task);
+                let memory = &self.rook.config.memory;
+                let memory_cap =
+                    if memory.enabled && !self.policy.is_fixed_read_only() && self.checker_evidence.is_none()
+                    {
+                        memory.context_budget_tokens
+                    } else {
+                        0
+                    };
+                let shares = crate::context::ContextTargets::split(remaining, memory_cap);
+                automatic_tail(
+                    tail_budget,
+                    fixed,
+                    task.saturating_add(shares.history),
+                    shares.results,
+                    entries.iter().rev().map(|e| (cost(e), replayed_results.contains(&e.seq))),
+                )
+            }
+        };
         let fit_tail = |budget| {
             let mut kept = 0;
             entries
@@ -593,25 +627,29 @@ impl<'a> AgentLoop<'a> {
     /// this is asked for at most once per compaction — which is rare, and
     /// already the expensive thing on the step it happens.
     ///
-    /// A configured model that cannot be built is not a reason to fail the
-    /// compaction: the turn goes on with the model it has, and says so once.
+    /// Only legacy priority-based configurations can reuse the turn provider
+    /// when a separate model cannot be built. Explicit chains fail closed.
     pub(super) fn summariser(&self) -> Result<std::sync::Arc<dyn Provider>> {
+        if crate::remote_agents::worker::alias().is_some() {
+            return Ok(self.provider.clone());
+        }
         if let Some(chosen) = &self.summariser {
             return Ok(chosen.clone());
         }
         let config = &self.rook.config.agent;
         let spec = config.compaction_model.trim();
-        if (spec.is_empty() || spec == config.model)
-            && config.fallbacks.compaction.is_none()
-            && config.fallbacks.main.is_none()
-        {
+        let active = self.provider.configured_source().unwrap_or(&config.model);
+        if config.fallbacks.reuse_primary(spec, active, config.fallbacks.compaction.as_deref()) {
             return Ok(self.provider.clone());
         }
-        let spec =
-            if spec.is_empty() { self.provider.configured_source().unwrap_or(&config.model) } else { spec };
+        let spec = if spec.is_empty() { active } else { spec };
         match crate::models::compaction_provider_for(&self.rook.config, &self.vault, spec) {
             Ok(provider) => Ok(std::sync::Arc::from(provider)),
-            Err(e) if config.fallbacks.compaction.is_some() || config.fallbacks.main.is_some() => {
+            Err(e)
+                if config.fallbacks.explicit_only
+                    || config.fallbacks.compaction.is_some()
+                    || config.fallbacks.main.is_some() =>
+            {
                 Err(CoreError::Other(format!("explicit compaction route unavailable: {e}")))
             }
             Err(e) => {
@@ -793,6 +831,41 @@ struct Compacted {
     file_activity: crate::compaction_files::Files,
 }
 
+/// Limit ordinary history to its share plus the current task, up to the
+/// usual third. A contiguous suffix containing code
+/// or tool evidence can borrow extra space after charging the fixed prompt.
+/// Leave at least a quarter of that discretionary space for the new summary
+/// and continuity records before expanding. Never skip an intervening turn.
+fn automatic_tail(
+    after_schemas: usize,
+    fixed: usize,
+    dialogue: usize,
+    results: usize,
+    newest_first: impl Iterator<Item = (usize, bool)>,
+) -> usize {
+    let ordinary = dialogue.min(after_schemas / 3);
+    let available = after_schemas.saturating_sub(fixed);
+    let ceiling = available.saturating_sub(available.div_ceil(4));
+    if ceiling <= ordinary {
+        return ordinary;
+    }
+    let mut total = 0usize;
+    let mut evidence = 0usize;
+    for (tokens, result) in newest_first {
+        total = total.saturating_add(tokens);
+        if total > ceiling {
+            break;
+        }
+        if result {
+            evidence += tokens;
+        }
+        if total - evidence > ordinary {
+            break;
+        }
+    }
+    ordinary.saturating_add(evidence.min(results)).min(ceiling)
+}
+
 fn last_answered_input(rook: &crate::Rook, events: &[Event]) -> Option<u64> {
     use crate::model_route::{AUX_LABEL, Auxiliary, LABEL, MAX_BYTES, Purpose, Receipt};
 
@@ -896,6 +969,21 @@ mod summary_budget_tests {
         }
         let rendered = super::render_span(&[entry(0, "user", "\u{1}".repeat(30000))], 512);
         assert!(crate::context::estimate_tokens(&rendered) <= 512);
+    }
+
+    #[test]
+    fn only_recent_evidence_expands_the_default_history_budget() {
+        let fit = |fixed, rows: &[(usize, bool)]| {
+            super::automatic_tail(18000, fixed, 6000, 12000, rows.iter().copied())
+        };
+        assert_eq!(super::automatic_tail(18000, 2000, 4000, 3000, [(3000, true)].into_iter()), 7000);
+        assert_eq!(super::automatic_tail(18000, 2000, 4000, 3000, [(5000, false)].into_iter()), 4000);
+        assert_eq!(fit(2000, &[(7000, false)]), 6000);
+        assert_eq!(fit(2000, &[(1000, false), (8000, true)]), 12000);
+        assert_eq!(fit(2000, &[(5000, false), (8000, true)]), 6000);
+        assert_eq!(fit(2000, &[(7000, false), (1000, true)]), 6000);
+        assert_eq!(fit(12000, &[(8000, true)]), 6000);
+        assert_eq!(fit(2000, &[(1000, true), (usize::MAX, true)]), 7000);
     }
 
     #[test]

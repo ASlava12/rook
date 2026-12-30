@@ -10,6 +10,18 @@ pub(super) fn collect(
 ) -> Vec<Edge> {
     let ext = file.path.extension().and_then(|part| part.to_str()).unwrap_or_default();
     let mut links = Vec::new();
+    for (path, line) in std::mem::take(&mut file.includes) {
+        if links.len() < limit.min(192)
+            && let Some(&target) = files.get(&path)
+            && target != node
+            && !links.iter().any(|e: &Edge| e.to == target)
+        {
+            links.push(Edge { from: node, to: target, kind: "include", line });
+        }
+    }
+    if matches!(ext, "c" | "h") {
+        return links;
+    }
     for chunk in &file.chunks {
         for (offset, raw) in chunk.text.lines().enumerate() {
             let line = raw.trim();
@@ -197,4 +209,66 @@ fn normalized(path: PathBuf) -> Option<PathBuf> {
 
 fn identifier(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c == '_' || c.is_alphanumeric())
+}
+
+// Parse the bounded original before passage splitting can truncate lines.
+// Walk iteratively and discard the syntax tree before indexing the next file.
+pub(super) fn c_items(file: &mut File, text: &str) {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&tree_sitter_c::LANGUAGE.into()).is_err() {
+        return;
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return;
+    };
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "preproc_include"
+            && file.includes.len() < 192
+            && let Some(path) = node.child_by_field_name("path")
+            && path.kind() == "string_literal"
+            && let Some(name) = text[path.byte_range()].strip_prefix('"').and_then(|p| p.strip_suffix('"'))
+            && name.len() <= 512
+            && let Some(local) = normalized(file.path.parent().unwrap_or(Path::new("")).join(name))
+        {
+            file.includes.push((local, node.start_position().row + 1));
+        }
+        if file.symbols.len() < 96
+            && matches!(
+                node.kind(),
+                "function_definition"
+                    | "declaration"
+                    | "type_definition"
+                    | "preproc_def"
+                    | "preproc_function_def"
+                    | "struct_specifier"
+                    | "union_specifier"
+                    | "enum_specifier"
+            )
+        {
+            let mut name =
+                node.child_by_field_name("declarator").or_else(|| node.child_by_field_name("name"));
+            while let Some(part) = name {
+                if matches!(part.kind(), "identifier" | "type_identifier") {
+                    let value = &text[part.byte_range()];
+                    if value.len() <= 96 && identifier(value) {
+                        file.symbols.push(Symbol { name: value.into(), line: part.start_position().row + 1 });
+                    }
+                    break;
+                }
+                name = part.child_by_field_name("declarator");
+            }
+        }
+        if !matches!(node.kind(), "compound_statement" | "parameter_list" | "field_declaration_list")
+            && cursor.goto_first_child()
+        {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
 }

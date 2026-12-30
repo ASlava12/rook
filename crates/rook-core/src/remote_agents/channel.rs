@@ -3,10 +3,17 @@
 pub mod enrollment;
 mod registered;
 pub mod request;
+mod revocations;
 use registered::Engine;
-use request::{Accepted, Query, Submission, TaskAction, TaskView};
+use request::{Accepted, Lookup, LookupReply, Query, Submission, TaskAction, TaskView, WireQuery};
 #[cfg(windows)]
 const DISCOVERY_READER: u8 = 5;
+const SESSIONS: u8 = 6;
+pub type SessionResponse =
+    std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<serde_json::Value>> + Send>>;
+pub trait SessionAccess: Send + Sync {
+    fn request(&self, grant: ChatGrant, workspace: std::path::PathBuf, body: Vec<u8>) -> SessionResponse;
+}
 const QUERY: u8 = 4;
 const MAX_QUERY: usize = 512;
 const MAX_VIEW: usize = 32768;
@@ -30,9 +37,12 @@ async fn write_frame<S: AsyncWrite + Unpin>(io: &mut S, bytes: &[u8]) -> io::Res
     io.write_all(bytes).await?;
     io.flush().await
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod local;
-use super::{devices::Registry, pairing::Pin};
+use super::{
+    devices::{ChatGrant, Registry, audit::Action as AuditAction},
+    pairing::Pin,
+};
 use rustls::pki_types::{PrivateKeyDer, ServerName};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -262,6 +272,43 @@ impl Identity {
                 .await??;
                 continue;
             }
+            if command == SESSIONS {
+                let Some(Engine::Daemon(core, drain, access)) = &engine else { return Err(denied()) };
+                let frame = timeout(LIMIT, read_frame(&mut stream, 8192)).await??;
+                let route = authorize().await?;
+                let _permit = drain.request().map_err(|_| denied())?;
+                let (workspace, limit) = {
+                    let guard = core.read().await;
+                    let mut registration = [0u8; 16];
+                    hex::decode_to_slice(id, &mut registration).map_err(|_| denied())?;
+                    registry.validate_registration(&registration, &route, &guard.config)?;
+                    let rule = guard.config.inbound.routes.get(&route).ok_or_else(denied)?;
+                    if frame.len() > guard.config.remote_agents.request_bytes {
+                        return Err(denied());
+                    }
+                    (
+                        std::fs::canonicalize(&rule.workspace)?,
+                        MAX_VIEW.min(guard.config.remote_agents.response_bytes),
+                    )
+                };
+                let response = if let Some(handler) = access {
+                    timeout(
+                        LIMIT,
+                        handler.request(
+                            ChatGrant { registry: registry.clone(), registration: id.to_owned(), route },
+                            workspace,
+                            frame,
+                        ),
+                    )
+                    .await??
+                } else {
+                    serde_json::json!({"enabled":false})
+                };
+                let bytes = crate::persistence::encode_with_limit(&response, limit).map_err(|_| denied())?;
+                authorize().await?;
+                timeout(LIMIT, write_frame(&mut stream, &bytes)).await??;
+                continue;
+            }
             if matches!(command, SUBMIT | QUERY) {
                 let engine = engine.as_ref().ok_or_else(denied)?.clone();
                 let (limit, max_reply) = engine
@@ -277,6 +324,7 @@ impl Identity {
                 let frame = timeout(LIMIT, read_frame(&mut stream, limit)).await??;
                 let route = authorize().await?;
                 let registration = id.to_owned();
+                let audit = registry.clone();
                 let (bytes, next_snapshot) = timeout(
                     LIMIT,
                     tokio::task::spawn_blocking(move || {
@@ -291,12 +339,36 @@ impl Identity {
                             let limit = max_reply.min(engine.config.remote_agents.response_bytes);
                             if command == SUBMIT {
                                 let request: Submission = serde_json::from_slice(&frame)?;
-                                let ack = engine.receive_controller(&route, &registration, &request)?;
+                                let result = engine.receive_controller(&route, &registration, &request);
+                                audit.record(&registration, AuditAction::TaskSubmit, result.is_ok());
+                                let ack = result?;
                                 Ok((crate::persistence::encode_with_limit(&ack, limit)?, None))
                             } else {
-                                let query: Query = serde_json::from_slice(&frame)?;
-                                let view =
-                                    engine.controller_task(&route, &registration, query, &mut snapshot)?;
+                                let query = match serde_json::from_slice::<WireQuery>(&frame)? {
+                                    WireQuery::Task(query) => query,
+                                    WireQuery::Lookup(key) => {
+                                        let reply =
+                                            engine.lookup_controller_receipt(&route, &registration, key)?;
+                                        return Ok((
+                                            crate::persistence::encode_with_limit(
+                                                &reply,
+                                                limit.min(MAX_ACK),
+                                            )?,
+                                            snapshot,
+                                        ));
+                                    }
+                                };
+                                let action = match &query.action {
+                                    TaskAction::Cancel => Some(AuditAction::TaskCancel),
+                                    TaskAction::Result { offset: 0, .. } => Some(AuditAction::TaskResult),
+                                    _ => None,
+                                };
+                                let result =
+                                    engine.controller_task(&route, &registration, query, &mut snapshot);
+                                if let Some(action) = action {
+                                    audit.record(&registration, action, result.is_ok());
+                                }
+                                let view = result?;
                                 Ok((crate::persistence::encode_with_limit(&view, limit)?, snapshot))
                             }
                         })
@@ -306,6 +378,10 @@ impl Identity {
                 .map_err(io::Error::other)?
                 .map_err(|_| denied())?;
                 authorize().await?;
+                // Task access can change while a result page is being assembled.
+                if !registry.tasks_enabled(id)? {
+                    return Err(denied());
+                }
                 snapshot = next_snapshot;
                 timeout(LIMIT, write_frame(&mut stream, &bytes)).await??;
                 continue;
@@ -364,6 +440,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Controller<S> {
                 return Err(denied());
             }
             Ok(reply)
+        })
+        .await
+    }
+
+    /// One bounded controller chat operation. The server independently checks
+    /// the authenticated registration on every command.
+    pub async fn chat(&mut self, request: &serde_json::Value) -> io::Result<serde_json::Value> {
+        let bytes = serde_json::to_vec(request)?;
+        if bytes.len() > 8192 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "chat request too large"));
+        }
+        self.exchange(SESSIONS, &bytes, MAX_VIEW, |frame| Ok(serde_json::from_slice(frame)?)).await
+    }
+
+    /// Look up the retained receipt without submitting or restarting the task.
+    /// A missing record cannot prove the original request never ran.
+    pub async fn lookup_receipt(&mut self, request: &Submission) -> io::Result<Option<String>> {
+        let key = Lookup { request_id: request.request_id.clone(), expires_at: request.expires_at };
+        let frame = serde_json::to_vec(&key)?;
+        if frame.len() > MAX_QUERY {
+            return Err(denied());
+        }
+        self.exchange(QUERY, &frame, MAX_ACK, |bytes| {
+            let reply: LookupReply = serde_json::from_slice(bytes)?;
+            if reply.request_id != key.request_id
+                || reply.expires_at != key.expires_at
+                || reply.receipt.as_ref().is_some_and(|id| rook_store::parse_session_id(id).is_none())
+            {
+                return Err(denied());
+            }
+            Ok(reply.receipt)
         })
         .await
     }

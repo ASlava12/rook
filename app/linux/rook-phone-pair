@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Pair the Android app locally with an active Linux phone service."""
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+import qrcode
+
+
+def controller(unit="rook-phone.service"):
+    pid = int(subprocess.check_output(
+        ["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"], text=True))
+    if pid <= 0:
+        raise SystemExit("Start the phone service first")
+    parent = Path("/proc") / str(pid)
+    binary = (parent / "exe").resolve(strict=True)
+    if binary.name != "rook-bridge" or parent.stat().st_uid != os.getuid():
+        raise SystemExit("Unexpected service process")
+    for child in (parent / f"task/{pid}/children").read_text().split():
+        proc = Path("/proc") / child
+        if (proc / "exe").resolve() != binary.with_name("rookd"):
+            continue
+        args = (proc / "cmdline").read_bytes().decode().split("\0")
+        addr = args[args.index("--controller-bind") + 1]
+        host, port = addr.split(":")
+        ip = ipaddress.IPv4Address(host)
+        if ip.is_unspecified or ip.is_multicast:
+            raise SystemExit("Use a reachable LAN IPv4 for initial pairing")
+        peer = next((a.split("=", 1)[1] for a in args if a.startswith("--controller-peer=")), None)
+        with socket.create_connection((host, int(port)), 3):
+            pass
+        return binary.with_name("rook_link"), host, int(port), peer
+    raise SystemExit("Controller unavailable")
+
+
+def render(host, port, peer, invite):
+    data = dict(v=2 if peer and "@" in peer else 1, name=socket.gethostname(),
+                host=host, port=port, pairPort=9031, invite=invite)
+    if peer:
+        data["peer"] = peer
+    qr = qrcode.QRCode(border=4)
+    qr.add_data(json.dumps(data, separators=(",", ":")))
+    qr.make()
+    size = shutil.get_terminal_size()
+    width = qr.modules_count + 8
+    if size.columns <= width or size.lines < (width + 1) // 2 + 3:
+        raise SystemExit("Enlarge the terminal for the QR code")
+    qr.print_ascii(tty=True)
+
+
+def pair():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("route")
+    parser.add_argument("--tasks", action="store_true", help="Allow this phone to manage its route tasks")
+    args = parser.parse_args()
+    if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+        raise SystemExit("Pairing requires an interactive terminal")
+    binary, host, port, peer = controller()
+    if ipaddress.IPv4Address(host).is_loopback:
+        raise SystemExit("Use a reachable LAN IPv4 for initial pairing")
+    proc = subprocess.Popen([binary, "pair", host + ":9031", args.route],
+                            text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def read():
+        line = proc.stdout.readline()
+        if not line:
+            raise SystemExit("Phone pairing interrupted")
+        return json.loads(line)
+
+    try:
+        invite = read()["invite"]
+        print("\033[?1049h\033[H\033[2J", end="", flush=True)
+        try:
+            print("Scan with Rook on Android. Ctrl+C cancels.")
+            render(host, port, peer, invite)
+            sys.stdout.flush()
+            fingerprint = read()["fingerprint"]
+        finally:
+            print("\033[?1049l", end="", flush=True)
+        if not re.fullmatch("[a-f0-9]{64}", fingerprint):
+            raise SystemExit("Invalid fingerprint")
+        mode = "on" if args.tasks else "off"
+        print(f"Route {args.route!r}, tasks {mode}, chat access off.")
+        suffix = input("Enter the last 8 hex digits shown on your phone: ").strip().lower()
+        if suffix != fingerprint[-8:]:
+            raise SystemExit("Fingerprint mismatch. Pairing cancelled.")
+        proc.stdin.write(f"{suffix} {mode}\n")
+        proc.stdin.flush()
+        result = read()
+        print("Registration", result["registered"], "confirmed", result["confirmed"])
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait()
+
+
+if __name__ == "__main__":
+    pair()

@@ -95,9 +95,49 @@ fn load(rook: &Rook) -> Result<Vec<Task>> {
     rook.store.kv_get(KEY)?.map(|b| serde_json::from_slice(&b).map_err(Into::into)).unwrap_or(Ok(vec![]))
 }
 fn save(rook: &Rook, tasks: &[Task]) -> Result<()> {
-    crate::persistence::save_json(&rook.store, KEY, &tasks)
+    // Retire report copies atomically with history eviction or schedule deletion.
+    let retained = tasks
+        .iter()
+        .flat_map(|t| &t.history)
+        .map(|l| l.session.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let removed = load(rook)?
+        .into_iter()
+        .flat_map(|t| t.history)
+        .filter(|l| !retained.contains(l.session.as_str()))
+        .filter_map(|l| rook_store::parse_session_id(&l.session))
+        .map(report_key)
+        .collect::<Vec<_>>();
+    let bytes = crate::persistence::encode(&tasks)?;
+    rook.store.kv_update(&[(KEY, &bytes)], &removed.iter().map(String::as_str).collect::<Vec<_>>())?;
+    rook.store.flush()?;
+    Ok(())
 }
+fn report_path(spec: &Spec) -> Result<Option<String>> {
+    match spec.local_report {
+        None => Ok(None),
+        Some(rook_proto::schedule::LocalReport::Errors24h) => spec
+            .goal
+            .strip_prefix("/errors_24h ")
+            .and_then(|arg| serde_json::from_str::<String>(arg).ok())
+            .filter(|path| spec.stance == "readonly" && !path.trim().is_empty() && !path.contains('\0'))
+            .map(Some)
+            .ok_or_else(|| bad("errors24h requires readonly and /errors_24h followed by one JSON path")),
+    }
+}
+
+pub(crate) fn scheduled_log(rook: &Rook, session: u128, generation: &str) -> Result<Option<String>> {
+    let id = rook_store::format_session_id(session);
+    for task in load(rook)? {
+        if task.history.iter().any(|entry| entry.session == id && owns(entry, generation)) {
+            return report_path(&task.spec);
+        }
+    }
+    Err(bad("scheduled session no longer belongs to this launch"))
+}
+
 fn validate(rook: &Rook, spec: &Spec, at: u64) -> Result<Option<u64>> {
+    report_path(spec)?;
     if spec.goal.trim().is_empty() || spec.goal.len() > rook.config.work.max_goal_bytes {
         return Err(bad("goal is empty or too long"));
     }
@@ -157,10 +197,32 @@ pub fn create(rook: &Rook, request: Create, at: u64) -> Result<Task> {
     save(rook, &tasks)?;
     Ok(task)
 }
+fn owns(launch: &Launch, generation: &str) -> bool {
+    match &launch.generation {
+        Some(expected) => expected == generation,
+        // A retired legacy launch has no way to prove ownership of a newer run.
+        None => !matches!(launch.status.as_str(), "Completed" | "Cancelled" | "Blocked"),
+    }
+}
+
+fn lookup(rook: &Rook, launch: &Launch) -> Result<Option<managed::Saved>> {
+    let Some(bytes) = rook.store.kv_get(&format!("work/managed/{}", launch.session))? else {
+        return Ok(None);
+    };
+    let saved: managed::Saved = serde_json::from_slice(&bytes)?;
+    Ok(owns(launch, &saved.run.generation).then_some(saved))
+}
+
+fn retire(rook: &Rook, launch: &Launch) -> Result<()> {
+    if let Some(saved) = lookup(rook, launch)? {
+        managed::forget_matching(rook, &launch.session, Some(&saved.run.generation))?;
+    }
+    Ok(())
+}
+
 fn refresh(rook: &Rook, task: &mut Task) -> Result<()> {
     for launch in &mut task.history {
-        if let Some(bytes) = rook.store.kv_get(&format!("work/managed/{}", launch.session))? {
-            let saved: managed::Saved = serde_json::from_slice(&bytes)?;
+        if let Some(saved) = lookup(rook, launch)? {
             launch.status = format!("{:?}", saved.run.status);
             launch.reason = saved.run.reason;
         }
@@ -174,14 +236,30 @@ pub fn list(rook: &Rook) -> Result<Vec<Task>> {
     }
     Ok(tasks)
 }
+/// Resolve the original calendar grant even if a paused conversation's
+/// preferences were edited in another window.
+pub fn active_stance(rook: &Rook, session: u128) -> Result<Option<rook_tools::policy::Stance>> {
+    let Some(run) = managed::for_session(rook, session)? else { return Ok(None) };
+    if run.status.terminal() {
+        return Ok(None);
+    }
+    let id = rook_store::format_session_id(session);
+    for task in load(rook)? {
+        if task.history.iter().any(|entry| entry.session == id && owns(entry, &run.generation)) {
+            return rook_tools::policy::Stance::parse(&task.spec.stance)
+                .map(Some)
+                .ok_or_else(|| bad("invalid scheduled permissions"));
+        }
+    }
+    Ok(None)
+}
 fn busy(rook: &Rook, task: &Task) -> Result<bool> {
     if task.pending.is_some() {
         return Ok(true);
     }
     if let Some(last) = task.history.last()
-        && let Some(bytes) = rook.store.kv_get(&format!("work/managed/{}", last.session))?
+        && let Some(saved) = lookup(rook, last)?
     {
-        let saved: managed::Saved = serde_json::from_slice(&bytes)?;
         return Ok(!saved.run.status.terminal() || saved.active.is_some());
     }
     Ok(false)
@@ -189,16 +267,19 @@ fn busy(rook: &Rook, task: &Task) -> Result<bool> {
 fn reserve(task: &mut Task, at: u64) {
     let session = rook_store::format_session_id(rook_store::new_session_id());
     task.pending = Some(session.clone());
-    task.history.push(Launch { session, at, status: "Queued".into(), reason: "Waiting to start".into() });
+    task.history.push(Launch {
+        generation: Some(rook_store::format_session_id(rook_store::new_session_id())),
+        session,
+        at,
+        status: "Queued".into(),
+        reason: "Waiting to start".into(),
+    });
     task.note = "Session queued".into();
 }
 /// History remains bounded, while session transcripts follow normal retention.
 fn trim(rook: &Rook, task: &mut Task) -> Result<()> {
     while task.history.len() >= HISTORY {
-        let oldest = &task.history[0].session;
-        if rook.store.kv_get(&format!("work/managed/{oldest}"))?.is_some() {
-            managed::forget(rook, oldest)?;
-        }
+        retire(rook, &task.history[0])?;
         task.history.remove(0);
     }
     Ok(())
@@ -220,19 +301,30 @@ pub fn control(rook: &Rook, id: &str, action: Action, at: u64) -> Result<Task> {
             task.enabled = false;
             task.note = "Disabled; existing session continues".into();
         }
-        Action::CancelRun => {
+        Action::CancelRun | Action::CancelSession(_) => {
+            if let Action::CancelSession(expected) = &action
+                && task.history.last().is_none_or(|entry| &entry.session != expected)
+            {
+                return Err(bad("the latest scheduled session changed; refresh before cancelling"));
+            }
             if task.pending.is_none()
                 && task.history.last().is_some_and(|r| matches!(r.status.as_str(), "Completed" | "Cancelled"))
             {
                 return Err(bad("latest session has already ended"));
             }
-            let session = task
-                .pending
-                .clone()
-                .or_else(|| task.history.last().map(|r| r.session.clone()))
-                .ok_or_else(|| bad("no run to cancel"))?;
-            if rook.store.kv_get(&format!("work/managed/{session}"))?.is_some() {
-                managed::control(rook, &session, rook_proto::work::Action::Cancel)?;
+            let latest = task.history.last().ok_or_else(|| bad("no run to cancel"))?;
+            if let Some(saved) = lookup(rook, latest)? {
+                managed::control_identified(
+                    rook,
+                    &latest.session,
+                    rook_proto::work::IdentifiedControl {
+                        id: rook_store::format_session_id(rook_store::new_session_id()),
+                        generation: saved.run.generation,
+                        action: rook_proto::work::Action::Cancel,
+                    },
+                )?;
+            } else if task.pending.is_none() {
+                return Err(bad("scheduled run is no longer active"));
             } else if let Some(last) = task.history.last_mut() {
                 last.status = "Cancelled".into();
                 last.reason = "Cancelled before execution".into();
@@ -260,13 +352,106 @@ pub fn delete(rook: &Rook, id: &str) -> Result<()> {
         return Err(bad("disable this schedule and finish or cancel its session before deleting"));
     }
     for launch in &task.history {
-        if rook.store.kv_get(&format!("work/managed/{}", launch.session))?.is_some() {
-            managed::forget(rook, &launch.session)?;
-        }
+        retire(rook, launch)?;
     }
     tasks.retain(|t| t.id != id);
     save(rook, &tasks)
 }
+// A later chat turn may replace completed_turn. Keep the original result
+// under a session-suffixed key so session deletion also removes the snapshot.
+fn report_key(sid: u128) -> String {
+    format!("schedule/report-v1/{sid:032x}")
+}
+
+fn capture(rook: &Rook, task: &str, session: &str, reply: &str) -> Result<()> {
+    let sid = rook_store::parse_session_id(session).ok_or_else(|| bad("invalid launch"))?;
+    let key = report_key(sid);
+    let bytes = serde_json::to_vec(&(task, reply))?;
+    match rook.store.kv_update_checked(&key, None, &[(&key, &bytes)], Some(sid)) {
+        Ok(_) | Err(rook_store::StoreError::MissingSession(_)) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub struct Report {
+    pub task: String,
+    pub session: String,
+    pub title: String,
+    pub at: u64,
+    pub reply: String,
+}
+
+/// Only frozen history entries with a matching, retained session are visible.
+/// The cursor is exclusive and independent of later chat activity.
+pub fn reports(
+    rook: &Rook,
+    project: impl Fn(&str) -> bool,
+    before: Option<u128>,
+    only: Option<u128>,
+) -> Result<Vec<Report>> {
+    let mut rows = Vec::new();
+    visit_reports(rook, project, before, only, |row| {
+        rows.push(row);
+        rows.len() < 9
+    })?;
+    Ok(rows)
+}
+
+/// Opaque membership only. A late completion of an older run must still be
+/// detectable even when a newer run in a different schedule finished first.
+pub fn report_markers(rook: &Rook, project: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+    let mut markers = Vec::new();
+    visit_reports(rook, project, None, None, |row| {
+        markers.push(rook_store::ObjectId::of(row.session.as_bytes()).to_hex()[..24].to_owned());
+        true
+    })?;
+    Ok(markers)
+}
+
+fn visit_reports(
+    rook: &Rook,
+    project: impl Fn(&str) -> bool,
+    before: Option<u128>,
+    only: Option<u128>,
+    mut visit: impl FnMut(Report) -> bool,
+) -> Result<()> {
+    let mut candidates = Vec::new();
+    for task in load(rook)? {
+        if !project(&task.spec.workspace) {
+            continue;
+        }
+        for launch in task.history {
+            if launch.status != "Completed" {
+                continue;
+            }
+            let Some(sid) = rook_store::parse_session_id(&launch.session) else { continue };
+            if before.is_none_or(|b| sid < b) && only.is_none_or(|id| sid == id) {
+                candidates.push((sid, task.id.clone(), launch));
+            }
+        }
+    }
+    candidates.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+
+    for (sid, task, launch) in candidates {
+        let Some(meta) = rook.store.get_session_limited(sid, 256 * 1024)? else { continue };
+        if meta.parent.is_some()
+            || !project(&meta.workspace)
+            || !meta.tags.contains(&format!("schedule:{task}"))
+        {
+            continue;
+        }
+        let Some(bytes) = rook.store.kv_get_limited(&report_key(sid), 128 * 1024)? else { continue };
+        let (source, reply): (String, String) = serde_json::from_slice(&bytes)?;
+        if task != source {
+            continue;
+        }
+        if !visit(Report { task, session: launch.session, title: meta.title, at: launch.at, reply }) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// On restart skip recurring occurrences missed by more than one minute. A
 /// one-time job is performed once when the daemon returns. Never drain a backlog.
 pub fn due(rook: &Rook, at: u64) -> Result<Vec<Task>> {
@@ -281,20 +466,23 @@ pub fn due(rook: &Rook, at: u64) -> Result<Vec<Task>> {
             if task.pending.as_deref() == Some(&launch.session) {
                 continue;
             }
-            if let Some(bytes) = rook.store.kv_get(&format!("work/managed/{}", launch.session))? {
-                let saved: managed::Saved = serde_json::from_slice(&bytes)?;
+            if let Some(saved) = lookup(rook, launch)? {
+                launch.generation = Some(saved.run.generation.clone());
                 if saved.run.status.terminal() && saved.active.is_none() {
+                    if saved.run.status == rook_proto::work::Status::Completed {
+                        capture(rook, &task.id, &launch.session, &saved.run.reply)?;
+                    }
                     launch.status = format!("{:?}", saved.run.status);
+                    retired.push(saved.run.identity());
                     launch.reason = saved.run.reason;
-                    retired.push(launch.session.clone());
                 }
             }
         }
     }
     if !retired.is_empty() {
         save(rook, &tasks)?;
-        for id in retired {
-            managed::forget(rook, &id)?;
+        for run in retired {
+            managed::forget_matching(rook, &run.id, Some(&run.generation))?;
         }
     }
     for task in &mut tasks {
@@ -332,7 +520,16 @@ pub fn launch(rook: &Rook, id: &str) -> Result<()> {
     };
     let attempt = (|| -> Result<()> {
         let sid = rook_store::parse_session_id(&session).ok_or_else(|| bad("invalid reserved session"))?;
-        if managed::for_session(rook, sid)?.is_some() {
+        let reservation = task
+            .history
+            .last_mut()
+            .filter(|l| l.session == session)
+            .ok_or_else(|| bad("missing schedule reservation"))?;
+        if let Some(run) = managed::for_session(rook, sid)? {
+            if !owns(reservation, &run.generation) {
+                return Err(bad("reserved session has a different goal"));
+            }
+            reservation.generation = Some(run.generation);
             return Ok(());
         }
         // Reserved id survives a crash between these two durable writes.
@@ -348,7 +545,7 @@ pub fn launch(rook: &Rook, id: &str) -> Result<()> {
             rook.store.create_session(&meta)?;
             rook.store.flush()?;
         }
-        managed::start(
+        let run = managed::start_scheduled(
             rook,
             Start {
                 goal: task.spec.goal.clone(),
@@ -365,7 +562,9 @@ pub fn launch(rook: &Rook, id: &str) -> Result<()> {
                 max_tokens: Some(task.spec.max_tokens),
                 max_iterations: Some(task.spec.max_iterations),
             },
+            reservation.generation.as_deref(),
         )?;
+        reservation.generation = Some(run.generation);
         Ok(())
     })();
     match attempt {

@@ -25,6 +25,20 @@ pub fn git_path(path: &Path) -> io::Result<String> {
     }
 }
 
+/// Reject foreign-owned or shared local credentials before reading them.
+#[cfg(target_os = "linux")]
+pub fn require_private(meta: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected private owner-only permissions",
+        ));
+    }
+    Ok(())
+}
+
 /// A retained restore boundary. Every traversed directory is opened without
 /// following links; publishing never replaces a concurrently created entry.
 pub struct RecoveryFiles(Dir);
@@ -198,6 +212,15 @@ impl RecoveryFiles {
         result
     }
 
+    /// Stage mutable private data under an existing caller-held writer lock.
+    /// Use a rename even on first publication. Hard-link publication can leave
+    /// the first replacement blocked by a Windows sharing violation.
+    pub fn stage_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        relative(path)?;
+        let (parent, name) = self.parent(path, false)?;
+        write_entry(parent, name, bytes, true)
+    }
+
     pub fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<bool> {
         self.publish(path, |file| {
             file.write_all(bytes)?;
@@ -366,6 +389,10 @@ fn write_with(root: &Path, path: &Path, bytes: &[u8], private: bool) -> io::Resu
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let parent = create_parent(&dir, parent)?;
     let name = path.file_name().ok_or_else(|| io::Error::other("file name is missing"))?;
+    write_entry(parent, name, bytes, private)
+}
+
+fn write_entry(parent: Dir, name: &std::ffi::OsStr, bytes: &[u8], private: bool) -> io::Result<()> {
     let permissions = match parent.symlink_metadata(name) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to replace a symlink"));

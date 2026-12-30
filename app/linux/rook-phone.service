@@ -1,0 +1,23 @@
+[Unit]
+Description=Rook phone controller and local daemon
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+Type=exec
+WorkingDirectory=%h/rook-workspace
+StateDirectory=rook-phone-network
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+KillMode=control-group
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+Environment=ROOK_PHONE_ADDRESS=127.0.0.1
+Environment=ROOK_PHONE_NETWORK=
+EnvironmentFile=-%h/.config/rook/phone.env
+ExecStart=%h/.local/bin/rook-bridge ${ROOK_PHONE_ADDRESS} --logon $ROOK_PHONE_NETWORK
+
+[Install]
+WantedBy=default.target

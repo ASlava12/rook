@@ -90,6 +90,77 @@ pub(crate) fn replay_skill(
     data("skill", "legacy session history; provenance unavailable", recorded)
 }
 
+/// Some chat templates repeat the entire observation as the final answer.
+/// A single observation or a generated transcript starting with a numbered
+/// tool status. Never interpret tool calls copied out of this transcript.
+pub(crate) fn tool_result_echo(reply: &str) -> bool {
+    let mut body = reply.trim();
+    if let Some(inner) = body.strip_prefix("```").and_then(|v| v.strip_suffix("```")) {
+        body = inner.trim().strip_prefix("json").unwrap_or(inner.trim()).trim();
+    }
+    if let Some(inner) = body.strip_prefix("<tool_status>")
+        && let Some((head, tail)) = inner.split_once("</tool_status>")
+        && let Ok(status) = serde_json::from_str::<serde_json::Value>(head)
+        && status["result_id"].is_u64()
+        && status["rook_source"]["authority"] == "data"
+        && status["rook_source"]["kind"] == "tool_status"
+        && status["rook_source"]["origin"] == "workspace sketch"
+        && status["rook_source"]["content"].is_string()
+    {
+        // Qwen can alternate plans with fabricated tool output and close
+        // tool_response using the wrong tag, even at the generation limit.
+        return tail.trim().is_empty() || tail.contains("<tool_response>");
+    }
+    if let Some(inner) = body.strip_prefix("<tool_response>") {
+        body = inner.trim().strip_suffix("</tool_response>").unwrap_or(inner.trim()).trim();
+    }
+    if !body.starts_with('{') || !body.contains("\"rook_source\"") {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(record)) = serde_json::from_str(body) else {
+        return false;
+    };
+    let Some(source) = record.get("rook_source") else { return false };
+    record.keys().all(|key| matches!(key.as_str(), "rook_source" | "result_id"))
+        && source["authority"] == "data"
+        && source["content"].is_string()
+        && ((source["kind"] == "tool_result" && source["origin"].is_string())
+            // Qwen can reserialize an observation without its type and origin.
+            || (record.get("result_id").is_some_and(serde_json::Value::is_u64)
+                && source.get("kind").is_none_or(|kind| kind == "tool_result")))
+}
+
+#[test]
+fn detects_tool_result_echo_without_matching_reports_or_user_data() {
+    let status = r#"<tool_status>
+{"result_id":10,"rook_source":{"authority":"data","content":"Available tools: read_file","kind":"tool_status","origin":"workspace sketch"}}
+</tool_status>"#;
+    assert!(tool_result_echo(status));
+    assert!(tool_result_echo(&format!("{status}\nI will read it.\n<tool_response>\n{{")));
+    assert!(!tool_result_echo(&format!("Example:\n{status}")));
+    assert!(!tool_result_echo(&status.replace("workspace sketch", "user")));
+    assert!(!tool_result_echo(&format!("{status}\nThe report follows.")));
+    let raw = tool_result("read_file", "log payload");
+    let wrapped = format!("<tool_response>\n{raw}\n</tool_response>");
+    assert!(tool_result_echo(&raw));
+    assert!(tool_result_echo(&wrapped));
+    assert!(tool_result_echo(&format!("```json\n{wrapped}\n```")));
+    let mut numbered: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    numbered["result_id"] = 9.into();
+    assert!(tool_result_echo(&numbered.to_string()));
+    let short = r#"{"result_id":9,"rook_source":{"authority":"data","content":"E42"}}"#;
+    assert!(tool_result_echo(short));
+    assert!(!tool_result_echo(r#"{"rook_source":{"authority":"data","content":"E42"}}"#));
+    assert!(!tool_result_echo(
+        r#"{"result_id":9,"rook_source":{"kind":"document","authority":"data","content":"E42"}}"#
+    ));
+    numbered["analysis"] = "findings".into();
+    assert!(!tool_result_echo(&numbered.to_string()));
+    assert!(!tool_result_echo(&format!("Example:\n{wrapped}")));
+    assert!(!tool_result_echo(&data("document", "read_file", "log payload")));
+    assert!(!tool_result_echo("<tool_response>unrelated</tool_response>"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

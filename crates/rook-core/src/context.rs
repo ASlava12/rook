@@ -99,6 +99,69 @@ impl SourceManifest {
     }
 }
 
+/// Soft targets for the remaining input. Unused memory goes back to the
+/// other two categories. A result can contain source code or other evidence.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ContextTargets {
+    pub memory: usize,
+    pub results: usize,
+    pub history: usize,
+}
+
+impl ContextTargets {
+    pub(crate) fn split(remaining: usize, memory_cap: usize) -> Self {
+        // 3:12:4. Divide before multiplying so an extreme model limit
+        // cannot wrap. Allocate rounding remainders to results.
+        let memory = (remaining / 19 * 3 + remaining % 19 * 3 / 19).min(memory_cap);
+        let history = (remaining - memory) / 4;
+        Self { memory, history, results: remaining - memory - history }
+    }
+}
+
+/// Disjoint estimates. The seven input fields add up to catalog.used_tokens.
+/// The output reserve guides planning and can differ from the final limit.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InputAllocation {
+    pub window: usize,
+    pub reserve_output: usize,
+    pub instructions: usize,
+    pub schemas: usize,
+    pub task: usize,
+    pub memory: usize,
+    pub results: usize,
+    pub history: usize,
+    pub overhead: usize,
+    pub targets: ContextTargets,
+}
+
+impl InputAllocation {
+    pub(crate) fn plan(&mut self, budget: &ContextBudget, memory_cap: usize) {
+        self.window = budget.window;
+        self.reserve_output = budget.reserve_output;
+        let remaining = budget
+            .usable()
+            .saturating_sub(self.instructions)
+            .saturating_sub(self.schemas)
+            .saturating_sub(self.task)
+            .saturating_sub(self.overhead);
+        self.targets = ContextTargets::split(remaining, memory_cap);
+    }
+}
+
+/// Estimates at the automatic recall decision, before optional facts.
+/// Prompt-encoded schemas are already charged to messages.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecallBudget {
+    pub window: usize,
+    pub reserve_output: usize,
+    pub threshold: usize,
+    pub messages: usize,
+    pub native_schemas: usize,
+    pub overhead: usize,
+    pub allowance: usize,
+    pub included: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequestCatalog {
     /// Configured provider ID; a routing provider may choose another endpoint.
@@ -110,6 +173,10 @@ pub struct RequestCatalog {
     pub used_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<RequestMessages>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_budget: Option<RecallBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation: Option<InputAllocation>,
     pub tool_count: usize,
     pub tools: Vec<RequestTool>,
     pub omitted_tools: usize,
@@ -202,6 +269,8 @@ impl RequestCatalog {
             detail: if lazy { "stub" } else { "full" }.into(),
             used_tokens,
             messages: None,
+            recall_budget: None,
+            allocation: None,
             tool_count: specs.len(),
             omitted_tools: specs.len().saturating_sub(tools.len()),
             tools,
@@ -219,8 +288,8 @@ pub struct ContextBudget {
     pub compact_at: f32,
     /// Held back so there is always room for the reply.
     pub reserve_output: usize,
-    /// Optional retained tail. Automatic compaction defaults to a third of
-    /// the threshold left after reserving room for native tool schemas.
+    /// Optional retained tail. Automatic compaction starts with one third
+    /// after native schemas and may expand for recent tool results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_recent_tokens: Option<usize>,
 }
@@ -261,6 +330,20 @@ impl ContextBudget {
 
     pub fn threshold(&self) -> usize {
         (self.usable() as f32 * self.compact_at) as usize
+    }
+
+    /// Optional facts may use spare input after paying for instructions,
+    /// selected schemas, the task, retained history, code and wire overhead.
+    /// Keep a token below the inclusive compaction trigger.
+    pub(crate) fn memory_allowance(&self, configured: usize, occupied: usize) -> usize {
+        let threshold = self.threshold();
+        configured.min(threshold / 7).min(threshold.saturating_sub(occupied).saturating_sub(1))
+    }
+
+    /// Keep a default navigation page near one percent of the threshold.
+    /// A caller may ask for a different page within the graph's hard cap.
+    pub(crate) fn graph_page_bytes(&self) -> usize {
+        (self.threshold() / 100).clamp(32, 1024) * 4
     }
 
     pub fn needs_compaction(&self, used: usize) -> bool {
@@ -430,6 +513,27 @@ pub(crate) fn shorten_result_with_hint(text: &str, budget_tokens: usize, hint: &
 #[cfg(test)]
 mod tests {
     use super::ContextBudget;
+
+    #[test]
+    fn context_targets_follow_active_window_and_return_unused_capacity() {
+        let mut budget = ContextBudget::new(32_000, 0.85);
+        budget.reserve_output = 6_000;
+        let mut input =
+            super::InputAllocation { instructions: 2_000, schemas: 2_000, task: 3_000, ..Default::default() };
+        input.plan(&budget, 4000);
+        let shares = |a: &super::InputAllocation| (a.targets.memory, a.targets.results, a.targets.history);
+        assert_eq!(shares(&input), (3_000, 12_000, 4_000));
+        input.plan(&budget, 0);
+        assert_eq!(shares(&input), (0, 14_250, 4_750));
+        input.schemas += 9500;
+        input.plan(&budget, 4000);
+        assert_eq!(shares(&input), (1500, 6000, 2000));
+        input.task = usize::MAX;
+        input.plan(&budget, 4000);
+        assert_eq!(shares(&input), (0, 0, 0));
+        let max = super::ContextTargets::split(usize::MAX, usize::MAX);
+        assert_eq!(max.history + max.memory + max.results, usize::MAX);
+    }
 
     #[test]
     fn request_catalog_bounds_names_and_never_copies_full_schema_text() {

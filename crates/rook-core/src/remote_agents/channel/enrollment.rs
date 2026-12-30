@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 const CERT_MAX: usize = 4096;
 const PAIR: &[u8] = b"rook-pair/1";
+const PAIR_ACK: &[u8] = b"rook-pair/2";
 
 async fn send_cert<S: AsyncWrite + Unpin>(io: &mut S, cert: &CertificateDer<'_>) -> io::Result<()> {
     let der = cert.as_ref();
@@ -106,11 +107,14 @@ impl<'a> Offer<'a> {
         if pin == self.identity.pin() {
             return Err(denied());
         }
-        let acceptor = TlsAcceptor::from(Arc::new(server_config(self.identity, phone.clone(), PAIR)?));
+        let mut config = server_config(self.identity, phone.clone(), PAIR_ACK)?;
+        config.alpn_protocols.push(PAIR.to_vec());
+        let acceptor = TlsAcceptor::from(Arc::new(config));
         let stream = timeout(LIMIT, async {
             send_cert(&mut io, &self.identity.cert).await?;
             let mut stream = acceptor.accept(io).await?;
-            verify(stream.get_ref().1, pin, PAIR)?;
+            let tls = stream.get_ref().1;
+            verify(tls, pin, if tls.alpn_protocol() == Some(PAIR_ACK) { PAIR_ACK } else { PAIR })?;
             let mut payload = Zeroizing::new([0u8; SIZE]);
             stream.read_exact(&mut payload[..]).await?;
             self.enrollment.claim(std::str::from_utf8(&payload[..]).map_err(|_| denied())?, pin)?;
@@ -131,7 +135,12 @@ impl<S> Pending<'_, S> {
     /// Local owner action. Commit before notifying the phone so an interrupted
     /// receipt cannot hide the registration ID from the operator.
     pub fn confirm(self) -> io::Result<(Device, Receipt<S>)> {
-        let device = self.enrollment.confirm_certificate(self.phone.as_ref())?;
+        self.confirm_with_tasks(true)
+    }
+
+    /// The local owner selects the grant before the registration becomes visible.
+    pub fn confirm_with_tasks(self, tasks: bool) -> io::Result<(Device, Receipt<S>)> {
+        let device = self.enrollment.confirm_certificate(self.phone.as_ref(), tasks)?;
         let mut id = [0u8; 16];
         hex::decode_to_slice(&device.id, &mut id).expect("registry generated 16 byte ID");
         Ok((device, Receipt { stream: self.stream, id }))
@@ -145,11 +154,46 @@ pub struct Receipt<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Receipt<S> {
     /// A failed delivery leaves the local registration in place.
-    pub async fn send(mut self) -> io::Result<()> {
+    pub async fn send(self) -> io::Result<()> {
+        self.send_confirmed().await.map(|_| ())
+    }
+
+    /// True only when the phone echoed this registration ID over this TLS
+    /// session. This confirms receipt, not persistence in the phone history.
+    /// Older clients read the ID and disconnect without returning a receipt.
+    pub async fn send_confirmed(mut self) -> io::Result<bool> {
         timeout(LIMIT, async {
+            let wants_ack = self.stream.get_ref().1.alpn_protocol() == Some(PAIR_ACK);
             self.stream.write_all(&self.id).await?;
-            self.stream.flush().await
+            self.stream.flush().await?;
+            if !wants_ack {
+                let _ = self.stream.shutdown().await;
+                return Ok(false);
+            }
+            read_ack(&mut self.stream, self.id).await?;
+            Ok(true)
         })
         .await?
+    }
+}
+
+async fn read_ack(stream: &mut (impl AsyncRead + Unpin), id: [u8; 16]) -> io::Result<()> {
+    let mut echoed = [0; 16];
+    stream.read_exact(&mut echoed).await?;
+    if echoed != id {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn pairing_ack_requires_the_complete_matching_registration() {
+        let id = [1u8; 16];
+        assert!(super::read_ack(&mut &id[..], id).await.is_ok());
+        assert!(super::read_ack(&mut &id[..15], id).await.is_err());
+        assert!(super::read_ack(&mut &id[..], [2; 16]).await.is_err());
+        assert!(super::read_ack(&mut &[][..], id).await.is_err());
     }
 }

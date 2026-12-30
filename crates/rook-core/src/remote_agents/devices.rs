@@ -1,5 +1,8 @@
 //! Operator-owned controller grants. A connection must recheck its original
 //! registration ID before every operation, even after the same phone pairs again.
+pub mod audit;
+pub mod inbox;
+pub mod sync;
 use super::pairing::{self, Invitation, Pairing, Pin};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
@@ -11,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 const FILE: &str = "devices.json";
 const LOCK: &str = "devices.lock";
-const MAX_BYTES: usize = 256 * 1024;
+const MAX_BYTES: usize = 768 * 1024;
 const MAX_DEVICES: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -21,15 +24,68 @@ pub struct Device {
     pub host: String,
     pub phone: String,
     pub route: String,
+    #[serde(default = "legacy_tasks")]
+    pub tasks: bool,
     policy: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     certificate: Option<String>,
+}
+
+// All pre-permission registrations were approved for route tasks.
+fn legacy_tasks() -> bool {
+    true
 }
 
 #[derive(Clone)]
 pub struct Registry {
     config: PathBuf,
     directory: PathBuf,
+}
+
+/// Created only after mutual TLS and route validation. Recheck after
+/// waiting for daemon locks, while serializing the actual commit with revoke.
+pub struct ChatGrant {
+    pub(super) registry: Registry,
+    pub(super) registration: String,
+    pub(super) route: String,
+}
+
+impl ChatGrant {
+    pub fn id(&self) -> &str {
+        &self.registration
+    }
+    pub fn tasks_enabled(&self) -> io::Result<bool> {
+        self.registry.tasks_enabled(self.id())
+    }
+    pub fn task_overview(
+        &self,
+        rook: &crate::Rook,
+        receipts: &[String],
+    ) -> crate::Result<Vec<super::channel::request::TaskView>> {
+        if receipts.len() > 8
+            || receipts
+                .iter()
+                .enumerate()
+                .any(|(i, r)| rook_store::parse_session_id(r).is_none() || receipts[..i].contains(r))
+        {
+            return Err(crate::CoreError::Other("invalid dashboard receipts".into()));
+        }
+        rook.controller_overview(&self.route, &self.registration, receipts)
+    }
+    pub fn record(&self, action: audit::Action, ok: bool) {
+        self.registry.record(self.id(), action, ok);
+    }
+    pub fn admit(&self, config: &crate::Config, workspace: &Path) -> io::Result<impl Drop + use<>> {
+        let guard = self.registry.lock()?;
+        let mut bytes = [0; 16];
+        hex::decode_to_slice(self.id(), &mut bytes).map_err(|_| invalid("invalid registration"))?;
+        self.registry.validate_registration(&bytes, &self.route, config)?;
+        let rule = config.inbound.routes.get(&self.route).ok_or_else(|| invalid("missing route"))?;
+        if std::fs::canonicalize(&rule.workspace)? != workspace {
+            return Err(invalid("workspace changed"));
+        }
+        Ok(guard)
+    }
 }
 
 pub(crate) struct Guard(File);
@@ -86,23 +142,39 @@ impl Registry {
     }
 
     pub fn list(&self) -> io::Result<Vec<Device>> {
+        Ok(self.book()?.devices)
+    }
+
+    fn book(&self) -> io::Result<sync::Book> {
         let text = match rook_contain::files::read_text(&self.directory, Path::new(FILE), MAX_BYTES) {
             Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(err) => return Err(err),
         };
-        let devices: Vec<Device> =
-            serde_json::from_str(&text).map_err(|_| invalid("malformed devices registry"))?;
-        check(&devices)?;
-        Ok(devices)
+        let book: sync::Book = if text.trim_start().starts_with('[') {
+            sync::Book {
+                devices: serde_json::from_str(&text).map_err(|_| invalid("malformed devices registry"))?,
+                ..Default::default()
+            }
+        } else {
+            serde_json::from_str(&text).map_err(|_| invalid("malformed controller sync registry"))?
+        };
+        book.validate()?;
+        Ok(book)
     }
 
     fn update<T>(&self, edit: impl FnOnce(&mut Vec<Device>) -> io::Result<T>) -> io::Result<T> {
+        self.edit_book(|book| edit(&mut book.devices))
+    }
+
+    fn edit_book<T>(&self, edit: impl FnOnce(&mut sync::Book) -> io::Result<T>) -> io::Result<T> {
         let guard = self.lock()?;
-        let mut devices = self.list()?;
-        let outcome = edit(&mut devices)?;
-        check(&devices)?;
-        let bytes = serde_json::to_vec_pretty(&devices).map_err(|_| invalid("encode devices"))?;
+        let mut book = self.book()?;
+        let outcome = edit(&mut book)?;
+        book.validate()?;
+        let bytes =
+            if book.legacy() { serde_json::to_vec_pretty(&book.devices) } else { serde_json::to_vec(&book) }
+                .map_err(|_| invalid("encode devices"))?;
         if bytes.len() > MAX_BYTES {
             return Err(invalid("device registry exceeds byte limit"));
         }
@@ -118,12 +190,52 @@ impl Registry {
         Ok(Guard(lock))
     }
 
+    pub fn set_tasks(&self, id: &str, enabled: bool) -> io::Result<()> {
+        self.update(|devices| {
+            let device = devices
+                .iter_mut()
+                .find(|d| d.id == id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown device"))?;
+            if enabled && device.policy != self.policy(&device.route)? {
+                return Err(invalid("controller route changed; pair again"));
+            }
+            device.tasks = enabled;
+            Ok(())
+        })?;
+        self.record(
+            id,
+            if enabled { audit::Action::TasksEnabled } else { audit::Action::TasksDisabled },
+            true,
+        );
+        Ok(())
+    }
+
+    pub(super) fn tasks_enabled(&self, id: &str) -> io::Result<bool> {
+        self.list()?
+            .into_iter()
+            .find(|d| d.id == id)
+            .map(|d| d.tasks)
+            .ok_or_else(|| invalid("unknown controller"))
+    }
+
     pub(crate) fn validate_task(
         &self,
         registration: &[u8; 16],
         route: &str,
         config: &crate::Config,
     ) -> io::Result<()> {
+        if !self.validate_registration(registration, route, config)?.tasks {
+            return Err(invalid("controller tasks disabled"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_registration(
+        &self,
+        registration: &[u8; 16],
+        route: &str,
+        config: &crate::Config,
+    ) -> io::Result<Device> {
         let id = hex::encode(registration);
         let device = self
             .list()?
@@ -133,7 +245,7 @@ impl Registry {
         if device.policy != self.policy(route)? || device.policy != Self::policy_for(config, route)? {
             return Err(invalid("controller route changed"));
         }
-        Ok(())
+        Ok(device)
     }
 
     fn policy(&self, route: &str) -> io::Result<String> {
@@ -197,6 +309,7 @@ impl Registry {
         confirmed: pairing::Confirmed,
         policy: String,
         cert: Option<&[u8]>,
+        tasks: bool,
     ) -> io::Result<Device> {
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw).map_err(|_| io::Error::other("entropy unavailable"))?;
@@ -205,13 +318,14 @@ impl Registry {
             host: hex::encode(confirmed.host),
             phone: hex::encode(confirmed.phone),
             route: confirmed.route,
+            tasks,
             certificate: cert.map(|c| STANDARD.encode(c)),
             policy,
         };
         if !valid(&device) {
             return Err(invalid("invalid pairing"));
         }
-        self.update(|devices| {
+        let paired = self.update(|devices| {
             if device.policy != self.policy(&device.route)? {
                 return Err(invalid("controller route changed during enrollment"));
             }
@@ -220,18 +334,24 @@ impl Registry {
             }
             devices.push(device.clone());
             Ok(device)
-        })
+        })?;
+        self.record(&paired.id, audit::Action::Pair, true);
+        Ok(paired)
     }
 
     pub fn revoke(&self, id: &str) -> io::Result<()> {
-        self.update(|devices| {
+        self.edit_book(|book| {
+            let devices = &mut book.devices;
             let index = devices
                 .iter()
                 .position(|device| device.id == id)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown device"))?;
-            devices.remove(index);
+            let removed = devices.remove(index);
+            book.enqueue(&removed);
             Ok(())
-        })
+        })?;
+        self.record(id, audit::Action::Revoke, true);
+        Ok(())
     }
 }
 
@@ -245,16 +365,16 @@ impl Enrollment<'_> {
     pub(super) fn claim(&mut self, payload: &str, authenticated_phone: Pin) -> io::Result<()> {
         self.pair.claim(payload, authenticated_phone).map_err(invalid)
     }
-    pub(super) fn confirm_certificate(self, cert: &[u8]) -> io::Result<Device> {
-        self.confirm_inner(Sha256::digest(cert).into(), Some(cert))
+    pub(super) fn confirm_certificate(self, cert: &[u8], tasks: bool) -> io::Result<Device> {
+        self.confirm_inner(Sha256::digest(cert).into(), Some(cert), tasks)
     }
     #[cfg(test)]
     fn confirm(self, pin: Pin) -> io::Result<Device> {
-        self.confirm_inner(pin, None)
+        self.confirm_inner(pin, None, true)
     }
-    fn confirm_inner(mut self, scanned_phone: Pin, cert: Option<&[u8]>) -> io::Result<Device> {
+    fn confirm_inner(mut self, scanned_phone: Pin, cert: Option<&[u8]>, tasks: bool) -> io::Result<Device> {
         let confirmed = self.pair.confirm(scanned_phone).map_err(invalid)?;
-        self.registry.register(confirmed, self.policy, cert)
+        self.registry.register(confirmed, self.policy, cert, tasks)
     }
 }
 
@@ -293,6 +413,62 @@ task="review"
         let (mut pair, qr) = reg.begin(HOST, "home")?;
         pair.claim(qr.expose(), phone)?;
         pair.confirm(phone)
+    }
+
+    #[test]
+    fn task_permission_survives_reopen_and_does_not_change_chat_admission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = registry(tmp.path());
+        configure(&reg, tmp.path());
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = crate::Config::load_from(reg.config.clone()).unwrap();
+        let d = enroll(&reg, PHONE).unwrap();
+        let other = enroll(&reg, [3; 32]).unwrap();
+        let id = hex::decode(&d.id).unwrap().try_into().unwrap();
+        let mut legacy = serde_json::to_value(reg.list().unwrap()).unwrap();
+        legacy[0].as_object_mut().unwrap().remove("tasks");
+        std::fs::write(reg.directory.join(FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(reg.validate_task(&id, "home", &cfg).is_ok());
+        let guard = reg.lock().unwrap();
+        assert!(reg.set_tasks(&d.id, false).is_err());
+        drop(guard);
+        reg.set_tasks(&d.id, false).unwrap();
+        let fresh = registry(tmp.path());
+        assert!(!fresh.tasks_enabled(&d.id).unwrap());
+        assert!(fresh.tasks_enabled(&other.id).unwrap());
+        assert!(fresh.validate_task(&id, "home", &cfg).is_err());
+        let grant = ChatGrant { registry: fresh.clone(), registration: d.id.clone(), route: "home".into() };
+        drop(grant.admit(&cfg, &root).unwrap());
+        fresh.set_tasks(&d.id, true).unwrap();
+        reg.validate_task(&id, "home", &cfg).unwrap();
+        reg.revoke(&d.id).unwrap();
+        assert!(reg.set_tasks(&d.id, true).is_err());
+    }
+
+    #[test]
+    fn chat_waiter_cannot_commit_after_revoke_or_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = registry(tmp.path());
+        configure(&reg, tmp.path());
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = crate::Config::load_from(reg.config.clone()).unwrap();
+        let old = enroll(&reg, PHONE).unwrap();
+        let grant = ChatGrant { registry: reg.clone(), registration: old.id.clone(), route: "home".into() };
+        assert!(grant.admit(&cfg, &root.join("other")).is_err());
+        let commit = grant.admit(&cfg, &root).unwrap();
+        assert_eq!(reg.revoke(&old.id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(commit);
+        reg.revoke(&old.id).unwrap();
+        assert!(grant.admit(&cfg, &root).is_err());
+        let fresh = enroll(&reg, PHONE).unwrap();
+        assert_ne!(old.id, fresh.id);
+        assert!(grant.admit(&cfg, &root).is_err());
+        let rows = reg.activity().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].action, audit::Action::Revoke);
+        assert_eq!(rows[1].device, old.id);
+        let text = std::fs::read_to_string(reg.directory.join("activity.json")).unwrap();
+        assert!(!text.contains(&old.phone) && !text.contains("home_key") && !text.contains(&old.host));
     }
 
     #[test]

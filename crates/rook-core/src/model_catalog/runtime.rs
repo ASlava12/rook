@@ -331,6 +331,9 @@ impl Observed {
                 "configured thinking budget leaves no visible output room in this request".into(),
             ));
         }
+        if let Some(window) = self.known_context_window() {
+            request.context_limit = Some(request.context_limit.map_or(window, |limit| limit.min(window)));
+        }
         request.model_capabilities = facts;
         Ok(request)
     }

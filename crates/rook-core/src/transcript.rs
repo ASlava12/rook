@@ -377,6 +377,34 @@ pub(crate) fn body(rook: &Rook, event: &Event, limit: usize) -> Result<(String, 
     ))
 }
 
+/// Keep rejected assistant text available for audit without replaying it as
+/// an answer. One bounded metadata read also covers a marker on the next page.
+pub(crate) fn mark_drafts(rook: &Rook, session: u128, rows: &mut [TranscriptEntry], through: u64) {
+    if !rows.iter().any(|e| e.kind == "assistant") {
+        return;
+    }
+    let mut markers = std::collections::BTreeSet::new();
+    if let Some(after) = rows.last().and_then(|row| row.seq.checked_add(1))
+        && after < through
+        && let Ok(tail) = rook.store.events_range_bounded(session, after, through, 16, EVENT_METADATA_BYTES)
+    {
+        for event in tail {
+            if event.record.kind == EventKind::Note && event.record.label == crate::completion::PROGRESS_DRAFT
+            {
+                markers.insert(event.record.body.to_hex());
+            }
+        }
+    }
+    for row in rows.iter_mut().rev() {
+        if row.kind == "note" && row.label == crate::completion::PROGRESS_DRAFT {
+            markers.insert(row.object.clone());
+        } else if row.kind == "assistant" && !markers.is_empty() {
+            let hash = rook_store::ObjectId::of(row.seq.to_string().as_bytes());
+            row.internal |= markers.contains(&hash.to_hex());
+        }
+    }
+}
+
 fn entry_from(
     rook: &Rook,
     event: &Event,
@@ -515,6 +543,7 @@ impl Rook {
         let next =
             (!self.store.events_range_bounded(session, after, through, 1, EVENT_METADATA_BYTES)?.is_empty())
                 .then_some(after);
+        mark_drafts(self, session, &mut items, through);
         Ok(Page { items, previous, next, through })
     }
 
@@ -556,13 +585,14 @@ impl Rook {
         let bytes = raw.get(begin..stop).unwrap_or_default();
         let offset = offset.saturating_add(begin as u64);
         let next = offset.saturating_add(bytes.len() as u64);
-        let entry = entry_from(
+        let mut entry = entry_from(
             self,
             &event,
             String::from_utf8_lossy(bytes).into_owned(),
             offset > 0 || next < total,
             None,
         )?;
+        mark_drafts(self, session, std::slice::from_mut(&mut entry), u64::MAX);
         Ok(EntryPage {
             entry,
             offset,

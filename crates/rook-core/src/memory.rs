@@ -339,13 +339,22 @@ pub fn terms_of(text: &str) -> BTreeSet<String> {
 /// pin, so an agent that pinned freely for a month would have spent the whole
 /// window on its own memory before reading a word of the prompt.
 pub fn select<'a>(facts: impl Iterator<Item = &'a Fact>, query: &str, budget: usize) -> Vec<Fact> {
+    select_with_cost(facts, query, budget, Fact::tokens)
+}
+
+pub(crate) fn select_with_cost<'a>(
+    facts: impl Iterator<Item = &'a Fact>,
+    query: &str,
+    budget: usize,
+    cost_of: impl Fn(&Fact) -> usize,
+) -> Vec<Fact> {
     let mut chosen: Vec<Fact> = Vec::new();
     let mut used = 0;
     let hits = search(facts, query);
     let by_pin = hits.iter().filter(|h| h.fact.pinned).chain(hits.iter().filter(|h| !h.fact.pinned));
     for hit in by_pin {
-        let cost = hit.fact.tokens();
-        if used + cost > budget {
+        let cost = cost_of(&hit.fact);
+        if cost > budget - used {
             continue;
         }
         // Two ways of saying one thing spend the budget twice and tell the model

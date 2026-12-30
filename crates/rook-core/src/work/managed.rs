@@ -279,7 +279,7 @@ pub fn start(rook: &Rook, request: Start) -> Result<Run> {
 /// Start a conversation goal and atomically acknowledge its caller-owned
 /// socket claim. Legacy callers omit the claim and retain the same API.
 pub fn start_with_claim(rook: &Rook, request: Start, claim_key: Option<&str>) -> Result<Run> {
-    start_inner(rook, request, claim_key, None)
+    start_inner(rook, request, claim_key, None, None)
 }
 type InboundTransition<'a> = Box<dyn FnOnce(&Run) -> Result<Vec<u8>> + 'a>;
 pub(crate) struct InboundAdmission<'a> {
@@ -289,13 +289,17 @@ pub(crate) struct InboundAdmission<'a> {
     pub transition: InboundTransition<'a>,
 }
 pub(crate) fn start_inbound(rook: &Rook, request: Start, admission: InboundAdmission<'_>) -> Result<Run> {
-    start_inner(rook, request, None, Some(admission))
+    start_inner(rook, request, None, Some(admission), None)
+}
+pub(crate) fn start_scheduled(rook: &Rook, request: Start, generation: Option<&str>) -> Result<Run> {
+    start_inner(rook, request, None, None, generation)
 }
 fn start_inner(
     rook: &Rook,
     request: Start,
     claim_key: Option<&str>,
     inbound: Option<InboundAdmission<'_>>,
+    reserved_generation: Option<&str>,
 ) -> Result<Run> {
     let _lock = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let config = &rook.config.work;
@@ -361,7 +365,9 @@ fn start_inner(
     }
     let at = now();
     let run = Run {
-        generation: rook_store::format_session_id(rook_store::new_session_id()),
+        generation: reserved_generation
+            .map(str::to_owned)
+            .unwrap_or_else(|| rook_store::format_session_id(rook_store::new_session_id())),
         id: conversation.unwrap_or_else(|| rook_store::format_session_id(rook_store::new_session_id())),
         conversation: request.conversation,
         workspace,
@@ -711,9 +717,19 @@ fn apply_control(rook: &Rook, saved: &mut Saved, action: Action) -> Result<()> {
 }
 
 pub fn forget(rook: &Rook, id: &str) -> Result<()> {
+    forget_matching(rook, id, None)
+}
+
+pub(crate) fn forget_matching(rook: &Rook, id: &str, generation: Option<&str>) -> Result<()> {
     let _lock = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if generation.is_some() && rook.store.kv_get(&key(id)?)?.is_none() {
+        return Ok(());
+    }
     // A missing or damaged reply must not prevent explicit cleanup.
     let saved = read_header(rook, id)?;
+    if generation.is_some_and(|expected| expected != saved.run.generation) {
+        return Ok(());
+    }
     if !saved.run.status.terminal() || saved.active.is_some() {
         return Err(bad("only a completed or fully stopped cancelled run may be forgotten"));
     }
@@ -816,6 +832,18 @@ fn clipped(text: &str, max: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+// Only delivered steering can supersede a deliverable. A withdrawn draft
+// must not disable verification. /goal replaces a conversation's stored goal.
+fn output_request(run: &Run) -> &str {
+    let Some(last) = run.instructions.iter().rev().find(|m| m.applied_at.is_some()) else {
+        return &run.goal;
+    };
+    if run.conversation.is_some() && last.text.starts_with("/goal ") {
+        return &run.goal;
+    }
+    &last.text
+}
+
 fn goal(run: &Run) -> String {
     let mut text = run.goal.clone();
     for message in run.instructions.iter().filter(|m| m.applied_at.is_some()) {
@@ -824,7 +852,50 @@ fn goal(run: &Run) -> String {
     text
 }
 
-fn prompt(saved: &Saved, rook: &Rook) -> String {
+// A checker can mistake a successful inspection for the requested report.
+// Reject narrowly scoped, single-paragraph plans for doing that inspection.
+// A user asking for a plan, or a reply that includes results, needs normal review.
+fn inspection_plan_only(goal: &str, reply: &str) -> bool {
+    use std::sync::LazyLock;
+    static PLAN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)^(?:plan|план):[ \t]+(?:read|inspect|process|analyze|analyse|review|summarize|прочитать|изучить|проверить|обработать|проанализировать|составить)\b"
+    ).expect("inspection plan")
+    });
+    static REQUEST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:plans?|planning|план[а-я]*|translate|переведи|quote|цитируй)\b")
+            .expect("plan request")
+    });
+    let reply = reply.trim();
+    reply.len() <= 1024
+        && !reply.contains(['\n', '\r'])
+        && !reply.chars().any(|c| c.is_numeric())
+        && PLAN.is_match(reply)
+        && !REQUEST.is_match(goal)
+}
+
+// Only the entire fixed Flutter template qualifies. Any additional request,
+// correction, or differently shaped tool arguments require normal verification.
+fn model_log_path(goal: &str) -> Option<String> {
+    let path = goal
+        .strip_prefix(r#"Сводка ошибок за 24 часа. Вызови read_file {"path":"#)?
+        .strip_suffix(r#","summary":"errors_24h"}"#)?;
+    let path: String = serde_json::from_str(path).ok()?;
+    (!path.trim().is_empty() && !path.contains('\0')).then_some(path)
+}
+
+fn prompt(saved: &Saved, rook: &Rook, read_only: bool) -> String {
+    if read_only {
+        let mut text = goal(&saved.run);
+        if saved.run.instructions.is_empty() && model_log_path(&text).is_some() {
+            text.push_str(". При успехе верни только готовую сводку без изменений. Если формат не поддерживается, служба сама проверит поля событий. Не запрашивай исходные строки или секреты.");
+        }
+        if !saved.run.verification.is_empty() {
+            text.push_str(&format!("\n\nPrevious verification:\n{}", saved.run.verification));
+        }
+        text.push_str("\n\nRead-only task. Use the available tools to inspect the requested sources. Reuse earlier tool results when available. Return the actual findings with concrete evidence in the user's language. If necessary evidence is missing, state what is missing. Do not write files or give progress updates.");
+        return text;
+    }
     let mut text = format!(
         "{}\n\nThis is iteration {} of a durable task. Complete the user's goal in verifiable \
          increments. Keep .rook/plan.md current: requirements, completed steps and evidence, \
@@ -950,7 +1021,7 @@ pub async fn advance<'a>(
     make_agent: impl Fn(u128) -> Result<crate::agent::AgentLoop<'a>>,
     mut progress: impl FnMut(crate::agent::Progress<'_>),
 ) -> Result<Run> {
-    let (identity, _step) = {
+    let (identity, _step, budget, worker) = {
         let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         let mut saved = read(rook, id)?;
         if !saved.run.status.runnable() || saved.run.next_attempt_at.is_some_and(|at| at > now()) {
@@ -961,6 +1032,12 @@ pub async fn advance<'a>(
         {
             return Err(bad("work belongs to another workspace"));
         }
+        let worker = if let Some(source) = saved.inbound.as_ref().filter(|s| s.worker.is_some()) {
+            rook.check_worker_stage(source)?;
+            source.worker.clone()
+        } else {
+            None
+        };
         let step = Step::claim(rook, id)?;
         if let Some(reason) = limit(&saved.run, now()) {
             saved.run.status = Status::Limited;
@@ -992,15 +1069,24 @@ pub async fn advance<'a>(
                 return Ok(saved.run);
             }
         }
+        let budget = saved
+            .inbound
+            .as_ref()
+            .and_then(|source| source.budget_nano_usd.map(|cap| (&source.receipt, cap)))
+            .map(|(receipt, cap)| crate::team_budget::Ledger::reopen(rook.store.clone(), receipt, cap))
+            .transpose()?;
         guard.unfinished_stage = true;
         saved.run.updated_at = now();
         // Save flushes before a model/tool/evaluation stage can begin. An
         // abandoned future or lost process leaves the marker; a handled error
         // returns through the cleanup below and is not a crash-loop attempt.
         save(rook, &saved)?;
-        (saved.run.identity(), step)
+        (saved.run.identity(), step, budget, worker)
     };
-    let result = advance_stage(rook, id, make_agent, &mut progress).await;
+    let stage = advance_stage(rook, id, make_agent, &mut progress);
+    let funded = async { if let Some(ledger) = budget { ledger.scope(stage).await } else { stage.await } };
+    let result =
+        if let Some(binding) = worker { binding.scope(&rook.config, funded).await? } else { funded.await };
     let retired = retire_stage(rook, id, &identity);
     match (result, retired) {
         (Err(error), _) | (_, Err(error)) => Err(error),
@@ -1113,6 +1199,11 @@ async fn advance_stage<'a>(
     agent.managed_work = Some(saved.run.identity());
     agent.managed_control_revision = Some(saved.control_revision);
     agent.managed_iteration = true;
+    if active.answer.is_none()
+        && (saved.run.consecutive_failures > 0 || saved.run.restart_guard.consecutive_interruptions > 0)
+    {
+        agent.recovered_effects = crate::execution::stage_effects(rook, session, active.start_seq)?;
+    }
     if saved.inbound.is_some() {
         let requested = if saved.run.autonomous {
             rook_tools::policy::Stance::Autonomous
@@ -1154,6 +1245,22 @@ async fn advance_stage<'a>(
     if saved.run.conversation.is_none() {
         rook.set_goal(session, &goal(&saved.run))?;
     }
+    let scheduled_read =
+        agent.policy.is_scheduled() && agent.policy.stance() == rook_tools::policy::Stance::ReadOnly;
+    if scheduled_read {
+        agent.scheduled_log = crate::schedules::scheduled_log(rook, session, &saved.run.generation)?;
+        if agent.scheduled_log.is_none() && saved.run.instructions.is_empty() {
+            agent.model_log_path = model_log_path(&saved.run.goal);
+        }
+        if agent.scheduled_log.is_some() && !saved.run.instructions.is_empty() {
+            return update(rook, id, |s| {
+                s.run.status = Status::Blocked;
+                s.run.reason =
+                    "Local reports use a fixed file and format. Create a new schedule to change them.".into();
+                Ok(s.run.clone())
+            });
+        }
+    }
     let mut outcome = match saved.active.as_ref().and_then(|a| a.answer.clone()) {
         Some(mut answer) => {
             if answer.stopped == "completion_unchecked" {
@@ -1166,7 +1273,7 @@ async fn advance_stage<'a>(
             }
             answer
         }
-        None => match agent.run_with(&prompt(&saved, rook), &mut progress).await {
+        None => match agent.run_with(&prompt(&saved, rook, scheduled_read), &mut progress).await {
             Ok(answer) => {
                 update(rook, id, |s| {
                     s.active.as_mut().ok_or_else(|| bad("active work session disappeared"))?.answer =
@@ -1248,15 +1355,46 @@ async fn advance_stage<'a>(
     let revision = read(rook, id)?.run.instructions.len();
     let pending = !pending(rook, &saved.run.identity())?.is_empty();
     let checks_pass = report.as_ref().is_none_or(|r| r.clean());
-    let candidate = crate::agent::finished(&outcome.stopped)
+    let projected = agent.model_log_path.is_some()
+        && outcome.stopped == "scheduled_events_ready"
+        && outcome.tools_called == ["read_file", "read_file"];
+    let local_summary = projected
+        || (agent.scheduled_log.is_some() || agent.model_log_path.is_some())
+            && outcome.stopped == "scheduled_log_ready"
+            && outcome.tools_called == ["read_file"];
+    let candidate = (local_summary || crate::agent::finished(&outcome.stopped))
         && checks_pass
         && !pending
         && outcome.open_questions.is_empty();
-    let verification = if candidate && limit(&read(rook, id)?.run, now()).is_none() {
+    let verification = if candidate && projected {
+        ("Verified the 24h summary against the recorded log events.".to_owned(), Some("holds".to_owned()))
+    } else if candidate && local_summary {
+        ("Recorded local errors_24h result for the scheduled file.".to_owned(), Some("holds".to_owned()))
+    } else if candidate && scheduled_read && inspection_plan_only(&goal(&saved.run), &outcome.reply) {
+        (
+            "Only a plan was returned. Use the recorded evidence and provide the requested result now."
+                .to_owned(),
+            Some("fails".to_owned()),
+        )
+    } else if candidate && limit(&read(rook, id)?.run, now()).is_none() {
         let current = read(rook, id)?;
         agent.verify_work(&goal(&current.run), &mut outcome, &mut progress).await
     } else {
         (String::new(), None)
+    };
+    let verification = if verification.1.as_deref() == Some("holds")
+        && !local_summary
+        && let Some(mut note) =
+            crate::completion::missing_local_file(&agent.tool_ctx, output_request(&saved.run))
+    {
+        if crate::completion::write_refused_since(rook, session, active.start_seq)? {
+            outcome.stopped = "blocked".into();
+            note = format!("{} {note}", crate::completion::REFUSAL_REVIEW);
+        }
+        outcome.reply.clone_from(&note);
+        (note, Some("fails".to_owned()))
+    } else {
+        verification
     };
     account(rook, id, session)?;
     if verification.0.starts_with("could not check:") {
@@ -1330,4 +1468,40 @@ async fn advance_stage<'a>(
         s.run.next_attempt_at = None;
         Ok(s.run.clone())
     })
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+    #[test]
+    fn only_a_whole_fixed_request_can_use_the_log_receipt() {
+        let request = r#"Сводка ошибок за 24 часа. Вызови read_file {"path":"logs\\service.log","summary":"errors_24h"}"#;
+        assert_eq!(model_log_path(request).as_deref(), Some(r"logs\service.log"));
+        for other in [
+            format!("{request}\nДополнительно проверь тесты"),
+            request.replace("errors_24h", "other"),
+            request.replace("logs", r#"a","path":"logs"#),
+            request.replace(r"logs\\service.log", ""),
+        ] {
+            assert_eq!(model_log_path(&other), None);
+        }
+    }
+
+    #[test]
+    fn progress_is_not_an_inspection_result() {
+        assert!(inspection_plan_only(
+            "Составь сводку журнала",
+            "Plan: Process the read log file to extract error messages."
+        ));
+        assert!(inspection_plan_only("Обзор PR", "План: проверить изменения."));
+        for (request, answer) in [
+            ("Give a plan", "Plan: Read the log."),
+            ("Составь план", "План: прочитать журнал."),
+            ("Translate this", "Plan: Read the log."),
+            ("Read log", "Plan: Read the log.\nResult: No errors."),
+            ("Check errors", "Plan: Process the logs. Errors: 23"),
+        ] {
+            assert!(!inspection_plan_only(request, answer));
+        }
+    }
 }

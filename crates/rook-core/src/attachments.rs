@@ -12,7 +12,7 @@ pub const MAX_ATTACHMENTS: usize = rook_llm::images::MAX_IMAGES_PER_MESSAGE;
 pub const MAX_IMAGE_BYTES: usize = rook_llm::images::MAX_IMAGE_BYTES;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const LABEL: &str = "rook:attachments:v1";
+pub const LABEL: &str = rook_store::replay::ATTACHMENTS;
 
 /// Material returned to an editor; it is never an automatic submission.
 #[derive(Clone, Debug, Serialize, Deserialize)]

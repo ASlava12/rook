@@ -382,8 +382,13 @@ pub(crate) fn cmd_session(source: &Source, cmd: SessionCmd, workspace: &Path, js
         return Ok(());
     }
     // Both read, and both are what somebody wants while the daemon is up.
-    if let SessionCmd::Recovery { id, acknowledge, note } = &cmd {
+    if let SessionCmd::Recovery { id, family, acknowledge, note } = &cmd {
         let session = source.session_named(id, workspace)?;
+        let session = if *family {
+            rook_core::execution::recovery_root(session, |id| source.session_metadata(id))?
+        } else {
+            session
+        };
         if let Some(operation) = acknowledge {
             source.acknowledge_operation(session, operation, note.as_deref().unwrap_or_default())?;
         }
@@ -701,6 +706,12 @@ fn show_context(usage: &rook_core::ContextUsage, json: bool) -> Result<()> {
             "\nlast request attempt  event #{} · {} · {} {} tools · ~{} tokens used",
             saved.event_seq, request.provider_id, request.delivery, request.detail, request.used_tokens
         );
+        if let Some(allocation) = &request.allocation {
+            println!("{}", fmt::input_allocation(allocation));
+        }
+        if let Some(budget) = &request.recall_budget {
+            println!("{}", fmt::recall_budget(budget));
+        }
         let rows: Vec<Vec<String>> = request
             .tools
             .iter()

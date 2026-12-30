@@ -130,7 +130,14 @@ impl<'a> AgentLoop<'a> {
             // is asked about is work nobody reads.
             Decision::Ask => match self
                 .approver
-                .ask(name, &risk, shown.build(&self.tool_ctx, arguments).await.as_deref())
+                .ask_call(
+                    name,
+                    &risk,
+                    shown.build(&self.tool_ctx, arguments).await.as_deref(),
+                    self.session,
+                    &self.tool_ctx,
+                    arguments,
+                )
                 .await
             {
                 rook_tools::policy::Approval::Once => None,

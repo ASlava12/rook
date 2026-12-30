@@ -456,6 +456,7 @@ async fn one(
                         .min(max_output_tokens)
                         .min(budget.unwrap_or(u32::MAX));
                     ensure!(cap > 0, "generation budget exhausted");
+                    req.context_limit = Some(window);
                     req.max_output_tokens = rook_core::agent::stateless_output_limit(&req, window, cap)
                         .map_err(|error| diagnostic("budget", round, &error))?;
                     report.output_limit = req.max_output_tokens;

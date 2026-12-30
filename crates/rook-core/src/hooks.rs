@@ -166,6 +166,15 @@ impl Hooks {
         self.hooks.iter().any(|(config, _, _)| config.event == event)
     }
 
+    /// Phone turns cannot run local gates. Refuse a matching prompt and
+    /// retain the matchers only to remove tools that require a pre-tool gate.
+    pub fn phone_gates(configs: &[HookConfig], prompt: &str) -> Option<Self> {
+        let gates: Vec<_> =
+            configs.iter().filter(|c| matches!(c.event, Event::Prompt | Event::PreTool)).cloned().collect();
+        let (hooks, errors) = Self::compile(&gates);
+        (errors.is_empty() && !hooks.has_matching(Event::Prompt, prompt)).then_some(hooks)
+    }
+
     pub(crate) fn has_matching(&self, event: Event, subject: &str) -> bool {
         self.hooks.iter().any(|(config, rule, _)| matches_hook(config, rule.as_ref(), event, subject))
     }

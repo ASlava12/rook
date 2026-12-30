@@ -26,6 +26,7 @@ pub mod codec;
 pub mod error;
 pub mod maintenance;
 pub mod object;
+pub mod replay;
 pub mod schema;
 pub mod stats;
 
@@ -1122,6 +1123,9 @@ impl Store {
                 events.insert(schema::event_key(session, seq).as_slice(), encoded.as_slice())?;
             }
 
+            if event.kind == EventKind::UserMessage {
+                replay::record(&txn, session, seq, event.label)?;
+            }
             if event.kind == EventKind::Checkpoint {
                 let mut kv = txn.open_table(schema::KV)?;
                 let previous = kv.get("checkpoint-clock")?.map(|v| v.value().to_vec());
@@ -1298,15 +1302,36 @@ impl Store {
         upto_seq: u64,
         title: &str,
     ) -> Result<SessionMeta> {
+        self.fork_session_with(source, new_id, upto_seq, title, |_| {}, None)
+    }
+
+    /// Publish the branch, its initial tags and an optional session companion
+    /// in one transaction. The tag callback must not re-enter the store.
+    pub fn fork_session_with(
+        &self,
+        source: u128,
+        new_id: u128,
+        upto_seq: u64,
+        title: &str,
+        init_tags: impl FnOnce(&mut Vec<String>),
+        companion: Option<(&str, &[u8])>,
+    ) -> Result<SessionMeta> {
         let txn = self.db.begin_write()?;
         let mut meta = {
             let sessions = txn.open_table(schema::SESSIONS)?;
+            if sessions.get(schema::session_key(new_id).as_slice())?.is_some() {
+                return Err(StoreError::Encoding("fork destination already exists".into()));
+            }
             let raw = sessions
                 .get(schema::session_key(source).as_slice())?
                 .ok_or_else(|| StoreError::MissingSession(format_session_id(source)))?;
             postcard::from_bytes::<SessionMeta>(raw.value())?
         };
 
+        init_tags(&mut meta.tags);
+        if let Some((key, value)) = companion {
+            txn.open_table(schema::KV)?.insert(key, value)?;
+        }
         meta.id = new_id;
         meta.parent = Some(source);
         meta.title = title.to_string();
@@ -1337,6 +1362,9 @@ impl Store {
                 meta.event_count += 1;
                 meta.next_seq = seq + 1;
                 events.insert(schema::event_key(new_id, seq).as_slice(), raw.value())?;
+                if record.kind == EventKind::UserMessage {
+                    replay::record(&txn, new_id, seq, &record.label)?;
+                }
                 if record.kind == EventKind::Checkpoint {
                     let mut kv = txn.open_table(schema::KV)?;
                     let order = kv

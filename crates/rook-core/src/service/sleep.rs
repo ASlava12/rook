@@ -131,6 +131,42 @@ impl Rook {
         Ok(())
     }
 
+    /// Budget the exact JSON source appended to the volatile prompt. Each line
+    /// contributes independently to the escaped string.
+    pub(crate) fn recall_source(&self, query: &str, budget: usize) -> Result<Option<String>> {
+        fn line(fact: &Fact) -> String {
+            format!("\n- [{}] {}", fact.id, fact.text)
+        }
+        let wrap = |body: &str| format!("\n\n{}", crate::sources::data("memory", "recalled facts", body));
+        let mut body = String::from(
+            "Things you were told to remember that look relevant here. Correct one with \
+             `forget` when it turns out to be wrong.",
+        );
+        // The source is JSON inside the provider's JSON message string.
+        let wire_bytes = |s: &str| crate::context::json_bytes(&s).saturating_sub(2);
+        let room = budget.saturating_mul(4).saturating_sub(wire_bytes(&wrap(&body)));
+        if room == 0 {
+            return Ok(None);
+        }
+        let book = self.memory()?;
+        let workspace = self.workspace.display().to_string();
+        let facts = crate::memory::select_with_cost(book.in_scope(&workspace), query, room, |fact| {
+            // Exclude the two enclosing JSON quotes.
+            let encoded = serde_json::to_string(&line(fact)).expect("string serialization");
+            wire_bytes(&encoded[1..encoded.len() - 1])
+        });
+        if facts.is_empty() {
+            return Ok(None);
+        }
+        for fact in &facts {
+            body.push_str(&line(fact));
+        }
+        let source = wrap(&body);
+        debug_assert!(wire_bytes(&source).div_ceil(4) <= budget);
+        let _ = self.record_use(&facts);
+        Ok(Some(source))
+    }
+
     pub(crate) fn recall_for_agent(&self, query: &str, budget: usize) -> Result<Vec<Fact>> {
         let facts = self.recall(query, budget)?;
         if !facts.is_empty() {
@@ -447,6 +483,27 @@ mod tests {
     }
     const REMOVE: &str =
         r#"[{"index":0,"decision":"delete","reason":"old milestone","insight":"Use stable conventions"}]"#;
+    #[test]
+    fn recall_source_counts_json_escapes_and_records_only_visible_facts() {
+        let (_dir, r) = fixture();
+        let mut pin = Fact::new("важно \"\\\n".repeat(90), Scope::Global);
+        pin.pinned = true;
+        r.remember(pin, None).unwrap();
+        let previous = r.activity().unwrap();
+        assert!(r.recall_source("foobar", 0).unwrap().is_none());
+        assert!(r.recall_source("foobar", 20).unwrap().is_none());
+        assert_eq!(r.activity().unwrap().len(), previous.len());
+        let small = r.recall_source("foobar", 90).unwrap().unwrap();
+        assert!(small.contains("temporary foobar convention") && !small.contains("важно"));
+        assert_eq!(r.activity().unwrap().values().filter(|a| a.last_used.is_some()).count(), 1);
+        let full = r.recall_source("foobar", usize::MAX).unwrap().unwrap();
+        let boundary = (crate::context::json_bytes(&full) - 2).div_ceil(4);
+        assert!(full.contains("важно"));
+        assert_eq!(r.recall_source("foobar", boundary).unwrap().unwrap(), full);
+        let shorter = r.recall_source("foobar", boundary - 1).unwrap().unwrap();
+        assert!(crate::context::estimate_tokens(&shorter) < boundary);
+        assert!(serde_json::from_str::<serde_json::Value>(&shorter).is_ok());
+    }
     #[test]
     fn automatic_sleep_is_opt_in_and_isolates_scopes() {
         let (_dir, mut r) = fixture();

@@ -693,7 +693,7 @@ fn parse_index(bytes: &[u8], limits: &Limits) -> Result<(Vec<Entry>, usize, usiz
     Ok((entries, sparse, submodules))
 }
 
-fn validate_path(name: &str) -> Result<()> {
+pub(crate) fn validate_path(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > PATH_BYTES || name.starts_with('/') || name.contains('\0') {
         return Err(error("invalid/oversized index path"));
     }
@@ -930,6 +930,63 @@ mod tests {
         let tree = worktrees::create(&rook, child).await.unwrap();
         Fixture { store, workspace, rook, parent, child, tree }
     }
+    #[tokio::test]
+    async fn handoff_freezes_bytes_rejects_running_and_changed_checkouts() {
+        let mut f = fixture().await;
+        let request = crate::worktree_handoff::Request {
+            session: rook_store::format_session_id(f.child),
+            paths: vec!["notes.txt".into(), "new/test.bin".into(), "nested/other.txt".into()],
+        };
+        let source = f.tree.path.clone();
+        std::fs::write(source.join("notes.txt"), b"before").unwrap();
+        std::fs::create_dir(source.join("new")).unwrap();
+        std::fs::write(source.join("new/test.bin"), [0, 255, 1]).unwrap();
+        std::fs::remove_file(source.join("nested/other.txt")).unwrap();
+        assert!(request.capture(&f.rook, f.parent).await.is_err());
+        f.tree.finished = true;
+        f.tree.save(&f.rook, f.child).unwrap();
+        {
+            let _live = worktrees::Lease::acquire(&source, false).unwrap();
+            assert!(request.capture(&f.rook, f.parent).await.is_err());
+        }
+        let snapshot = request.capture(&f.rook, f.parent).await.unwrap();
+        std::fs::write(source.join("notes.txt"), b"after").unwrap();
+        let other = f.rook.fork_for_subtask(f.parent, "review").unwrap();
+        let target = worktrees::create(&f.rook, other).await.unwrap();
+        snapshot.install(&f.rook, f.parent, other, &target).await.unwrap();
+        assert_eq!(std::fs::read(target.path.join("notes.txt")).unwrap(), b"before");
+        assert_eq!(std::fs::read(target.path.join("new/test.bin")).unwrap(), [0, 255, 1]);
+        assert!(!target.path.join("nested/other.txt").exists());
+        assert_eq!(std::fs::read(source.join("notes.txt")).unwrap(), b"after");
+        assert!(snapshot.install(&f.rook, f.parent, other, &target).await.is_err());
+        git_test(f.workspace.path(), &["commit", "--allow-empty", "-qm", "advance"]);
+        assert!(request.capture(&f.rook, f.parent).await.is_err());
+        let next = f.rook.fork_for_subtask(f.parent, "new revision").unwrap();
+        let tree = worktrees::create(&f.rook, next).await.unwrap();
+        assert!(snapshot.install(&f.rook, f.parent, next, &tree).await.is_err());
+        assert_eq!(std::fs::read(tree.path.join("notes.txt")).unwrap(), b"baseline\n");
+    }
+
+    #[test]
+    fn handoff_requires_bounded_distinct_relative_paths() {
+        for names in [
+            vec![],
+            vec!["."],
+            vec!["a", "A"],
+            vec!["../secret"],
+            vec![".git/config"],
+            vec![".rook/policy"],
+            vec!["a:b"],
+            vec!["a"; 65],
+        ] {
+            let request = crate::worktree_handoff::Request {
+                session: String::new(),
+                paths: names.into_iter().map(String::from).collect(),
+            };
+            assert!(request.validate().is_err());
+        }
+    }
+
     fn delete_checkout(f: &Fixture) {
         assert!(
             f.tree

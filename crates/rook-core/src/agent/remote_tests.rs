@@ -149,6 +149,7 @@ async fn independent_stores_exchange_real_http_and_a_lost_ack_retry_admits_one_r
     let ack =
         local.remote_agent_request(&vault, session, "worker", Some("job-one"), operation).await.unwrap();
     assert_eq!(ack["response"]["duplicate"], true);
+    assert_eq!(ack["worker_completed"], false);
     assert_eq!(network.rook.pending_events().unwrap().len(), 1);
     assert!(local.pending_events().unwrap().is_empty());
     let id = ack["response"]["id"].as_str().unwrap().to_string();
@@ -167,10 +168,83 @@ async fn independent_stores_exchange_real_http_and_a_lost_ack_retry_admits_one_r
     let status =
         local.remote_agent_request(&vault, session, "worker", None, Operation::Status { id }).await.unwrap();
     assert_eq!(status["response"]["work"]["status"], "queued");
+    assert_eq!(status["worker_completed"], false);
+    let run = status["response"]["work"]["id"].as_str().unwrap();
+    let id = status["response"]["id"].as_str().unwrap().to_string();
+    for state in [
+        rook_proto::work::Status::Running,
+        rook_proto::work::Status::Blocked,
+        rook_proto::work::Status::Completed,
+    ] {
+        managed::update(&network.rook, run, |s| {
+            s.run.status = state;
+            s.run.reply = format!("same output {SECRET}");
+            Ok(())
+        })
+        .unwrap();
+        let completed = state == rook_proto::work::Status::Completed;
+        for operation in [
+            Operation::Status { id: id.clone() },
+            Operation::Result { id: id.clone(), offset: 0, source: None },
+        ] {
+            let item = local.remote_agent_request(&vault, session, "worker", None, operation).await.unwrap();
+            assert_eq!(item["worker_completed"], completed, "{item}");
+            assert!(item.to_string().contains("same output"));
+            assert!(!item.to_string().contains(SECRET));
+        }
+    }
+
     network.tamper.store(true, Ordering::SeqCst);
     let tampered =
         local.remote_agent_request(&vault, session, "worker", None, Operation::Info).await.unwrap_err();
     assert!(tampered.to_string().contains("response signature"), "{tampered}");
+}
+
+#[tokio::test]
+async fn lost_ack_reopen_cancel_forget_and_reopen_never_requeues_the_same_delivery() {
+    use crate::inbound::Request;
+    let (root, mut remote, secret) = fixture();
+    remote.config.inbound.max_receipts = 1;
+    remote.config.inbound.max_pending = 1;
+    let config = remote.config.clone();
+    let workspace = remote.workspace.clone();
+    let reopen = || {
+        Rook::from_parts(
+            rook_store::Store::open(root.path().join("store")).unwrap(),
+            config.clone(),
+            rook_skills::Environment::bare("test", "test", "test"),
+            rook_skills::SkillIndex::default(),
+            workspace.clone(),
+        )
+    };
+    let (_local_root, mut client, vault) = fixture();
+    let session = client.start_session("sender").unwrap();
+    let job = Operation::Submit { text: "original".into() };
+    let server = Network::new(remote, secret, true);
+    connect(&mut client, &server);
+    assert!(client.remote_agent_request(&vault, session, "worker", Some("job"), job.clone()).await.is_err());
+    let pending = server.rook.pending_events().unwrap();
+    assert_eq!(pending.len(), 1);
+    let id = pending[0].clone();
+    drop(server);
+    let server = Network::new(reopen(), Vault::load_from(root.path().join("secrets.toml")).unwrap(), false);
+    connect(&mut client, &server);
+    let ack = client.remote_agent_request(&vault, session, "worker", Some("job"), job.clone()).await.unwrap();
+    assert_eq!(ack["response"]["duplicate"], true);
+    assert_eq!(ack["response"]["id"], id);
+    server.rook.event_request(Request::Cancel { id: id.clone() }).unwrap();
+    server.rook.event_request(Request::Forget { id }).unwrap();
+    drop(server);
+
+    let server = Network::new(reopen(), Vault::load_from(root.path().join("secrets.toml")).unwrap(), false);
+    connect(&mut client, &server);
+    for op in [job.clone(), Operation::Submit { text: "changed".into() }] {
+        assert!(client.remote_agent_request(&vault, session, "worker", Some("job"), op).await.is_err());
+        assert!(server.rook.pending_events().unwrap().is_empty());
+    }
+    let fresh = client.remote_agent_request(&vault, session, "worker", Some("new"), job).await.unwrap();
+    assert_eq!(fresh["response"]["duplicate"], false);
+    assert_eq!(server.rook.pending_events().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -242,6 +316,36 @@ async fn native_remote_tool_polls_verified_pending_work_and_bounds_new_tasks_acr
                         assert!(text.contains("remote task allowance"), "{text}");
                         None
                     }
+                    7 => {
+                        let history = request
+                            .messages
+                            .iter()
+                            .map(|m| m.content.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let receipt =
+                            format!("peer=worker id={} status=pending", state.1.as_deref().unwrap());
+                        assert_eq!(history.matches(&receipt).count(), 1, "{history}");
+                        assert!(!history.contains(SECRET));
+                        Some(json!({"action":"status","peer":"worker","id":state.1}))
+                    }
+                    8 => {
+                        let source: Value = serde_json::from_str(text).unwrap();
+                        let result: Value =
+                            serde_json::from_str(source["rook_source"]["content"].as_str().unwrap()).unwrap();
+                        assert_eq!(result["worker_completed"], false);
+                        assert_eq!(result["response"]["work"]["status"], "queued");
+                        None
+                    }
+                    9 => {
+                        assert!(
+                            !request
+                                .messages
+                                .iter()
+                                .any(|m| m.content.contains("Remote task receipts (sample"))
+                        );
+                        None
+                    }
                     _ => panic!("unexpected remote tool step: {text}"),
                 }
             };
@@ -292,6 +396,30 @@ async fn native_remote_tool_polls_verified_pending_work_and_bounds_new_tasks_acr
     assert_eq!(outcome.reply, "remote task coordinated");
     assert_eq!(outcome.stopped, "end_turn");
     assert_eq!(network.rook.pending_events().unwrap().len(), 1);
+    let id = network.rook.pending_events().unwrap().remove(0);
+    let log = local.transcript(session, 0, 200, 4096).unwrap();
+    let observations =
+        log.iter().filter(|e| e.label == crate::remote_agents::OBSERVATION).collect::<Vec<_>>();
+    assert_eq!(observations.len(), 5);
+    assert!(
+        observations
+            .iter()
+            .all(|e| e.internal && !e.body.contains("WAIT_FOR_REMOTE") && !e.body.contains(SECRET))
+    );
+    let through = local.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    local
+        .log(
+            session,
+            rook_store::EventKind::Compaction,
+            "test",
+            &json!({"through_seq":through,"summary":"earlier"}).to_string(),
+        )
+        .unwrap();
+    network.rook.launch_event(&id).unwrap();
+    let resumed = agent.run("/continue").await.unwrap();
+    assert_eq!(resumed.tools_called, [TOOL]);
+    assert!(network.rook.pending_events().unwrap().is_empty());
+    agent.run("A separate question.").await.unwrap();
 }
 fn fixture() -> (tempfile::TempDir, Rook, Vault) {
     let root = tempfile::tempdir().unwrap();
@@ -586,4 +714,61 @@ fn pending_peer_work_requires_the_peer_route_at_dispatch() {
     assert_eq!(rook.pending_events().unwrap(), vec![id]);
     rook.config.remote_agents.routes.insert("alpha".into());
     rook.launch_event(id).unwrap();
+}
+
+#[tokio::test]
+async fn worker_pin_is_local_and_checked_at_admission_dispatch_and_recovery() {
+    use crate::remote_agents::worker;
+    let (_root, mut rook, vault) = fixture();
+    rook.config.remote_agents.worker_models.insert("alpha".into(), "qa".into());
+    let task = Operation::Submit { text: "review".into() };
+    assert!(rook.config.validation_errors().iter().any(|e| e.contains("worker_models.alpha")));
+    assert!(send(&rook, &vault, "alpha", "job", task.clone()).is_err());
+    assert!(rook.pending_events().unwrap().is_empty());
+    let model = crate::ModelSource {
+        api: "openai".into(),
+        url: "http://127.0.0.1:12345/v1".into(),
+        model: "reviewer".into(),
+        ..Default::default()
+    };
+    let mut invalid = model.clone();
+    invalid.model = "x".repeat(257);
+    rook.config.models.insert("qa".into(), invalid);
+    assert!(send(&rook, &vault, "alpha", "job", task.clone()).is_err());
+    assert!(rook.pending_events().unwrap().is_empty());
+    rook.config.models.insert("qa".into(), model.clone());
+    let receipt = send(&rook, &vault, "alpha", "job", task).unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    assert!(!receipt.to_string().contains("12345"));
+    rook.config.models.get_mut("qa").unwrap().url = "http://127.0.0.1:33333/v1".into();
+    assert!(rook.launch_event(id).is_err());
+    rook.config.models.insert("qa".into(), model);
+    let started = rook.launch_event(id).unwrap();
+    let run = started["run"]["id"].as_str().unwrap();
+    let saved = managed::read(&rook, run).unwrap();
+    let source = saved.inbound.unwrap();
+    rook.check_worker_stage(&source).unwrap();
+    let pin = source.worker.as_ref().unwrap();
+    pin.scope(&rook.config, async {
+        assert_eq!(worker::alias().as_deref(), Some("qa"));
+        assert!(worker::authorize(None).is_err());
+        for (alias, model, ok) in
+            [("qa", "reviewer", true), ("other", "reviewer", false), ("qa", "other", false)]
+        {
+            assert_eq!(
+                worker::authorize(rook_llm::Dispatch::bounded(alias, model, false).as_ref()).is_ok(),
+                ok
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert!(worker::alias().is_none());
+    rook.config.remote_agents.worker_models.clear();
+    assert!(rook.check_worker_stage(&source).is_err());
+    rook.config.remote_agents.worker_models.insert("alpha".into(), "qa".into());
+    rook.config.models.get_mut("qa").unwrap().model = "replacement".into();
+    let result = managed::advance(&rook, run, |_| panic!("changed route must not reach agent"), |_| {}).await;
+    assert!(result.unwrap_err().to_string().contains("binding changed"));
+    assert_eq!(managed::read(&rook, run).unwrap().run.iterations, 0);
 }

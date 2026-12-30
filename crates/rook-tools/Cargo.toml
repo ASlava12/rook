@@ -8,6 +8,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 futures-util = "0.3.34"
 # Process groups, output decoding and capability filesystem I/O are used on
 # every platform; this must not become a Windows-only dependency.
@@ -31,6 +32,8 @@ toml = "1.1.4"
 tracing = "0.1.44"
 tempfile = "3.27.0"
 ulid = "3.0.0"
+tree-sitter = "0.27.3"
+tree-sitter-c = "0.24.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.180"

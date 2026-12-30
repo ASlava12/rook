@@ -602,6 +602,7 @@ pub struct AgentLoop<'a> {
     tool_cycles: std::sync::Mutex<Option<tool_cycles::Guard>>,
     tool_cycle_outcome: std::sync::Mutex<Option<[u8; 32]>>,
     pub(crate) managed_iteration: bool,
+    pub(crate) recovered_effects: std::collections::BTreeMap<String, u64>,
     fresh_cycle_instruction: bool,
     pub options: rook_proto::TurnOptions,
     effective_options: Option<rook_proto::TurnOptions>,
@@ -611,6 +612,8 @@ pub struct AgentLoop<'a> {
     equipment: crate::recipes::Equipment,
     composite_cost_unknown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     prepared_recipe: Option<crate::recipes::Prepared>,
+    pub(crate) scheduled_log: Option<String>,
+    pub(crate) model_log_path: Option<String>,
     external_executor: Option<String>,
     external_context: Option<String>,
     selected_recipe:
@@ -649,6 +652,13 @@ pub struct AgentLoop<'a> {
     /// then, which is a whole session and is what a loop that has not run yet
     /// should say.
     began_at_seq: u64,
+    // None until a pre-dispatch file refusal. Count only refusals that
+    // contributed a name to TurnOutcome::tools_called.
+    denied_writes: std::sync::Mutex<Option<usize>>,
+    // In-memory lineage of this live delegation only. Never infer ancestry
+    // from a copied transcript, a session fork or an independent verifier.
+    refusal_ancestors: Vec<u128>,
+    unapplied_edits: std::sync::atomic::AtomicUsize,
     continued_request: Option<std::sync::Arc<crate::execution::ContinuedRequest>>,
     /// A language server being fetched while the turn runs. It is a minute of
     /// npm or a release download, it serves from the next session on, and it
@@ -877,6 +887,7 @@ impl<'a> AgentLoop<'a> {
             tool_cycles: Default::default(),
             tool_cycle_outcome: Default::default(),
             managed_iteration: false,
+            recovered_effects: Default::default(),
             fresh_cycle_instruction: false,
             options: Default::default(),
             effective_options: None,
@@ -884,6 +895,8 @@ impl<'a> AgentLoop<'a> {
             recipe_skill: None,
             equipment: Default::default(),
             composite_cost_unknown: Default::default(),
+            scheduled_log: None,
+            model_log_path: None,
             external_executor: None,
             external_context: None,
             prepared_recipe: None,
@@ -908,6 +921,9 @@ impl<'a> AgentLoop<'a> {
             session_context: std::sync::Mutex::new(None),
             prompt_context: None,
             began_at_seq: 0,
+            denied_writes: Default::default(),
+            refusal_ancestors: Vec::new(),
+            unapplied_edits: Default::default(),
             continued_request: None,
             problems_before: Default::default(),
             installing: Default::default(),
@@ -1197,22 +1213,120 @@ impl<'a> AgentLoop<'a> {
         prompt: &str,
         mut on_progress: F,
     ) -> Result<TurnOutcome> {
-        let original_provider = self.provider.clone();
-        let original_limits = (self.max_steps, self.max_turn_tokens, self.max_turn_secs);
-        let outcome = Box::pin(self.run_once(prompt, &mut on_progress)).await?;
-        if self.depth == 0
-            && !self.checking
-            && crate::agent::finished(&outcome.stopped)
-            && self.managed_work.is_none()
-            && crate::message_queue::followups::ready(self.rook, self.session)?
+        // A new frontend can have broader defaults than the phone whose task
+        // it is resuming. Use a separate loop so the local policy and equipment
+        // remain intact for the caller's next independent instruction.
+        let mut restricted;
+        let agent = if !self.policy.is_fixed_read_only()
+            && (carrying_on(prompt) || prompt == CARRY_ON || self.reserved_execution.is_some())
+            && self.rook.store.replay_boundary(self.session)?.phone
         {
-            let mut next = self.continuation(original_provider);
+            restricted = Box::new(Self::new(self.rook, self.provider.clone(), self.session));
+            restricted.policy = std::sync::Arc::new(Policy::fixed_read_only());
+            restricted.submission_key = self.submission_key.clone();
+            restricted.reserved_execution = self.reserved_execution.take();
+            restricted.observer = self.observer.clone();
+            restricted.equipment = self.equipment.clone();
+            restricted.options = self.options.clone();
+            restricted.effort = self.effort;
+            restricted.max_steps = self.max_steps;
+            restricted.max_turn_tokens = self.max_turn_tokens;
+            restricted.max_turn_secs = self.max_turn_secs;
+            restricted.as_mut()
+        } else {
+            self
+        };
+        let original_provider = agent.provider.clone();
+        let original_limits = (agent.max_steps, agent.max_turn_tokens, agent.max_turn_secs);
+        let ledger = if (agent.options.team.is_some() || (agent.team_tasks && agent.team_name.is_some()))
+            && crate::team_budget::current().is_none()
+        {
+            agent.rook.config.agent.team_budget_usd.map(crate::team_budget::Ledger::new).transpose()?
+        } else {
+            None
+        };
+        let previous = if let Some(team) = &agent.options.team {
+            team.validate().map_err(|why| CoreError::Other(why.into()))?;
+            if agent.depth != 0
+                || agent.checking
+                || agent.review_only
+                || agent.managed_work.is_some()
+                || agent.policy.is_fixed_read_only()
+                || agent.options.recipe.is_some()
+                || (team.role.is_some()
+                    && (agent.options.output.is_some() || agent.options.output_schema.is_some()))
+            {
+                return Err(CoreError::Other("team selection requires an ordinary local prompt without recipes or direct-role output contracts".into()));
+            }
+            if let Some(role) = &team.role
+                && !agent.rook.config.agent.team_roles.is_empty()
+                && !agent.rook.config.agent.team_roles.contains_key(role)
+            {
+                return Err(CoreError::Other(format!("unknown team role {role}")));
+            }
+            let old = (
+                agent.team_tasks,
+                agent.team_name.replace(team.name.clone()),
+                std::mem::replace(&mut agent.direct_role, team.role.clone()),
+            );
+            agent.team_tasks = true;
+            Some(old)
+        } else {
+            None
+        };
+        let board = agent.team_name.clone();
+        let running = Box::pin(agent.run_once(prompt, &mut on_progress));
+        let result = if let Some(budget) = &ledger { budget.scope(running).await } else { running.await };
+        if let Some(old) = previous {
+            (agent.team_tasks, agent.team_name, agent.direct_role) = old;
+        }
+        if let (Some(budget), Some(board)) = (ledger, board) {
+            let summary = budget.report();
+            agent.rook.log(
+                agent.session,
+                rook_store::EventKind::Note,
+                "rook:team-budget:v1",
+                &serde_json::json!({"team":board,"unit":"nano-USD","report":summary}).to_string(),
+            )?;
+            if let Err(why) = agent.mailboxes.save_budget(agent.rook, &board, summary) {
+                tracing::warn!("could not cache team budget on board: {why}");
+            }
+        }
+        let outcome = result?;
+        if agent.depth == 0
+            && !agent.checking
+            && crate::agent::finished(&outcome.stopped)
+            && agent.managed_work.is_none()
+            && crate::message_queue::followups::ready(agent.rook, agent.session)?
+        {
+            let mut next = agent.continuation(original_provider);
             (next.max_steps, next.max_turn_tokens, next.max_turn_secs) = original_limits;
             if let Some(followed) = next.run_followups(&mut on_progress).await? {
                 return Ok(followed);
             }
         }
         Ok(outcome)
+    }
+
+    // A read-only risk label alone is insufficient for a remote chat. External
+    // servers and hooks can start processes even when answering a read request.
+    // Apply this before recipe preparation on every turn, including checkers
+    // and resumed follow-ups. Intersect with any narrower caller restrictions.
+    fn restrict_phone_tools(&mut self, prompt: &str) -> Result<()> {
+        let gates = Hooks::phone_gates(&self.rook.config.hooks, prompt)
+            .ok_or_else(|| CoreError::Other("phone prompt requires local hook checks".into()))?;
+        let mut allowed = crate::recipes::Equipment::default();
+        allowed.tools = Some(
+            ["read_file", "list_dir", "search", PLAN, request_reader::TOOL]
+                .into_iter()
+                .filter(|name| !gates.has_matching(crate::hooks::Event::PreTool, name))
+                .map(str::to_owned)
+                .collect(),
+        );
+        allowed.mcp = Some(Default::default());
+        self.equipment = self.equipment.intersect(&allowed);
+        self.hooks = std::sync::Arc::new(Hooks::compile(&[]).0);
+        Ok(())
     }
 
     async fn run_once<F: FnMut(Progress<'_>)>(
@@ -1230,6 +1344,14 @@ impl<'a> AgentLoop<'a> {
             self.effort = effort;
         }
         let _workspace = crate::worktrees::Lease::acquire(&self.rook.workspace, false)?;
+        if self.policy.is_fixed_read_only() {
+            if self.options.recipe.is_some() || !self.options.attachments.is_empty() {
+                return Err(CoreError::Other(
+                    "Start a new local request to use recipes or attachments after a phone turn.".into(),
+                ));
+            }
+            self.restrict_phone_tools(prompt)?;
+        }
         let prepared_prompt = self.prepare_recipe(prompt)?;
         self.fresh_cycle_instruction = !self.managed_iteration
             && !(prepared_prompt.is_none() && (carrying_on(prompt) || prompt == CARRY_ON));
@@ -1268,6 +1390,8 @@ impl<'a> AgentLoop<'a> {
             on_progress(Progress::Turn { id: journal.turn() });
         }
         self.execution = Some(std::sync::Arc::downgrade(&journal));
+        self.denied_writes = Default::default();
+        self.unapplied_edits = Default::default();
         if self.mailbox_parent.is_none() {
             self.mailboxes = messaging::Mailboxes::new(&self.rook.config.agent);
             if self.team_tasks
@@ -1292,6 +1416,9 @@ impl<'a> AgentLoop<'a> {
         // The nested model/tool future is large in debug builds. Keep it off
         // the caller's future so a native delegated turn fits Windows' stack.
         let run = async {
+            if self.scheduled_log.is_some() && self.external_executor.is_some() {
+                return Err(CoreError::Other("Scheduled log summaries require local execution".into()));
+            }
             if self.external_executor.is_some() {
                 Box::pin(self.run_acp(prompt, &mut on_progress)).await.map(|outcome| (outcome, false))
             } else {
@@ -1340,6 +1467,7 @@ impl<'a> AgentLoop<'a> {
             && self.managed_work.is_none()
             && crate::agent::finished(&outcome.stopped)
             && outcome.open_questions.is_empty()
+            && !self.policy.is_fixed_read_only()
             && self.rook.config.learning.automatic
             && let Err(error) = self
                 .rook
@@ -1390,7 +1518,7 @@ impl<'a> AgentLoop<'a> {
             }
         }
         self.init_tool_cycles()?;
-        let (mut messages, mut source_manifest) = self.request_messages(prompt)?;
+        let (mut messages, mut source_manifest, mut layout) = self.request_messages(prompt)?;
         let mut saved_checker_evidence = None;
         let mut outcome = TurnOutcome {
             steps: 0,
@@ -1423,6 +1551,41 @@ impl<'a> AgentLoop<'a> {
         );
         let mut carrying = tokio::time::interval(std::time::Duration::from_millis(200));
 
+        // A fixed report is itself the requested deliverable. Dispatch the
+        // read through the normal permission, hook and journal boundaries.
+        if let Some(path) = self.scheduled_log.as_ref() {
+            if !self.policy.is_scheduled()
+                || self.policy.stance() != rook_tools::policy::Stance::ReadOnly
+                || self.managed_work.is_none()
+                || self.depth != 0
+                || self.checking
+                || self.review_only
+                || self.direct_role.is_some()
+                || !self.tool_specs().iter().any(|t| t.name == "read_file")
+                || self.managed_stopped()?
+            {
+                return Err(CoreError::Other("Scheduled log summary is unavailable in this turn".into()));
+            }
+            let call = rook_llm::ToolCall {
+                id: format!("log-{}", rook_store::format_session_id(rook_store::new_session_id())),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path":path,"summary":"errors_24h"}),
+            };
+            let mut shown = call.clone();
+            shown.arguments["path"] = self.vault.redact(path).into();
+            on_progress(Progress::Delta(&Delta::ToolCall(shown)));
+            let (result, failed, result_seq) =
+                self.dispatch_recorded(&call, &mut outcome, &mut on_progress, &crew, &mut nursery).await?;
+            let failed = failed || result_seq.is_none() || result.is_empty() || result.len() > 16384;
+            on_progress(Progress::ToolDone { name: "read_file", failed, result_seq });
+            outcome.steps = 1;
+            outcome.reply = self.vault.redact(&result);
+            outcome.stopped = if failed { "blocked" } else { "scheduled_log_ready" }.into();
+            self.rook.log(self.session, EventKind::AssistantMessage, "log summary", &outcome.reply)?;
+            on_progress(Progress::Delta(&Delta::Text(outcome.reply.clone())));
+            return Ok((outcome, failed));
+        }
+
         // A user-selected worker gets the actual request. Keep dispatch, hooks,
         // policy, journal, progress and child accounting on the normal tool path.
         // No coordinator inference and no fallback to another worker on failure.
@@ -1437,11 +1600,14 @@ impl<'a> AgentLoop<'a> {
             {
                 return Err(CoreError::Other("direct role unavailable for this turn".into()));
             }
-            let call = rook_llm::ToolCall {
+            let mut call = rook_llm::ToolCall {
                 id: format!("direct-{}", rook_store::format_session_id(rook_store::new_session_id())),
                 name: DELEGATE.into(),
                 arguments: serde_json::json!({"tasks":[{"role":role,"task":prompt}],"context":"none","care":"careful"}),
             };
+            if self.rook.config.agent.team_roles.get(role).is_some_and(|p| p.worktree) {
+                call.arguments["isolation"] = "worktree".into();
+            }
             let mut shown = call.clone();
             shown.arguments["tasks"][0]["task"] = self.vault.redact(prompt).into();
             on_progress(Progress::Delta(&Delta::ToolCall(shown)));
@@ -1468,15 +1634,19 @@ impl<'a> AgentLoop<'a> {
         let mut asked_to_go_on = false;
         let mut handed_left = false;
         let mut cycle_warning_reported = false;
+        let mut vary_reads = false;
         let mut reads = crate::results::ReadWindow::default();
         let mut stuck = false;
         let mut checked_goal = false;
         let mut open_goal_check: Option<checks::GoalRejection> = None;
-        let mut latest_user_instruction = original
-            .as_ref()
-            .filter(|request| !request.corrections.is_empty())
-            .map(|request| request.corrections.join("\n\n"));
+        let mut corrections = crate::completion::Corrections::default();
+        if let Some(request) = &original {
+            for text in &request.corrections {
+                corrections.accept(text);
+            }
+        }
         let mut completion_retries = 0;
+        let mut reminder = crate::completion::CONTINUE.to_owned();
         let mut worth_compacting = true;
         // Once per turn: an endpoint that refuses the length twice is not
         // refusing an assumption, and summarising again would spend a call to
@@ -1484,6 +1654,8 @@ impl<'a> AgentLoop<'a> {
         let mut shrunk = false;
         let mut retried_output = false;
         let mut confirm_completion = false;
+        let mut revise_echo = false;
+        let mut echo_seen = false;
         let limits = &self.rook.config.agent;
         let mut step_limit = self.max_steps;
         let auto_steps = limits.auto_max_steps
@@ -1544,9 +1716,9 @@ impl<'a> AgentLoop<'a> {
             // one place a user message may go, and it is what makes a turn
             // steerable instead of only stoppable.
             let incoming = self.incoming()?;
-            if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
+            if self.hear_all(incoming, &mut messages, &mut on_progress, &mut corrections)? {
                 reads = crate::results::ReadWindow::default();
-                crate::completion::remember_instruction(&mut latest_user_instruction, instruction);
+                vary_reads = false;
                 checked_goal = false;
                 open_goal_check = None;
                 completion_retries = 0;
@@ -1567,7 +1739,7 @@ impl<'a> AgentLoop<'a> {
                     break;
                 }
                 if changed {
-                    (messages, source_manifest) = self.request_messages(prompt)?;
+                    (messages, source_manifest, layout) = self.request_messages(prompt)?;
                     input_overhead = 0;
                     worth_compacting = true;
                 }
@@ -1585,13 +1757,19 @@ impl<'a> AgentLoop<'a> {
                 checked_window = false;
                 // Tool mode, context sources and cache marks belong to the
                 // selected physical model, so rebuild before budgeting it.
-                (messages, source_manifest) = self.request_messages(prompt)?;
+                (messages, source_manifest, layout) = self.request_messages(prompt)?;
             }
 
             let native_tools = self.native_tools();
             let (mut advertised, mut focused) =
-                self.step_catalog(latest_user_instruction.as_deref().unwrap_or(prompt), &outcome);
-            if confirm_completion {
+                self.step_catalog(corrections.history.as_deref().unwrap_or(prompt), &outcome);
+            // Offer a single decision without read_file after a repeated
+            // lookup. Rebuilding the catalog after compaction restores it
+            // immediately because earlier evidence may no longer be present.
+            if std::mem::take(&mut vary_reads) && native_tools && advertised.len() > 1 {
+                advertised.retain(|spec| spec.name != "read_file");
+            }
+            if confirm_completion || revise_echo {
                 advertised.clear();
             }
             let live_window = self.provider.live_context_window();
@@ -1612,7 +1790,7 @@ impl<'a> AgentLoop<'a> {
             }
             needs_live_window_refresh = false;
             if completion_retries > 0 {
-                crate::completion::remind(&mut messages);
+                crate::completion::remind(&mut messages, &reminder);
             }
             // Prompted tools wrap calls and observations as JSON. Measure the
             // finished messages and reuse them unless the history changes.
@@ -1640,7 +1818,13 @@ impl<'a> AgentLoop<'a> {
             }
             let compacted = worth_compacting
                 && (self.budget.needs_compaction(used_before_compaction) || too_many_images)
-                && self.compact(Some(self.began_at_seq), tool_tokens).await;
+                && self
+                    .compact(
+                        Some(self.began_at_seq),
+                        tool_tokens,
+                        layout.fixed_tokens.saturating_add(input_overhead),
+                    )
+                    .await;
             if compacted {
                 outcome.compactions += 1;
                 // Rebuilt the same way it was built, not a shorter way: this
@@ -1648,13 +1832,13 @@ impl<'a> AgentLoop<'a> {
                 // so what sits beside the prompt — the date, and whatever was
                 // recalled — vanished at the first compaction. It also made the
                 // guard below believe the summary had shrunk something.
-                (messages, source_manifest) = self.request_messages(prompt)?;
+                (messages, source_manifest, layout) = self.request_messages(prompt)?;
                 // Compaction can make the read_request paging tool available.
                 (advertised, focused) =
-                    self.step_catalog(latest_user_instruction.as_deref().unwrap_or(prompt), &outcome);
+                    self.step_catalog(corrections.history.as_deref().unwrap_or(prompt), &outcome);
                 tool_tokens = schema_cost(&advertised);
                 if completion_retries > 0 {
-                    crate::completion::remind(&mut messages);
+                    crate::completion::remind(&mut messages, &reminder);
                 }
                 input_overhead = 0;
                 prepared = None;
@@ -1672,7 +1856,7 @@ impl<'a> AgentLoop<'a> {
                         outcome.compactions, outcome.steps, self.budget.window
                     );
                     self.rook.log(self.session, EventKind::Note, "compaction", &said).ok();
-                    self.report(Reported::Open(said));
+                    self.report_adjustment(said);
                 }
             }
 
@@ -1702,7 +1886,7 @@ impl<'a> AgentLoop<'a> {
             };
             let usable = self.budget.usable();
             let fixed = tool_tokens.saturating_add(input_overhead);
-            let estimated = if estimated.saturating_add(input_overhead) > usable && fixed < usable {
+            let estimated = if fixed < usable {
                 // Only stored tool output can give up room here. Keep the
                 // user's instructions, schemas and reserved generation space.
                 fit_tool_results(
@@ -1711,18 +1895,55 @@ impl<'a> AgentLoop<'a> {
                     native_tools,
                     usable - fixed,
                     estimated - tool_tokens,
+                    input_overhead,
                 )
                 .saturating_add(tool_tokens)
             } else {
                 estimated
             };
-            let used = estimated.saturating_add(input_overhead);
+            let base_used = estimated.saturating_add(input_overhead);
+            let mut used = base_used;
+            let mut distribution = layout.allocation(&messages, &request, tool_tokens, used);
             if compacted {
                 worth_compacting = used < used_before_compaction;
             }
-            // Fit optional parent evidence after budgeting the checker's own
-            // history so new tool results can take priority on the next step.
             let mut request_sources = source_manifest.clone();
+            // The core request takes priority. Optional recall cannot force
+            // compaction, shorten a result or displace checker evidence.
+            let mut recall_budget = None;
+            let memory = &self.rook.config.memory;
+            if memory.enabled
+                && memory.context_budget_tokens > 0
+                && !self.policy.is_fixed_read_only()
+                && self.checker_evidence.is_none()
+                && !confirm_completion
+                && !revise_echo
+            {
+                let overhead = input_overhead.max(budget::quoting_cost(&request));
+                let occupied = estimated.saturating_add(overhead);
+                distribution.plan(&self.budget, memory.context_budget_tokens);
+                let mut allocation = crate::context::RecallBudget {
+                    window: self.budget.window,
+                    reserve_output: self.budget.reserve_output,
+                    threshold: self.budget.threshold(),
+                    messages: estimated.saturating_sub(tool_tokens),
+                    native_schemas: tool_tokens,
+                    overhead,
+                    allowance: self.budget.memory_allowance(distribution.targets.memory, occupied),
+                    included: 0,
+                };
+                if let Some((with_memory, tokens)) =
+                    layout.fit_memory(self, prompt, &mut messages, &mut allocation)
+                {
+                    request_sources.add("memory", "recalled facts", "local memory", "included", tokens, None);
+                    request = with_memory;
+                    used = measure(&request.messages).saturating_add(fixed);
+                }
+                recall_budget = Some(allocation);
+            }
+            distribution.memory = used.saturating_sub(base_used);
+            let after_recall = used;
+            // Fit optional parent evidence after the checker's own history.
             let used = if let Some(evidence) = &self.checker_evidence {
                 if let Some((fitted, source)) = evidence.fit(
                     &messages,
@@ -1758,7 +1979,14 @@ impl<'a> AgentLoop<'a> {
             } else {
                 used
             };
-            let used = if confirm_completion {
+            distribution.results += used.saturating_sub(after_recall);
+            let after_evidence = used;
+            let used = if revise_echo {
+                request.messages.push(Message::user(
+                    "Your previous reply copied a tool result. Return only the requested findings in the user's language, using the evidence already supplied. Do not copy raw records, secrets, tool wrappers or call tools. If evidence is insufficient, say what is missing."
+                ));
+                measure(&request.messages).saturating_add(tool_tokens).saturating_add(input_overhead)
+            } else if confirm_completion {
                 request.messages.push(Message::user(
                     "Your previous response ended inside [thinking]. Is the user's task complete? Based on the existing evidence, give the requested final answer in the requested format if complete. Otherwise say what remains unverified or unfinished. Do not repeat actions, call tools or include a thinking block."
                 ));
@@ -1766,6 +1994,13 @@ impl<'a> AgentLoop<'a> {
             } else {
                 used
             };
+            distribution.task += used.saturating_sub(after_evidence);
+            if recall_budget.is_none() {
+                distribution.plan(&self.budget, 0);
+            }
+            // Calibrate against the request actually sent. Otherwise memory
+            // and checker evidence would be charged again on the next step.
+            let estimated = used.saturating_sub(input_overhead);
             on_progress(Progress::Context { used, size: self.budget.window });
             // The default reserve guides compaction. If the remaining prompt fits,
             // spend only the actual space left for output.
@@ -1802,7 +2037,7 @@ impl<'a> AgentLoop<'a> {
                 ));
             }
             let format_revision = open_goal_check.as_ref().is_some_and(checks::GoalRejection::format_only);
-            if format_revision || confirm_completion {
+            if format_revision || confirm_completion || revise_echo {
                 advertised.clear();
             }
             if native_tools {
@@ -1812,6 +2047,7 @@ impl<'a> AgentLoop<'a> {
                 request.temperature = Some(0.0);
             }
             request.effort = Some(self.effort);
+            request.context_limit = Some(self.budget.window);
             request.max_output_tokens = output_budget;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             // How long this endpoint may be silent before it is given up on —
@@ -1842,6 +2078,8 @@ impl<'a> AgentLoop<'a> {
                 request_sources,
             );
             catalog.messages = Some(message_counts);
+            catalog.recall_budget = recall_budget;
+            catalog.allocation = Some(distribution);
             let mut body = serde_json::to_string(&catalog)?;
             while body.len() > crate::context::REQUEST_CATALOG_MAX_BYTES {
                 if catalog.tools.pop().is_some() {
@@ -1942,7 +2180,7 @@ impl<'a> AgentLoop<'a> {
                 confirm_completion = true;
                 let note = format!("{reason}. Asking once whether the task is complete.");
                 self.rook.log(self.session, EventKind::Note, "output retry", &note)?;
-                self.report(Reported::Open(note));
+                self.report_adjustment(note);
                 continue;
             }
             let assembler = match assembled {
@@ -1980,10 +2218,17 @@ impl<'a> AgentLoop<'a> {
                     self.rook
                         .log(self.session, EventKind::Note, "window", &format!("{said}\n{refusal}"))
                         .ok();
-                    self.report(Reported::Open(said));
-                    if self.compact(Some(self.began_at_seq), tool_tokens).await {
+                    self.report_adjustment(said);
+                    if self
+                        .compact(
+                            Some(self.began_at_seq),
+                            tool_tokens,
+                            layout.fixed_tokens.saturating_add(input_overhead),
+                        )
+                        .await
+                    {
                         outcome.compactions += 1;
-                        (messages, source_manifest) = self.request_messages(prompt)?;
+                        (messages, source_manifest, layout) = self.request_messages(prompt)?;
                     }
                     input_overhead = 0;
                     continue;
@@ -2023,6 +2268,14 @@ impl<'a> AgentLoop<'a> {
             let route_complete = unconfirmed.is_none();
             let route_usage_reported = assembler.usage_reported();
             let mut response = assembler.finish();
+            let echoed = self.screen_report() && crate::sources::tool_result_echo(&response.message.content);
+            if echoed {
+                // Preserve billing and route metadata, never replay the envelope
+                // as assistant speech or adopt calls embedded in the observation.
+                response.message.content.clear();
+                response.message.reasoning.clear();
+                response.message.tool_calls.clear();
+            }
             // Read back either way. Without native tools the object is the
             // only way a call arrives; with them, a small model still writes
             // one as text some of the time, and the turn ended with nothing
@@ -2033,7 +2286,7 @@ impl<'a> AgentLoop<'a> {
                     |tools| tools.iter().any(|t| t == name),
                 )
             };
-            if route_complete && response.stop_reason.allows_tool_calls() {
+            if !echoed && route_complete && response.stop_reason.allows_tool_calls() {
                 rook_llm::prompted::adopt(&mut response, offered);
                 // And in the thinking, where one arrived: a model that writes its
                 // call in `reasoning_content` and nothing in `content` ended the
@@ -2046,6 +2299,15 @@ impl<'a> AgentLoop<'a> {
                 response.message.reasoning.clear();
             }
 
+            let revision_call = revise_echo && !response.message.tool_calls.is_empty();
+            if revision_call {
+                response.message.tool_calls.clear();
+                response.message.reasoning.clear();
+                response.message.content.clear();
+            }
+            if self.screen_report() && response.message.has_visible_text() {
+                on_progress(Progress::Delta(&Delta::Text(response.message.content.clone())));
+            }
             if confirm_completion && !response.message.tool_calls.is_empty() {
                 return Err(CoreError::Other(
                     "Expected a completion report. No tools were run for the confirmation.".into(),
@@ -2061,7 +2323,7 @@ impl<'a> AgentLoop<'a> {
                 step_limit = step_limit.saturating_add(step_limit.min(100));
                 let note = format!("Auto · max_steps {} → {step_limit} for this turn", self.max_steps);
                 self.rook.log(self.session, EventKind::Note, "auto", &note)?;
-                self.report(Reported::Open(note));
+                self.report_adjustment(note);
             }
             // A format-only retry must never replay a side effect, even if a
             // provider emits a call that was not offered.
@@ -2177,6 +2439,42 @@ impl<'a> AgentLoop<'a> {
                 self.rook.log(self.session, EventKind::Note, "model incomplete", &note)?;
                 return Err(CoreError::Other(note));
             }
+
+            // The provider may report the full cost only at the end of the
+            // stream. Record the charge above, then stop before any new effects,
+            // classifier request or other inference on an exhausted run.
+            if let Some(reason) = self.managed_limit(&outcome) {
+                outcome.stopped = reason.into();
+                outcome.reply =
+                    format!("Managed task reached its {reason} limit. No further actions were started.");
+                self.rook.log(self.session, EventKind::Note, reason, &outcome.reply)?;
+                break;
+            }
+            if echoed || revision_call {
+                outcome.reply.clear();
+                if echoed
+                    && !echo_seen
+                    && response.stop_reason.allows_tool_calls()
+                    && outcome.steps < step_limit
+                    && !self.overspent(&outcome)
+                    && !self.out_of_time()
+                {
+                    echo_seen = true;
+                    revise_echo = true;
+                    self.rook.log(
+                        self.session,
+                        EventKind::Note,
+                        "report retry",
+                        "Tool result echoed. Requesting findings without tools.",
+                    )?;
+                    continue;
+                }
+                outcome.stopped = "blocked".into();
+                outcome.reply = "The model did not provide a report after reading the evidence. No tool output was published as a report.".into();
+                self.rook.log(self.session, EventKind::Note, "report incomplete", &outcome.reply)?;
+                return Ok((outcome, true));
+            }
+            revise_echo = false;
 
             // What goes back to the model at the next step, thinking and all.
             // A provider with a place of its own for it — Anthropic signs
@@ -2345,7 +2643,7 @@ impl<'a> AgentLoop<'a> {
                         let decision = self
                             .completion_check(
                                 task,
-                                latest_user_instruction.as_deref().unwrap_or(task),
+                                corrections.history.as_deref().unwrap_or(task),
                                 &response.message.content,
                                 &mut outcome,
                                 did_something,
@@ -2361,11 +2659,7 @@ impl<'a> AgentLoop<'a> {
                         }
                         if !said.is_empty() {
                             messages.push(carried.clone());
-                            if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
-                                crate::completion::remember_instruction(
-                                    &mut latest_user_instruction,
-                                    instruction,
-                                );
+                            if self.hear_all(said, &mut messages, &mut on_progress, &mut corrections)? {
                                 checked_goal = false;
                                 open_goal_check = None;
                                 completion_retries = 0;
@@ -2373,8 +2667,53 @@ impl<'a> AgentLoop<'a> {
                             }
                             continue;
                         }
-                        let progress_only = matches!(decision, Ok(crate::completion::Action::Continue));
-                        if progress_only {
+                        // A successful dispatch, including delegation into a worktree,
+                        // does not establish that the parent received all outputs.
+                        // Managed runs review their original goal separately. A turn
+                        // output contract writes its own file after classification.
+                        let missing = if matches!(decision, Ok(crate::completion::Action::Finish))
+                            && self.managed_work.is_none()
+                            && self.options.output.is_none()
+                            && original.as_ref().is_none_or(|request| !request.excerpt)
+                        {
+                            corrections.output_request(task).and_then(|request| {
+                                crate::completion::missing_local_file(&self.tool_ctx, request)
+                            })
+                        } else {
+                            None
+                        };
+                        let decision = if missing.is_some() {
+                            if original.as_ref().is_some_and(|request| request.refused_change)
+                                || crate::completion::write_refused_since(
+                                    self.rook,
+                                    self.session,
+                                    self.began_at_seq,
+                                )?
+                            {
+                                Ok(crate::completion::Action::DeniedWrite)
+                            } else {
+                                Ok(crate::completion::Action::UnsupportedWrite)
+                            }
+                        } else {
+                            decision
+                        };
+                        // A failed or blocked classifier must stop the turn, but
+                        // it cannot make a contradicted file claim publishable.
+                        // Preserve the original stop reason and never retry here.
+                        let unverified = matches!(decision, Err(_) | Ok(crate::completion::Action::Blocked))
+                            && self.completion_activity(task, &outcome).contradicts_write(
+                                task,
+                                corrections.history.as_deref().unwrap_or(task),
+                                &response.message.content,
+                            );
+                        let hide_draft = unverified
+                            || matches!(
+                                decision,
+                                Ok(crate::completion::Action::Continue
+                                    | crate::completion::Action::UnsupportedWrite
+                                    | crate::completion::Action::DeniedWrite)
+                            );
+                        if hide_draft {
                             self.rook.log(
                                 self.session,
                                 EventKind::Note,
@@ -2384,14 +2723,17 @@ impl<'a> AgentLoop<'a> {
                         }
                         match decision {
                             Ok(crate::completion::Action::Finish) => {}
-                            Ok(crate::completion::Action::Continue) if completion_retries < 2 => {
+                            Ok(
+                                action @ (crate::completion::Action::Continue
+                                | crate::completion::Action::UnsupportedWrite),
+                            ) if completion_retries < 2 => {
+                                reminder = if action == crate::completion::Action::UnsupportedWrite {
+                                    missing.unwrap_or_else(|| crate::completion::CHECK_WRITE.to_owned())
+                                } else {
+                                    crate::completion::CONTINUE.to_owned()
+                                };
                                 completion_retries += 1;
-                                self.rook.log(
-                                    self.session,
-                                    EventKind::Note,
-                                    "completion",
-                                    crate::completion::CONTINUE,
-                                )?;
+                                self.rook.log(self.session, EventKind::Note, "completion", &reminder)?;
                                 // Keep completed tool exchanges in context. Replaying a progress
                                 // draft and its reasoning steers the retry toward another promise.
                                 outcome.reply.clear();
@@ -2399,6 +2741,12 @@ impl<'a> AgentLoop<'a> {
                             }
                             decision => {
                                 let (stopped, note) = match decision {
+                                    Ok(crate::completion::Action::DeniedWrite) => (
+                                        "blocked", missing.map_or_else(|| crate::completion::DENIED_WRITE.to_owned(), |note| format!("{} {note}", crate::completion::REFUSAL_REVIEW)),
+                                    ),
+                                    Ok(crate::completion::Action::UnsupportedWrite) => (
+                                        "incomplete", missing.unwrap_or_else(|| crate::completion::WRITE_UNVERIFIED.to_owned()),
+                                    ),
                                     Ok(crate::completion::Action::Blocked) => (
                                         "blocked",
                                         "the model reported a refusal or blocker; requested work remains unchecked or incomplete".to_owned(),
@@ -2424,7 +2772,9 @@ impl<'a> AgentLoop<'a> {
                                     outcome.open_questions.push(checks::UNCHECKED_PLAN.into());
                                 }
                                 self.rook.log(self.session, EventKind::Note, stopped, &note)?;
-                                if progress_only {
+                                if unverified {
+                                    outcome.reply = crate::completion::WRITE_UNVERIFIED.into();
+                                } else if hide_draft {
                                     outcome.reply.clone_from(&note);
                                 }
                                 self.report(Reported::Open(note));
@@ -2432,7 +2782,7 @@ impl<'a> AgentLoop<'a> {
                                     rejection.explain(&mut outcome);
                                     return Ok((outcome, true));
                                 }
-                                return Ok((outcome, progress_only));
+                                return Ok((outcome, hide_draft));
                             }
                         }
                     }
@@ -2494,21 +2844,18 @@ impl<'a> AgentLoop<'a> {
                         let review = checks::GoalReview {
                             goal: goal.as_deref().unwrap_or(task),
                             turn: goal.as_ref().map(|_| task),
-                            latest: latest_user_instruction.as_deref(),
+                            latest: corrections.history.as_deref(),
                             reply: Some(&response.message.content),
                         };
-                        let (report, verdict) = self.goal_check(review, &mut outcome, &mut on_progress).await;
+                        let (report, verdict, stopped_remote) =
+                            self.goal_check(review, &mut outcome, &mut on_progress).await;
                         let said = self.incoming()?;
                         if !said.is_empty() {
                             messages.push(carried.clone());
-                            if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
+                            if self.hear_all(said, &mut messages, &mut on_progress, &mut corrections)? {
                                 self.rook
                                     .log(self.session, EventKind::Note, "goal check superseded", &report)
                                     .ok();
-                                crate::completion::remember_instruction(
-                                    &mut latest_user_instruction,
-                                    instruction,
-                                );
                                 checked_goal = false;
                                 open_goal_check = None;
                                 completion_retries = 0;
@@ -2519,6 +2866,25 @@ impl<'a> AgentLoop<'a> {
                             messages.pop();
                         }
                         self.rook.log(self.session, EventKind::Note, "goal check", &report).ok();
+                        // A stopped worker may be expected (e.g. a status inquiry).
+                        // Require an actual verdict before presenting the draft as
+                        // final. Never repeat a peer action to resolve uncertainty.
+                        if !matches!(verdict, Some("holds" | "fails"))
+                            && let Some(summary) = stopped_remote
+                        {
+                            self.rook.log(
+                                self.session,
+                                EventKind::Note,
+                                crate::completion::PROGRESS_DRAFT,
+                                &recorded.seq.to_string(),
+                            )?;
+                            outcome.stopped = "goal_unresolved".into();
+                            outcome.reply = format!(
+                                "Remote work stopped and the parent goal could not be verified.\n{summary}"
+                            );
+                            outcome.open_questions.push(format!("{}\n{report}", outcome.reply));
+                            return Ok((outcome, true));
+                        }
                         if format_revision && verdict != Some("holds") {
                             outcome.stopped = "goal_unresolved".into();
                             checks::GoalRejection { draft: None, report }.explain(&mut outcome);
@@ -2608,7 +2974,12 @@ impl<'a> AgentLoop<'a> {
                         completion_retries > 0 && (cut || !finished(&outcome.stopped) || !has_answer);
                     if unfinished_progress && finished(&outcome.stopped) {
                         outcome.stopped = "incomplete".into();
-                        outcome.reply = crate::completion::UNFINISHED.into();
+                        outcome.reply = if reminder != crate::completion::CONTINUE {
+                            crate::completion::WRITE_UNVERIFIED
+                        } else {
+                            crate::completion::UNFINISHED
+                        }
+                        .into();
                         self.rook.log(self.session, EventKind::Note, "incomplete", &outcome.reply)?;
                         self.report(Reported::Open(outcome.reply.clone()));
                     }
@@ -2632,8 +3003,7 @@ impl<'a> AgentLoop<'a> {
                     return Ok((outcome, incomplete_call.is_some() || unfinished_progress));
                 }
                 messages.push(carried.clone());
-                if let Some(instruction) = self.hear_all(said, &mut messages, &mut on_progress)? {
-                    crate::completion::remember_instruction(&mut latest_user_instruction, instruction);
+                if self.hear_all(said, &mut messages, &mut on_progress, &mut corrections)? {
                     checked_goal = false;
                     open_goal_check = None;
                     completion_retries = 0;
@@ -2657,6 +3027,13 @@ impl<'a> AgentLoop<'a> {
                     outcome.stopped = "work_paused".into();
                     break 'turn;
                 }
+                // Earlier calls in a batch can consume time or child tokens.
+                if let Some(reason) = self.managed_limit(&outcome) {
+                    outcome.stopped = reason.into();
+                    outcome.reply = format!("Managed task reached its {reason} limit during tool execution.");
+                    self.rook.log(self.session, EventKind::Note, reason, &outcome.reply)?;
+                    break 'turn;
+                }
                 // The same call answered the same way twice is a loop, not a
                 // question: a model verified one claim five times over, told
                 // `fails` each time, until the sub-agent ceiling ended it. The
@@ -2671,7 +3048,7 @@ impl<'a> AgentLoop<'a> {
                 );
                 self.tool_ctx.literal_read = focused
                     && call.name == "read_file"
-                    && local_coder::preparing_edit(latest_user_instruction.as_deref().unwrap_or(prompt));
+                    && local_coder::preparing_edit(corrections.history.as_deref().unwrap_or(prompt));
                 self.tool_ctx.trace = timing.trace();
                 self.tool_ctx.propagate_trace = self.rook.config.telemetry.propagate_trace;
                 let (mut result, failed, recorded_seq) = if focus
@@ -2684,7 +3061,10 @@ impl<'a> AgentLoop<'a> {
                     (refusal, true, Some(seq))
                 } else {
                     match self.cycle_refusal(call, nursery.live_poll(call))? {
-                        Some((said, seq)) => (said, true, Some(seq)),
+                        Some((said, seq)) => {
+                            repeated_reads |= call.name == "read_file";
+                            (said, true, Some(seq))
+                        }
                         _ => {
                             let done = self
                                 .dispatch_recorded(call, &mut outcome, &mut on_progress, &crew, &mut nursery)
@@ -2699,12 +3079,31 @@ impl<'a> AgentLoop<'a> {
                         }
                     }
                 };
-                let receipt = if !failed
+                let first_log = self.depth == 0
+                    && self.managed_work.is_some()
+                    && self.policy.is_scheduled()
+                    && self.policy.stance() == rook_tools::policy::Stance::ReadOnly
+                    && corrections.history.is_none()
+                    && asked.tool_calls.len() == 1
+                    && dropped.is_empty()
+                    && recorded_seq.is_some()
+                    && outcome.tools_called == ["read_file"]
+                    && call.name == "read_file"
+                    && self.model_log_path.as_ref().is_some_and(|path| {
+                        call.arguments == serde_json::json!({"path":path,"summary":"errors_24h"})
+                    })
+                    && !result.is_empty()
+                    && result.len() <= 16384;
+                let exact_log = first_log && !failed;
+                let prose_log = first_log && failed && rook_tools::files::unsupported_log(&result);
+                let receipt = if exact_log {
+                    Some(result.clone())
+                } else if !failed
                     && self.focus_allowed()
                     && self.depth == 0
                     && self.managed_work.is_none()
                     && self.options.output.is_none()
-                    && latest_user_instruction.is_none()
+                    && corrections.history.is_none()
                     && open_goal_check.is_none()
                     && asked.tool_calls.len() == 1
                     && dropped.is_empty()
@@ -2807,9 +3206,74 @@ impl<'a> AgentLoop<'a> {
                     result_seq,
                 );
                 on_progress(Progress::ToolDone { name: &call.name, failed, result_seq });
-                if let Some(answer) = receipt {
+                // A small model can treat the parser diagnostic as a final
+                // answer. Only retry this exact scheduled read, with a second
+                // separately authorized and journaled projection of that file.
+                if prose_log
+                    && let Some(path) = self.model_log_path.clone()
+                    && result_seq.is_some()
+                    && self.managed_limit(&outcome).is_none()
+                    && !self.managed_stopped()?
+                {
+                    let pending = self.incoming()?;
+                    if self.hear_all(pending, &mut messages, &mut on_progress, &mut corrections)? {
+                        checked_goal = false;
+                        outcome.reply.clear();
+                        continue 'turn;
+                    }
+                    if self.managed_stopped()? {
+                        outcome.stopped = "work_paused".into();
+                        break 'turn;
+                    }
+                    let read = rook_llm::ToolCall {
+                        id: format!("events-{}", rook_store::format_session_id(rook_store::new_session_id())),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path":path,"projection":"log_events"}),
+                    };
+                    let mut shown = read.clone();
+                    shown.arguments["path"] = self.vault.redact(&path).into();
+                    on_progress(Progress::Delta(&Delta::ToolCall(shown)));
+                    let (events, denied, seq) = self
+                        .dispatch_recorded(&read, &mut outcome, &mut on_progress, &crew, &mut nursery)
+                        .await?;
+                    on_progress(Progress::ToolDone { name: "read_file", failed: denied, result_seq: seq });
+                    let report = if denied || seq.is_none() {
+                        None
+                    } else {
+                        rook_tools::files::summarize_log_events(&events)
+                    };
+                    let pending = self.incoming()?;
+                    if self.hear_all(pending, &mut messages, &mut on_progress, &mut corrections)? {
+                        checked_goal = false;
+                        outcome.reply.clear();
+                        continue 'turn;
+                    }
+                    if self.managed_stopped()? {
+                        outcome.stopped = "work_paused".into();
+                        break 'turn;
+                    }
+                    let unavailable = report.is_none();
+                    outcome.stopped = if unavailable { "blocked" } else { "scheduled_events_ready" }.into();
+                    outcome.reply = self.vault.redact(report.as_deref().unwrap_or(if denied {
+                        &events
+                    } else {
+                        "Cannot verify the complete log evidence."
+                    }));
+                    self.rook.log(
+                        self.session,
+                        EventKind::AssistantMessage,
+                        "log summary",
+                        &outcome.reply,
+                    )?;
+                    on_progress(Progress::Delta(&Delta::Text(outcome.reply.clone())));
+                    return Ok((outcome, unavailable));
+                }
+                if let Some(answer) = receipt.filter(|_| !exact_log || result_seq.is_some()) {
                     let incoming = self.incoming()?;
                     if incoming.is_empty() && !self.managed_stopped()? {
+                        if exact_log {
+                            outcome.stopped = "scheduled_log_ready".into();
+                        }
                         outcome.reply = self.vault.redact(&answer);
                         self.rook.log(
                             self.session,
@@ -2820,8 +3284,7 @@ impl<'a> AgentLoop<'a> {
                         on_progress(Progress::Delta(&Delta::Text(outcome.reply.clone())));
                         return Ok((outcome, false));
                     }
-                    if let Some(instruction) = self.hear_all(incoming, &mut messages, &mut on_progress)? {
-                        crate::completion::remember_instruction(&mut latest_user_instruction, instruction);
+                    if self.hear_all(incoming, &mut messages, &mut on_progress, &mut corrections)? {
                         checked_goal = false;
                         outcome.reply.clear();
                     }
@@ -2871,11 +3334,26 @@ impl<'a> AgentLoop<'a> {
                 }
             } else {
                 cycle_warning_reported = false;
-                if repeated_reads {
-                    let said = "Repeated file reads returned the same lines already in context. Use the existing evidence to take the next requested action or answer now. If evidence is missing, target the specific missing lines.";
-                    self.rook.log(self.session, EventKind::Note, "looping", said)?;
-                    messages.push(Message::user(format!("[Rook tool-cycle guard]\n{said}")));
-                }
+            }
+            if repeated_reads {
+                vary_reads = true;
+                let next = self.active_checklist()?.and_then(|plan| {
+                    plan.lines()
+                        .filter(|line| line.starts_with("- ["))
+                        .position(|line| line.starts_with("- [ ] "))
+                        .map(|i| i + 1)
+                });
+                let target = next.map_or_else(
+                    || "the current request".to_owned(),
+                    |index| format!("open checklist item #{index}"),
+                );
+                let said = format!(
+                    "Repeated file reads made no progress. Change strategy for {target}. \
+                     Use saved results to act or answer. If evidence is missing, identify the exact gap \
+                     and use a targeted search. Do not bypass the guard with a shell or claim unverified work."
+                );
+                self.rook.log(self.session, EventKind::Note, "looping", &said)?;
+                messages.push(Message::user(format!("[Rook tool-cycle guard]\n{said}")));
             }
         }
 
@@ -2897,7 +3375,12 @@ impl<'a> AgentLoop<'a> {
         }
         let progress_draft_pending = completion_retries > 0;
         if progress_draft_pending && !goal_check_pending {
-            outcome.reply = crate::completion::UNFINISHED.into();
+            outcome.reply = if reminder != crate::completion::CONTINUE {
+                crate::completion::WRITE_UNVERIFIED
+            } else {
+                crate::completion::UNFINISHED
+            }
+            .into();
         }
         // A turn that ran out of steps with a call as its last word has done
         // work nobody was told about. One more call, with nothing to reach
@@ -2908,6 +3391,7 @@ impl<'a> AgentLoop<'a> {
         // answer, first let me check" — which is an announcement and not an
         // answer, and it is what the person would otherwise be handed.
         if !goal_check_pending
+            && self.managed_limit(&outcome).is_none()
             && !progress_draft_pending
             && !self.composite_cost_unknown.load(std::sync::atomic::Ordering::Acquire)
             && !matches!(outcome.stopped.as_str(), "work_paused" | "work_deferred" | "work_blocked")
@@ -2940,11 +3424,13 @@ impl<'a> AgentLoop<'a> {
                 native_tools,
                 window.saturating_sub(1),
                 estimate,
+                0,
             );
             if live_window {
                 on_progress(Progress::Context { used, size: window });
             }
             request.effort = Some(self.effort);
+            request.context_limit = Some(window);
             request.max_output_tokens = self.room_for_output(window, used)?;
             request.cache_ttl = self.rook.config.agent.cache_ttl();
             let started = std::time::Instant::now();
@@ -2972,7 +3458,28 @@ impl<'a> AgentLoop<'a> {
             outcome.input_tokens += response.usage.input_tokens;
             outcome.output_tokens += response.usage.output_tokens;
             outcome.cached_tokens += response.usage.cache_read_tokens;
-            let carrier = if !response.message.has_visible_text() {
+            let echo = self.screen_report() && crate::sources::tool_result_echo(&response.message.content);
+            let unsupported = !self.checking
+                && self.completion_activity(task, &outcome).contradicts_write(
+                    task,
+                    corrections.history.as_deref().unwrap_or(task),
+                    &response.message.content,
+                );
+            let carrier = if echo {
+                rook_store::NewEvent::new(
+                    EventKind::Note,
+                    rook_store::Kind::Message,
+                    b"Final report repeated a tool result",
+                )
+                .label("incomplete")
+            } else if unsupported {
+                rook_store::NewEvent::new(
+                    EventKind::Note,
+                    rook_store::Kind::Message,
+                    crate::completion::WRITE_UNVERIFIED.as_bytes(),
+                )
+                .label("incomplete")
+            } else if !response.message.has_visible_text() {
                 rook_store::NewEvent::new(
                     EventKind::Note,
                     rook_store::Kind::Message,
@@ -3001,8 +3508,15 @@ impl<'a> AgentLoop<'a> {
                 self.rook.log(self.session, EventKind::Note, "model incomplete", &note)?;
                 return Err(CoreError::Other(note));
             }
-            if response.message.has_visible_text() {
+            if echo {
+                outcome.reply = "The model repeated a tool result instead of a final report.".into();
+            } else if unsupported {
+                outcome.reply = crate::completion::WRITE_UNVERIFIED.into();
+            } else if response.message.has_visible_text() {
                 outcome.reply = completed.response.message.content;
+                if self.screen_report() {
+                    on_progress(Progress::Delta(&Delta::Text(outcome.reply.clone())));
+                }
             }
         } else if let Some(left) = &left {
             outcome.reply.push_str(&format!("\n\n{left}"));
@@ -3022,6 +3536,13 @@ impl<'a> AgentLoop<'a> {
         let (policy, _) =
             Policy::compile(rook_tools::policy::Stance::Autonomous, &sandbox.allow, &[], &sandbox.deny);
         self.policy = std::sync::Arc::new(policy);
+    }
+
+    // A managed run uses open questions to decide whether verification
+    // may start. Automatic adjustments are diagnostics, not human blockers.
+    // Preserve the existing interactive CLI's end-of-turn notices.
+    fn report_adjustment(&self, text: String) {
+        self.report(if self.managed_iteration { Reported::Decision(text) } else { Reported::Open(text) });
     }
 
     fn report(&self, what: Reported) {
@@ -3091,6 +3612,10 @@ pub fn note_is_for_a_person(label: &str) -> bool {
         WROTE
             | "request-tool-catalog"
             | "rook:timing:v1"
+            | crate::completion::DENIAL_NOTE
+            | crate::completion::CHILD_DENIAL_NOTE
+            | crate::remote_agents::OBSERVATION
+            | crate::completion::UNAPPLIED_NOTE
             | "rook:extension-ui:v1"
             | crate::model_route::LABEL
             | crate::tool_details::LABEL

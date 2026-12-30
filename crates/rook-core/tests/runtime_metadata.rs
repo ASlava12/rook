@@ -572,6 +572,29 @@ async fn automatic_mid_turn_compaction_keeps_the_exact_task_in_the_next_wire_req
     }));
 }
 
+/// Text-only Chat Completions fixtures. Verify both ceilings independently.
+/// The adapter measures the buffered JSON with the original cap, then encodes
+/// it again if the smaller number fits. Digit counts can change at that step.
+#[track_caller]
+fn assert_chat_budget(row: &Value, canonical: usize, window: usize) {
+    let sent = row["body"]["max_tokens"].as_u64().unwrap() as usize;
+    let bytes = row["head"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .map(|v| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    let initial = window.checked_sub(canonical).unwrap();
+    let original_bytes = bytes - sent.to_string().len() + initial.to_string().len();
+    let expected = initial.min(window.checked_sub(original_bytes.div_ceil(4)).unwrap());
+    assert_eq!(sent, expected, "canonical={canonical}, body={bytes} bytes, window={window}");
+    assert!(sent > 0 && sent + bytes.div_ceil(4) <= window);
+}
+
 #[tokio::test]
 async fn first_request_budgets_the_tool_catalog_in_either_tool_mode() {
     const WINDOW: usize = 16_384;
@@ -625,14 +648,13 @@ async fn first_request_budgets_the_tool_catalog_in_either_tool_mode() {
             assert!(wire["messages"].to_string().contains("available tool schemas"));
             0
         };
-        let total = wire["max_tokens"].as_u64().unwrap() as usize + message_tokens + schema_tokens;
-        // Allow one message's framing overhead per wire message when comparing
-        // the request estimate with the adapter's serialized representation.
-        let framing = messages.len() * 4;
-        assert!(
-            (WINDOW - framing..=WINDOW).contains(&total),
-            "schemas must be charged once in either mode, got {total} with native_tools={native_tools}"
+        let saved = rook.context_usage(session, None).unwrap().last_request.unwrap();
+        assert_eq!(
+            saved.catalog.used_tokens,
+            message_tokens + schema_tokens,
+            "schemas must be charged once with native_tools={native_tools}"
         );
+        assert_chat_budget(&requests[0], saved.catalog.used_tokens, WINDOW);
     }
 }
 
@@ -761,7 +783,7 @@ values = {{ low = false, high = true }}
         let requests = seen.lock().unwrap();
         assert!(requests[index * 4 + 1]["head"].as_str().unwrap().starts_with("GET /api/v1/models "));
         let wire = &requests[index * 4 + 2]["body"];
-        assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, window);
+        assert_chat_budget(&requests[index * 4 + 2], input, window);
         assert_eq!(wire["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(requests[index * 4 + 3]["body"]["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(wire["messages"][0]["role"], "system");
@@ -847,7 +869,7 @@ context_window = 65536
         let requests = seen.lock().unwrap();
         assert!(requests[index * 3]["head"].as_str().unwrap().starts_with("GET /v1/models "));
         let wire = &requests[index * 3 + 1]["body"];
-        assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, window);
+        assert_chat_budget(&requests[index * 3 + 1], input, window);
         assert_eq!(wire["messages"][0]["role"], "system");
         assert!(wire["messages"].to_string().contains(text));
         if index > 0 {
@@ -945,7 +967,8 @@ async fn check_ollama_windows(
             let body = &requests[index]["body"];
             let cap = body["max_tokens"].as_u64().unwrap() as usize;
             assert!(cap < window);
-            assert!(budgets.contains(&(window - cap, window)), "request {index}: {budgets:?}");
+            let &(used, _) = budgets.iter().find(|(_, size)| *size == window).unwrap();
+            assert_chat_budget(&requests[index], used, window);
             assert!(body["messages"].to_string().contains("Read fixture.txt and report it."));
         }
         assert!(requests[4]["body"]["messages"].to_string().contains("OLLAMA_TOOL_EVIDENCE"));
@@ -1409,7 +1432,7 @@ proxy = "direct"
         .unwrap();
     let backup_requests = backup_seen.lock().unwrap();
     let wire = &backup_requests[2]["body"];
-    assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, size);
+    assert_chat_budget(&backup_requests[2], input, size);
     assert_eq!(wire, &primary_seen.lock().unwrap()[0]["body"]);
     assert_eq!(wire["messages"][0]["role"], "system");
     assert!(wire["messages"].to_string().contains("Answer the original task."));
@@ -1511,7 +1534,7 @@ proxy = "direct"
         assert!(requests[index - 1]["head"].as_str().unwrap().starts_with("GET /api/ps "));
         let wire = &requests[index]["body"];
         assert_eq!(size, expected, "{task}");
-        assert_eq!(wire["max_tokens"].as_u64().unwrap() as usize + input, expected);
+        assert_chat_budget(&requests[index], input, expected);
         assert_eq!(wire["messages"][0]["role"], "system");
         assert!(wire["messages"].to_string().contains(task));
     }
@@ -1669,7 +1692,7 @@ proxy = "direct"
             assert_eq!(outcome.compactions, 0, "an untouched prompt has no history to compact");
             let requests = seen.lock().unwrap();
             let wire = &requests[1]["body"];
-            assert_eq!(used + wire["max_tokens"].as_u64().unwrap() as usize, WINDOW);
+            assert_chat_budget(&requests[1], used, WINDOW);
             assert!(wire["messages"].to_string().contains(task.as_str()));
         }
         assert!(
@@ -1778,13 +1801,14 @@ metadata_api = 'lmstudio'
             let requests = backup_seen.lock().unwrap();
             let posts: Vec<_> = requests.iter().filter(|row| !row["body"].is_null()).collect();
             assert_eq!(budgets[0].1, 16_384);
-            assert_eq!(budgets[0].0 + posts[0]["body"]["max_tokens"].as_u64().unwrap() as usize, 16_384);
+            assert_chat_budget(posts[0], budgets[0].0, 16_384);
             assert_eq!(primary_seen.lock().unwrap().len(), 1);
             if window > 128 {
                 let followup = &posts[1]["body"];
                 let cap = followup["max_tokens"].as_u64().unwrap() as usize;
                 assert!(cap < window, "sent a {cap}-token request to a {window}-token allocation");
-                assert_eq!(budgets.iter().find(|(_, size)| *size == window), Some(&(window - cap, window)));
+                let &(used, _) = budgets.iter().find(|(_, size)| *size == window).unwrap();
+                assert_chat_budget(posts[1], used, window);
                 let verdict = usize::from(steps > 1);
                 assert_eq!(posts.len(), 2 + verdict);
                 if steps > 1 {
@@ -1797,7 +1821,7 @@ metadata_api = 'lmstudio'
                             rook_core::context::estimate_tokens(message["content"].as_str().unwrap()) + 4
                         })
                         .sum();
-                    assert_eq!(input + check["max_tokens"].as_u64().unwrap() as usize, 2048);
+                    assert_chat_budget(posts[2], input, 2048);
                     assert!(check["max_tokens"].as_u64().unwrap() >= 512);
                     assert!(
                         check["messages"].to_string().contains("Read fixture.txt and report the contents.")
@@ -2077,7 +2101,7 @@ async fn a_reported_context_window_bounds_the_summary_and_retried_wire_requests(
     assert!(work["messages"].to_string().contains("Preserve the accepted decision."));
     let (used, size) = preflight[1];
     assert_eq!(size, WINDOW);
-    assert_eq!(used + work["max_tokens"].as_u64().unwrap() as usize, WINDOW);
+    assert_chat_budget(&requests[2], used, WINDOW);
 }
 
 #[tokio::test]
@@ -2200,7 +2224,7 @@ async fn cached_context_sizes_the_first_fallback_request(cache: &std::path::Path
         let backup_requests = backup_seen.lock().unwrap();
         assert!(primary_requests[1]["head"].as_str().unwrap().starts_with("POST "));
         assert_eq!(primary_requests[1]["body"], backup_requests[1]["body"]);
-        assert_eq!(used + backup_requests[1]["body"]["max_tokens"].as_u64().unwrap() as usize, 8192);
+        assert_chat_budget(&backup_requests[1], used, 8192);
     }
     assert_eq!(size, 8192);
     assert_eq!(provider.context_window(), 8192);
@@ -2296,7 +2320,7 @@ async fn cached_loaded_window_survives_an_incomplete_lm_studio_refresh(
         let (used, size) = budget.unwrap();
         let requests = seen.lock().unwrap();
         assert_eq!(size, window);
-        assert_eq!(used + requests[wire_index]["body"]["max_tokens"].as_u64().unwrap() as usize, window);
+        assert_chat_budget(&requests[wire_index], used, window);
         assert!(requests[wire_index]["body"]["messages"].to_string().contains(text));
     }
     server.await.unwrap();

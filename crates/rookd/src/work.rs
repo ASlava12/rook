@@ -103,6 +103,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tasks", get(schedule_list).post(schedule_create))
         .route("/api/tasks/{id}", axum::routing::delete(schedule_delete))
         .route("/api/tasks/{id}/control", post(schedule_control))
+        .route("/api/tasks/{id}/reports/{session}", get(schedule_report))
         .route("/api/work", get(list).post(start))
         .route("/api/work/{id}", get(show).delete(forget))
         .route("/api/work/{id}/steer", post(steer))
@@ -493,6 +494,38 @@ async fn schedule_list(
     }
     Ok(Json(tasks))
 }
+// The local desktop may inspect the same workspaces as schedule_list.
+// Mobile access continues to require a device grant and its project filter.
+async fn schedule_report(
+    State(state): State<Arc<AppState>>,
+    Path((id, session)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let sid = session_id(&session)?;
+    let report = tokio::task::spawn_blocking(move || {
+        let rook = state.rook.blocking_read();
+        let row = rook_core::schedules::reports(&rook, |_| true, None, Some(sid))
+            .map_err(failure)?
+            .into_iter()
+            .find(|r| r.task == id && r.session == session)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(rook_proto::ApiError::new("work", "Report unavailable".to_string())),
+                )
+            })?;
+        let vault = rook_core::Vault::load_for_display().map_err(failure)?;
+        let reply: String = vault
+            .redact(&row.reply)
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        Ok::<_, Failure>(serde_json::json!({"task":id, "session":session, "at":row.at, "reply":reply}))
+    })
+    .await
+    .map_err(failure)??;
+    Ok(Json(report))
+}
+
 async fn schedule_create(
     State(state): State<Arc<AppState>>,
     Json(request): Json<rook_proto::schedule::Create>,

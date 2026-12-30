@@ -116,11 +116,11 @@ impl<'a> AgentLoop<'a> {
         {
             push(ToolSpec {
                 name:crate::remote_agents::TOOL.into(),
-                description:"Contact configured agents on other computers. peers lists destinations; info/status/result inspect a peer; submit starts scoped remote work; message sends data to it; cancel stops it. Writes require a stable request name: retries keep the same name and arguments. Remote costs and workspace changes belong to the other computer. result pages require returned source and offset.".into(),
+                description:"Contact configured agents on other computers. peers lists destinations; info/status/result inspect a peer; submit starts scoped remote work; message sends data to it; cancel stops it. Writes require a stable request name: retries keep the same name and arguments. For a team with a spending limit use funded_submit with budget_nano_usd (1 USD = 1000000000). The whole allocation is charged to this turn even on lost replies. Other remote costs are separate. result pages require returned source and offset. Only worker_completed=true confirms remote completion. Acknowledgements and draft replies are not final results. Poll status using the receipt id instead of resubmitting.".into(),
                 parameters:json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["peers","info","submit","status","message","result","cancel"]},
+                    "action":{"type":"string","enum":["peers","info","submit","funded_submit","status","message","result","cancel"]},
                     "peer":{"type":"string"},"request":{"type":"string"},"id":{"type":"string"},
-                    "text":{"type":"string"},"offset":{"type":"integer","minimum":0},"source":{"type":"string"}
+                    "budget_nano_usd":{"type":"integer","minimum":0,"maximum":crate::team_budget::MAX_NANO},"text":{"type":"string"},"offset":{"type":"integer","minimum":0},"source":{"type":"string"}
                 },"required":["action"],"additionalProperties":false}),
             });
         }
@@ -195,10 +195,10 @@ impl<'a> AgentLoop<'a> {
         if self.turn_checklist {
             push(ToolSpec {
                 name: PLAN.into(),
-                description: "Create with steps before work. Read with {}. Update using revision and marks (1-based). Append by sending revision and all steps in order. Never drop unfinished steps.".into(),
+                description: "Create with steps before work. Read with {}. Update using revision and marks (1-based). Append by sending revision and all steps in order. Never drop unfinished steps. Use kind requirement for acceptance criteria and assumption for claims to verify. Default action. Preserve kinds.".into(),
                 parameters: json!({"type":"object","additionalProperties":false,"properties":{
                     "revision":{"type":"integer","minimum":0},
-                    "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"step":{"type":"string"},"done":{"type":"boolean"}},"required":["step"]}},
+                    "steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"step":{"type":"string"},"kind":{"type":"string","enum":["action","requirement","assumption"]},"done":{"type":"boolean"}},"required":["step"]}},
                     "marks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"index":{"type":"integer","minimum":1,"maximum":32},"done":{"type":"boolean"}},"required":["index","done"]}}
                 }}),
             });
@@ -428,6 +428,18 @@ impl<'a> AgentLoop<'a> {
                 delegate_args["properties"]["tasks"]["items"]["oneOf"][1]["properties"]["role"] = json!({
                     "type":"string","maxLength":32,"description":"Stable role on this named board, e.g. reviewer. Letters, digits, _ or -, up to 32 UTF-8 bytes. Native workers only."
                 });
+                if self.uses_specialists() {
+                    let item = &mut delegate_args["properties"]["tasks"]["items"]["oneOf"][1];
+                    item["properties"]["role"]["enum"] =
+                        json!(self.rook.config.agent.team_roles.keys().collect::<Vec<_>>());
+                    item["required"] = json!(["role", "task"]);
+                    let object = item.take();
+                    delegate_args["properties"]["tasks"]["items"] = object;
+                    if let Some(fields) = delegate_args["properties"].as_object_mut() {
+                        fields.remove("context");
+                        fields.remove("care");
+                    }
+                }
             }
             // Worktree allocation needs the repository root, not an arbitrary
             // directory inside it. A linked checkout uses a file at `.git`.
@@ -438,6 +450,13 @@ impl<'a> AgentLoop<'a> {
                 && self.tool_ctx.terminals.is_none()
                 && self.rook.workspace.join(".git").exists()
             {
+                if self.team_tasks && self.team_name.is_some() && self.mailbox_parent.is_none() {
+                    delegate_args["properties"]["handoff"] = json!({
+                        "type":"object","required":["session","paths"],"additionalProperties":false,
+                        "description":"With isolation=worktree and named roles, seed each checkout with the same selected changes from a finished specialist on this board. Use the child session ID and exact changed files including new files and deletions. Inspect the source first.",
+                        "properties":{"session":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}}}
+                    });
+                }
                 delegate_args["properties"]["isolation"] = json!({
                     "type":"string", "enum":["shared","worktree"],
                     "description":"Omit for this workspace. Worktree needs a clean Git root and keeps edits separate."
@@ -446,7 +465,8 @@ impl<'a> AgentLoop<'a> {
             // Only offered where there is a choice to make. One endpoint, or
             // none named, and this field is a question with one answer that
             // costs tokens on every request to ask.
-            if !endpoints.is_empty()
+            if !self.uses_specialists()
+                && !endpoints.is_empty()
                 && let Some(properties) = delegate_args["properties"].as_object_mut()
             {
                 properties.insert(
@@ -468,7 +488,8 @@ impl<'a> AgentLoop<'a> {
                 .filter(|(_, profile)| profile.trusted)
                 .map(|(name, _)| name.as_str())
                 .collect();
-            if !executors.is_empty()
+            if !self.uses_specialists()
+                && !executors.is_empty()
                 && let Some(properties) = delegate_args["properties"].as_object_mut()
             {
                 properties.insert("executor".into(), json!({"type":"string","enum":executors,

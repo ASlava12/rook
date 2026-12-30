@@ -136,8 +136,9 @@ Configurable bounds are 1–256 pending, 1–4096 receipts, 1–32 routes, 1 KiB
 body bytes and 4 KiB–64 MiB ledger bytes. Reached capacity refuses new deliveries,
 while duplicates remain inspectable. There is no automatic deduplication expiry.
 Cancel pending deliveries explicitly; forget resolved receipts to free capacity.
-Forgetting permits that producer ID to be admitted again and preserves its old
-source session. Source sessions stay protected from automatic retention until
+Forgetting preserves the old source session. A webhook can reuse its producer ID.
+A peer or agent API submission cannot reuse a retired route and delivery ID.
+See [remote retries](remote-agents.md#retiring-deliveries). Source sessions stay protected from automatic retention until
 cancelled/forgotten; task operation history follows ordinary retention.
 
 ## Shared inspection

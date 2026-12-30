@@ -22,6 +22,7 @@ struct App {
     generation: u64,
     catalog_generation: u64,
     uri: String,
+    bound_tool: Option<String>,
     opened: Instant,
     uncertain: bool,
     declined: bool,
@@ -37,6 +38,8 @@ struct Pending {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     List,
+    Forms { offset: usize },
+    BindForm { server: String, tool: String, generation: u64, catalog_generation: u64 },
     Open { server: String, uri: String, generation: u64 },
     Close { app: String },
     Prepare { app: String, tool: String, arguments: Value },
@@ -68,6 +71,130 @@ fn permitted(policy: &Policy, tool: &dyn Tool, args: &Value) -> Result<()> {
         Decision::Deny(_) => Err(bad("MCP App operation is denied by the current permission policy")),
         _ => Ok(()),
     }
+}
+// Never forward schema defaults, examples, remote resources or markup to a native form.
+fn form_fields(schema: &Value, vault: &Vault, arrays: bool) -> Option<Vec<Value>> {
+    if schema["type"] != "object" {
+        return None;
+    }
+    let props = schema["properties"].as_object()?;
+    if props.len() > 32 {
+        return None;
+    }
+    let required = schema.get("required").and_then(Value::as_array);
+    if required.is_some_and(|r| r.iter().any(|k| !k.as_str().is_some_and(|n| props.contains_key(n)))) {
+        return None;
+    }
+    props
+        .iter()
+        .map(|(name, spec)| {
+            if !label(name, vault) {
+                return None;
+            }
+            let kind = spec["type"].as_str()?;
+            if !(matches!(kind, "string" | "number" | "integer" | "boolean") || arrays && kind == "array") {
+                return None;
+            }
+            Some(
+                json!({"name":name,"kind":kind,"required":required.is_some_and(|r|r.iter().any(|k|k==name))}),
+            )
+        })
+        .collect()
+}
+// Older clients only understand primitive fields. New clients prefer controls,
+// including a null descriptor that explicitly selects the JSON editor.
+fn controls(schema: &Value, vault: &Vault) -> Option<Vec<Value>> {
+    let mut budget = 128usize;
+    let mut fields = form_fields(schema, vault, true)?;
+    for field in &mut fields {
+        let spec = &schema["properties"][field["name"].as_str()?];
+        let kind = field["kind"].as_str()?;
+        let limits = match kind {
+            "string" => ["minLength", "maxLength"],
+            "array" => ["minItems", "maxItems"],
+            "integer" | "number" => ["minimum", "maximum"],
+            _ => continue,
+        };
+        let choices = if kind == "array" {
+            if spec["uniqueItems"] != true || spec["items"]["type"] != "string" {
+                return None;
+            }
+            Some(spec["items"]["enum"].as_array()?)
+        } else if kind == "string" && spec.get("enum").is_some() {
+            Some(spec["enum"].as_array()?)
+        } else {
+            None
+        };
+        if let Some(list) = choices {
+            if list.is_empty() || list.len() > 32 {
+                return None;
+            }
+            budget = budget.checked_sub(list.len())?;
+            for (index, item) in list.iter().enumerate() {
+                let text = item.as_str()?;
+                if text.is_empty()
+                    || text.len() > 96
+                    || text.trim() != text
+                    || !text.chars().all(|c| c.is_alphanumeric() || " _.-".contains(c))
+                    || list[..index].contains(item)
+                    || vault.redact(text) != text
+                {
+                    return None;
+                }
+            }
+            field["choices"] = Value::Array(list.clone());
+        }
+        for key in limits {
+            if let Some(bound) = spec.get(key) {
+                if !bound.is_number() || bound.as_f64()?.abs() > 9_007_199_254_740_991.0 {
+                    return None;
+                }
+                field[key] = bound.clone();
+            }
+        }
+    }
+    Some(fields)
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn native_choices_are_bounded_and_do_not_leak_schema_metadata() {
+        let vault = Vault::empty();
+        let schema = |choices: Value| {
+            json!({"type":"object","properties":{
+                "target":{"type":"string","enum":choices,"default":"private","description":"private"},
+                "labels":{"type":"array","uniqueItems":true,"minItems":1,
+                          "items":{"type":"string","enum":["раз","два"]}},
+                "retries":{"type":"integer","minimum":0,"maximum":4}
+            }})
+        };
+        let good = schema(json!(["a", "b"]));
+        assert!(form_fields(&good, &vault, false).is_none());
+        let fields = controls(&good, &vault).unwrap();
+        assert!(!json!(fields).to_string().contains("private"));
+        assert_eq!(fields.iter().find(|f| f["name"] == "labels").unwrap()["minItems"], 1);
+        assert_eq!(fields.iter().find(|f| f["name"] == "retries").unwrap()["maximum"], 4);
+        for bad in [
+            json!([]),
+            json!(["a", "a"]),
+            json!(["<html>"]),
+            json!(["x\\ny"]),
+            json!(["https://example.org"]),
+            json!([true]),
+            json!(vec!["a"; 33]),
+        ] {
+            assert!(controls(&schema(bad), &vault).is_none());
+        }
+    }
+}
+fn label(name: &str, vault: &Vault) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        && vault.redact(name) == name
 }
 impl Rook {
     pub async fn mcp_app_request(
@@ -115,6 +242,68 @@ impl Rook {
                         }
                     })
             });
+        }
+        if let Request::Forms { offset } = request {
+            let mut items = Vec::new();
+            let mut skipped = 0;
+            for (server, revision, tools) in &connections {
+                let current = server.catalog_status();
+                if current.stale || current.generation != *revision || !label(server.name(), vault) {
+                    continue;
+                }
+                let Some(epoch) = generation(server.name()) else { continue };
+                for tool in tools {
+                    if !label(&tool.name, vault) {
+                        continue;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    if items.len() == 40 {
+                        return Ok(json!({"items":items,"next":offset+items.len()}));
+                    }
+                    items.push(json!({"server":server.name(),"tool":tool.name,"generation":epoch,"catalog_generation":revision}));
+                }
+            }
+            return Ok(json!({"items":items,"next":null}));
+        }
+        if let Request::BindForm { server, tool, generation: expected, catalog_generation } = request {
+            if !label(&server, vault) || !label(&tool, vault) || generation(&server) != Some(expected) {
+                return Err(bad("refresh the MCP form list"));
+            }
+            let (connection, rev, tools) = connections
+                .iter()
+                .find(|(s, _, _)| s.name() == server)
+                .ok_or_else(|| bad("server unavailable"))?;
+            let current = connection.catalog_status();
+            if *rev != catalog_generation || current.stale || current.generation != catalog_generation {
+                return Err(bad("refresh the MCP form catalog"));
+            }
+            let descriptor = tools.iter().find(|d| d.name == tool).ok_or_else(|| bad("unknown form tool"))?;
+            let fields = form_fields(&descriptor.input_schema, vault, false);
+            let controls = controls(&descriptor.input_schema, vault);
+            let id = identity();
+            let mut apps = manager.apps.0.lock().unwrap_or_else(|e| e.into_inner());
+            if apps.len() >= 8 {
+                return Err(bad("at most eight MCP Apps can be open"));
+            }
+            apps.insert(
+                id.clone(),
+                App {
+                    session,
+                    server: connection.clone(),
+                    generation: expected,
+                    catalog_generation,
+                    uri: format!("rook-form://{server}/{tool}"),
+                    bound_tool: Some(tool.clone()),
+                    opened: Instant::now(),
+                    uncertain: false,
+                    declined: false,
+                    pending: None,
+                },
+            );
+            return Ok(json!({"app":id,"server":server,"tool":tool,"fields":fields,"controls":controls}));
         }
         if let Request::List = request {
             let mut items = Vec::new();
@@ -205,6 +394,7 @@ impl Rook {
                     generation: expected,
                     catalog_generation: *catalog_generation,
                     uri: uri.clone(),
+                    bound_tool: None,
                     opened: Instant::now(),
                     uncertain: false,
                     declined: false,
@@ -247,6 +437,9 @@ impl Rook {
                 .ok_or_else(|| bad("MCP connection changed"))?;
             match request {
                 Request::Prepare { tool, arguments, .. } => {
+                    if app.bound_tool.as_ref().is_some_and(|t| t != &tool || !arguments.is_object()) {
+                        return Err(bad("form requires its selected tool and an argument object"));
+                    }
                     crate::persistence::encode_with_limit(&arguments, MAX_ARGS)?;
                     if let Some(pending) = &app.pending {
                         if pending.at.elapsed() >= Duration::from_secs(120) {

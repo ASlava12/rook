@@ -37,6 +37,44 @@ Completion requires independent evidence for the current goal as well as any
 configured project scorecard. Saved model verdicts are not trusted after a
 restart without checking current evidence again.
 
+For a direct local request such as `Create a.md and src/b.c`, the scheduler
+also checks each named output after a positive review. A missing file or
+directory in place of a file invalidates the verdict. The run summary names
+the position in the list so a later iteration can inspect what remains.
+A file's presence says nothing about its contents or when it was written.
+Use project checks for those requirements.
+
+This check covers simple, relative, extension-bearing names separated by
+commas, `and` or `и`, up to 16 files and 2048 bytes of instructions.
+Extra conditions, remote file adapters and command transports leave
+verification to the regular review. Symlinks and indeterminate metadata
+do not establish absence.
+
+When the user steers a turn, the file check uses the last whole accepted
+message. A direct replacement such as `Instead, create final.md` or
+`Вместо этого создай файл final.md` can therefore invalidate a passing
+review. A different kind of correction leaves the decision to regular
+review. The checker still receives the bounded correction history. A
+multi-line message is never split to infer a new request from a quotation.
+The scheduler uses applied instructions only. Withdrawing a pending draft
+leaves the previous request in force. An accepted conversation `/goal`
+uses the updated goal.
+
+Foreground turns use the same local check on a proposed finish, including
+after delegation. The check looks in the parent's workspace. Files that only
+exist in a child's separate worktree still need integration. A missing output
+uses the existing bounded correction loop. A recorded file refusal in the
+parent turn or its local delegation tree blocks this retry even if another
+write succeeded. During dispatch each active ancestor receives an internal
+`rook:child-write-denied:v1` note with a constant body. The note carries no
+child session ID, file path or argument. Explicit continuation reads these
+notes along with the parent's operation receipts. A new task has a new
+event boundary. A managed stage rechecking a saved answer after an outage
+also scans from its recorded start before retrying a missing deliverable.
+This check concerns automatic retries after a positive review. It does not
+grant or revoke any tool permission. The check skips
+turns with a pending output contract or a shortened original request.
+
 A failed completion classifier retains the proposed reply and retries only its
 classification, including after restart. It must not re-enter the work/tool loop
 to obtain another reply. Three consecutive classification failures park the run

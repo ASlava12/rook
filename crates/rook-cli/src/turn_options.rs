@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub(crate) struct TurnArgs {
+    /// Coordinate a named team board in this session for this request.
+    #[arg(long, conflicts_with = "recipe")]
+    team: Option<String>,
+    /// Address a specialist directly on --team without coordinator inference.
+    #[arg(long,requires="team", conflicts_with_all=["output","output_schema"])]
+    role: Option<String>,
     /// Record model calls locally for this turn; =false overrides enabled config.
     #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="true")]
     record_model_calls: Option<bool>,
@@ -74,7 +80,12 @@ impl TurnArgs {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let team = self.team.map(|name| rook_proto::TeamSelection { name, role: self.role });
+        if let Some(t) = &team {
+            t.validate().map_err(anyhow::Error::msg)?;
+        }
         Ok(rook_proto::TurnOptions {
+            team,
             record_model_calls: self.record_model_calls,
             attachments,
             output: self.output,
@@ -214,6 +225,8 @@ mod tests {
 
     fn arguments(path: &Path) -> TurnArgs {
         TurnArgs {
+            team: None,
+            role: None,
             record_model_calls: None,
             images: Vec::new(),
             contexts: Vec::new(),

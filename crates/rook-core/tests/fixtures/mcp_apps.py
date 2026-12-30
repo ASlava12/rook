@@ -18,6 +18,13 @@ for line in sys.stdin:
   result={'protocolVersion':'2025-03-26','capabilities':{'tools':{},'resources':{}},'serverInfo':{'name':'apps-fixture','version':'1'}}
  elif method=='tools/list':
   tool={'name':'count','description':'Fixture counter; text fallback supported.','inputSchema':{'type':'object','properties':{'label':{'type':'string'}},'required':['label'],'additionalProperties':False}}
+  if 'controls' in sys.argv[2:]:
+   tool['inputSchema']['properties'].update({
+    'target':{'type':'string','enum':['local','remote'],'default':'remote'},
+    'labels':{'type':'array','items':{'type':'string','enum':['a','b']},'uniqueItems':True,'minItems':1},
+    'limit':{'type':'integer','minimum':1,'maximum':10},
+    'preview':{'type':'boolean'}
+   })
   if apps:tool['_meta']={'ui':{'resourceUri':'ui://fixture/view','visibility':['model','app']}}
   result={'tools':[tool]}
  elif method=='resources/read':

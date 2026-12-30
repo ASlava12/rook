@@ -91,17 +91,22 @@ fn acknowledged_model_picks_survive_reopen_and_retry_a_cannot_replace_b() {
 }
 
 #[test]
-fn saved_pick_tracks_only_reachable_main_and_implementation_routes() {
-    for mode in ["priority", "explicit", "implementation", "unused", "disabled"] {
+fn saved_pick_tracks_reachable_main_implementation_and_auxiliary_routes() {
+    for mode in ["priority", "explicit", "implementation", "unused", "main_disabled", "disabled"] {
         let root = tempfile::tempdir().unwrap();
         let mut settings = config();
         match mode {
             "priority" => settings.models.get_mut("B").unwrap().priority = Some(1),
             "explicit" => settings.agent.fallbacks.main = Some(vec!["B".into()]),
             "implementation" => settings.models.get_mut("A").unwrap().implementation_model = "B".into(),
-            "disabled" => {
+            "main_disabled" | "disabled" => {
                 settings.models.get_mut("B").unwrap().priority = Some(1);
                 settings.agent.fallbacks.main = Some(vec![]);
+                // Omitted auxiliary chains still use priorities unless strict mode is on.
+                if mode == "disabled" {
+                    settings.agent.fallbacks.errand = Some(vec![]);
+                    settings.agent.fallbacks.compaction = Some(vec![]);
+                }
             }
             _ => {}
         }

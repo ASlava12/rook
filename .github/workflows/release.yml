@@ -207,12 +207,12 @@ jobs:
           if-no-files-found: error
 
   desktop:
-    name: Windows Desktop preview
+    name: Windows Flutter Desktop preview
     needs: build
     # A missing macOS runner must not discard an already verified Windows build.
     if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !inputs.publish_draft
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -225,38 +225,113 @@ jobs:
         with:
           node-version: '24'
       - uses: dtolnay/rust-toolchain@stable
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.41.7'
+          channel: stable
+      - name: Build and test native client
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+          flutter build windows --release
       - name: Prepare Windows terminal and desktop dependencies
         shell: bash
         run: |
           set -euo pipefail
           (cd packages && sha256sum -c ./*.sha256)
           7z x packages/*.zip -oextracted
-          npm --prefix desktop ci
-          node desktop/node_modules/electron/install.js
-          node desktop/phone.mjs
-          # Git Bash bundles GNU tar, which cannot extract the Whisper ZIP.
           PATH="/c/Windows/System32:$PATH" node desktop/setup-voice.mjs
+          cargo test --manifest-path app/bridge/relay-test/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --test private
+          cargo test --manifest-path app/bridge/Cargo.toml --release --locked --target x86_64-pc-windows-msvc --lib memory::
+          cargo build --manifest-path app/bridge/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+          cargo test --locked --manifest-path app/schema/Cargo.toml
+          cargo build --manifest-path app/schema/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+          cargo test --locked --manifest-path app/wasm/Cargo.toml
+          cargo build --manifest-path app/wasm/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
           cargo build --manifest-path desktop/rterm/Cargo.toml --release --locked --target x86_64-pc-windows-msvc
+          cargo build -p rook-cli --example rook_link --release --locked --target x86_64-pc-windows-msvc
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-          CARGO_TARGET_DIR: rterm-build
-      - name: Package and test portable Desktop
+          CARGO_TARGET_DIR: native-build
+      - name: Verify memory transfer, WASM and local HTTPS monitoring
+        working-directory: app
+        shell: pwsh
+        run: |
+          $env:ROOK_TEST_BRIDGE = (Resolve-Path "../native-build/x86_64-pc-windows-msvc/release/rook-bridge.exe").Path
+          flutter test --no-pub integration/memory_exchange_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ROOK_TEST_WASM = (Resolve-Path "../native-build/x86_64-pc-windows-msvc/release/rook-wasm.exe").Path
+          flutter test --no-pub integration/wasm_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ROOK_TEST_READER = (Resolve-Path "../native-build/x86_64-pc-windows-msvc/release/rook-reader.exe").Path
+          flutter test --no-pub integration/web_reader_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ROOK_TEST_MAIL = (Resolve-Path "../native-build/x86_64-pc-windows-msvc/release/rook-mail.exe").Path
+          flutter test --no-pub integration/mail_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $env:ROOK_TEST_DAEMON = (Resolve-Path "../extracted/rook-$version-x86_64-pc-windows-msvc/bin/rookd.exe").Path
+          $env:ROOK_TEST_BIN = Split-Path -Parent $env:ROOK_TEST_DAEMON
+          python integration/check-team.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-crash-review.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-recall-budget.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-team-budget.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-peer-restart.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-peer-restart.py --lost-ack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-peer-restart.py --funded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-peer-restart.py --rebind
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python integration/check-handoff.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter test --no-pub integration/automations_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter test --no-pub integration/telegram_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter test --no-pub integration/monitor_test.dart
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:ROOK_TEST_SCHEMA = (Resolve-Path "../native-build/x86_64-pc-windows-msvc/release/rook-schema.exe").Path
+          flutter test --no-pub integration/schema_test.dart
+      - name: Package portable Flutter Desktop
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $name = "Rook-Desktop-$version-windows-x64"
+          $target = "native-build\x86_64-pc-windows-msvc\release"
+          $bin = "extracted\rook-$version-x86_64-pc-windows-msvc\bin"
+          .\app\package.ps1 -Destination $name -Target $target -Schema "$target\rook-schema.exe" -Wasm "$target\rook-wasm.exe" -Terminal "$target\rook-rterm.exe" -Bridge "$target\rook-bridge.exe" -Bin $bin
+          $env:ROOK_HOME = "$env:RUNNER_TEMP\desktop-smoke"
+          $env:ROOK_CONFIG_DIR = $env:ROOK_HOME
+          New-Item -ItemType Directory -Force $env:ROOK_HOME | Out-Null
+          & ".\$name\runtime\bin\rook.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'CLI smoke failed' }
+          $process = Start-Process -FilePath ".\$name\Rook.exe" -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep 5
+            if ($process.HasExited -or !$process.Responding) { throw 'Flutter startup failed' }
+          } finally {
+            if (!$process.HasExited) { $process.Kill(); $process.WaitForExit() }
+          }
+      - name: Verify packaged Rterm in a Unicode workspace
+        working-directory: app
+        shell: pwsh
+        run: |
+          $name = "Rook-Desktop-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64"
+          $env:ROOK_TEST_RUNTIME = (Resolve-Path "../$name/runtime").Path
+          flutter test --no-pub integration/native_tools_test.dart --plain-name Rterm
+      - name: Verify Desktop archive
         shell: bash
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          name="Rook-Desktop-$version-windows-x64"
-          bin="extracted/rook-$version-x86_64-pc-windows-msvc/bin"
-          cp rterm-build/x86_64-pc-windows-msvc/release/rook-rterm.exe "$bin/"
-          node desktop/pack.mjs "$bin" "$name"
-          mkdir -p "$name/resources/share/rook"
-          cp -R skills "$name/resources/share/rook/"
-          node --test desktop/*.test.cjs
-          export ROOK_HOME="$RUNNER_TEMP/desktop-smoke" ROOK_DESKTOP_PORT=0
-          export ROOK_CONFIG_DIR="$ROOK_HOME" ROOK_DESKTOP_ROOT="$GITHUB_WORKSPACE"
-          mkdir -p "$ROOK_HOME"
-          trap '"$name/resources/bin/rook.exe" daemon stop || true' EXIT
-          "$name/Rook Desktop.exe" --smoke
+          name="Rook-Desktop-${GITHUB_REF_NAME#v}-windows-x64"
           7z a -tzip "$name.zip" "$name" > /dev/null
           7z t "$name.zip"
           sha256sum "$name.zip" > "$name.zip.sha256"

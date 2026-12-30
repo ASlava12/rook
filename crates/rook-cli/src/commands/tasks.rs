@@ -35,6 +35,7 @@ fn execute(cmd: TaskCmd, workspace: Option<PathBuf>, yes: bool) -> Result<serde_
                 &serde_json::to_value(rook_proto::schedule::Create {
                     id,
                     spec: rook_proto::schedule::Spec {
+                        local_report: None,
                         goal: goal.join(" "),
                         workspace: workspace.display().to_string(),
                         timing: when,

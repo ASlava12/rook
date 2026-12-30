@@ -23,6 +23,7 @@ use rook_tools::{ToolBox, ToolContext};
 pub(super) struct Bounds {
     pub(super) role: Option<String>,
     pub(super) isolated: bool,
+    pub(super) handoff: Option<std::sync::Arc<crate::worktree_handoff::Snapshot>>,
     pub(super) steps: Option<u32>,
     /// The turn's deadline, passed down unchanged: every sub-agent of a turn
     /// finishes by the moment the turn does.
@@ -45,6 +46,7 @@ pub(super) struct Bounds {
 }
 
 pub(super) struct Crew<'a> {
+    refusal_ancestors: Vec<u128>,
     remote_tasks: std::sync::Arc<std::sync::Mutex<super::remote::Tasks>>,
     team_tasks: bool,
     direct_attachments: Vec<rook_proto::Attachment>,
@@ -272,6 +274,67 @@ fn roles_for(args: &serde_json::Value, enabled: bool) -> Result<std::collections
     Ok(roles)
 }
 
+fn validate_specialists(
+    config: &crate::Config,
+    tasks: &[String],
+    roles: &std::collections::BTreeMap<String, String>,
+    args: &serde_json::Value,
+) -> Result<()> {
+    let profiles = &config.agent.team_roles;
+    if profiles.len() > 8 || profiles.keys().any(|key| !super::team::valid_role(key)) {
+        return Err(CoreError::Other("configure up to eight valid team role names".into()));
+    }
+    if roles.len() != tasks.len()
+        || args.get("tasks").and_then(|v| v.as_array()).map(Vec::len) != Some(tasks.len())
+        || args.get("model").is_some()
+        || args.get("executor").is_some()
+        || args.get("context").is_some_and(|v| v != "none" && v != "")
+    {
+        return Err(CoreError::Other("named team requires distinct tasks with configured roles, no model, executor or inherited context".into()));
+    }
+    for task in tasks {
+        let role = roles
+            .get(task)
+            .and_then(|r| profiles.get(r))
+            .ok_or_else(|| CoreError::Other("unknown or missing configured team role".into()))?;
+        if !config.models.contains_key(&role.model)
+            || role.max_steps == 0
+            || role.max_tokens == 0
+            || role.tools.len() > 128
+            || role
+                .tools
+                .iter()
+                .any(|t| t.is_empty() || t.len() > 256 || t.chars().any(char::is_control) || t == DELEGATE)
+        {
+            return Err(CoreError::Other(
+                "team role requires a configured model, positive limits and bounded tools without delegate"
+                    .into(),
+            ));
+        }
+        if role.worktree && args.get("isolation").is_none_or(|v| v != "worktree") {
+            return Err(CoreError::Other("this team role requires isolation=worktree".into()));
+        }
+    }
+    Ok(())
+}
+
+fn specialist_limits(
+    profile: &crate::config::TeamRole,
+    equipment: Option<crate::recipes::Equipment>,
+    steps: u32,
+    tokens: u64,
+) -> (crate::recipes::Equipment, u32, u64) {
+    let mut ceiling = crate::recipes::Equipment::default();
+    ceiling.tools = Some(profile.tools.clone());
+    ceiling.mcp = Some(Default::default());
+    let tools = equipment.map_or_else(|| ceiling.clone(), |eq| eq.intersect(&ceiling));
+    (
+        tools,
+        steps.min(profile.max_steps),
+        if tokens == 0 { profile.max_tokens } else { tokens.min(profile.max_tokens) },
+    )
+}
+
 // Like recipe equipment, a per-task allowlist intersects inherited authority.
 // Validate every matching declaration before allocating sessions or worktrees.
 fn equipment_for(args: &serde_json::Value, task: &str) -> Result<Option<crate::recipes::Equipment>> {
@@ -415,6 +478,14 @@ impl Crew<'_> {
                 None
             };
             let _finished = tree.as_ref().map(|_| crate::worktrees::Finished(self.rook, session));
+            if let Some(snapshot) = &bounds.handoff {
+                let target = tree
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Other("handoff requires a new worktree".into()))?;
+                accounting.returned(snapshot.install(self.rook,self.parent,session,target).await.map_err(|e|CoreError::Other(format!(
+                    "handoff failed; no specialist ran. Inspect retained worktree {} for partial changes: {e}",rook_store::format_session_id(session)
+                ))))?;
+            }
             let isolated_rook = tree.as_ref().map(|tree| self.rook.for_workspace(tree.path.clone()));
             let rook = isolated_rook.as_ref().unwrap_or(self.rook);
             if let Some(context) = inherited {
@@ -428,6 +499,8 @@ impl Crew<'_> {
             child.options.attachments.clone_from(&self.direct_attachments);
             child.mailboxes = self.mailboxes.clone();
             child.mailbox_parent = Some(self.parent);
+            child.refusal_ancestors.clone_from(&self.refusal_ancestors);
+            child.refusal_ancestors.push(self.parent);
             child.remote_tasks = self.remote_tasks.clone();
             child.model_call_budget = self.model_call_budget.clone();
             child.options.record_model_calls = self.record_model_calls;
@@ -488,6 +561,19 @@ impl Crew<'_> {
             child.effort = bounds.effort.unwrap_or(rook_llm::Effort::Low);
             child.max_steps = bounds.steps.unwrap_or(self.max_steps);
             child.max_turn_tokens = bounds.tokens;
+            if let Some(profile) =
+                bounds.role.as_ref().and_then(|role| rook.config.agent.team_roles.get(role))
+            {
+                let (tools, steps, tokens) = specialist_limits(
+                    profile,
+                    Some(child.equipment.clone()),
+                    child.max_steps,
+                    child.max_turn_tokens,
+                );
+                child.equipment = tools;
+                child.max_steps = steps;
+                child.max_turn_tokens = tokens;
+            }
             child.by = bounds.by;
             child.prepared_recipe = bounds.recipe.map(|mut recipe| {
                 // Frozen stages were prepared before this child inherited its
@@ -691,6 +777,13 @@ impl<'f> Nursery<'f> {
 }
 
 impl<'a> AgentLoop<'a> {
+    pub(super) fn uses_specialists(&self) -> bool {
+        self.team_tasks
+            && self.team_name.is_some()
+            && self.mailbox_parent.is_none()
+            && !self.rook.config.agent.team_roles.is_empty()
+    }
+
     /// Run a sub-task in its own session and return only what it concluded.
     ///
     /// The child's full transcript stays in the store, linked to this session by
@@ -713,6 +806,10 @@ impl<'a> AgentLoop<'a> {
         if tasks.len() > self.rook.config.agent.max_subagents_per_turn {
             return Err(CoreError::Other("delegation task count exceeds the configured turn ceiling".into()));
         }
+        let specialists = self.uses_specialists();
+        if specialists {
+            validate_specialists(&self.rook.config, &tasks, &roles, args)?;
+        }
         let result_schemas: std::collections::BTreeMap<_, _> = tasks
             .iter()
             .map(|task| {
@@ -730,6 +827,25 @@ impl<'a> AgentLoop<'a> {
             Some(value) if value.as_str() == Some("worktree") => true,
             _ => return Err(CoreError::Other("isolation must be shared or worktree".into())),
         };
+        let handoff = if let Some(value) = args.get("handoff") {
+            let request: crate::worktree_handoff::Request = serde_json::from_value(value.clone())?;
+            if !isolated
+                || roles.len() != tasks.len()
+                || args.get("executor").is_some()
+                || !super::team::completed(
+                    self.rook,
+                    self.session,
+                    self.team_name.as_deref().unwrap_or_default(),
+                    &request.session,
+                )?
+            {
+                return Err(CoreError::Other("handoff needs named native roles, isolation=worktree and a finished assignment on this board".into()));
+            }
+            request.validate()?;
+            Some(request)
+        } else {
+            None
+        };
         if isolated {
             let retry = "No sub-agent was started. If the task permits the current workspace, retry delegate with isolation=shared or omit isolation.";
             if self.tool_ctx.files.is_some() || self.tool_ctx.terminals.is_some() {
@@ -737,12 +853,31 @@ impl<'a> AgentLoop<'a> {
                     "Worktree isolation requires local disk tools and cannot use editor-owned files or terminals. {retry}"
                 )));
             }
-            let paths = crate::worktrees::allocation_paths(self.rook)
+            let mut paths = crate::worktrees::allocation_paths(self.rook)
                 .await
                 .map_err(|error| CoreError::Other(format!("{}\n{retry}", error.to_string().trim_end())))?;
+            let action = if let Some(request) = &handoff {
+                paths.extend(request.paths.iter().cloned());
+                format!(
+                    "Create detached Git worktrees and copy the selected changes from {} into each before running the specialists. Files: {}",
+                    request.session,
+                    request.paths.join(", ")
+                )
+            } else {
+                "Create detached Git worktrees for these tasks; keep their edits separately for review."
+                    .into()
+            };
             let risk = rook_tools::policy::Risk::Write(paths);
-            if let Some(refusal) = self.gate_risk(DELEGATE, args, risk, Shown::Text("Create detached Git worktrees for these tasks; keep their edits separately for review.")).await { return Err(CoreError::Other(refusal)); }
+            if let Some(refusal) = self.gate_risk(DELEGATE, args, risk, Shown::Text(&action)).await {
+                return Err(CoreError::Other(refusal));
+            }
         }
+        let handoff = match handoff {
+            Some(request) => {
+                Some(std::sync::Arc::new(Box::pin(request.capture(self.rook, self.session)).await?))
+            }
+            None => None,
+        };
 
         // Anything that is not one of the two words is context the parent wrote
         // out for the child. A live model filled this with the file it had just
@@ -764,6 +899,12 @@ impl<'a> AgentLoop<'a> {
         // model, which is the way round that fails safely — a call that asks
         // for nothing gets what the operator chose, and a bad guess by the
         // model costs speed rather than the answer.
+        if args.get("executor").is_some() && crate::remote_agents::worker::alias().is_some() {
+            return Err(CoreError::Other("pinned workers cannot delegate to external executors".into()));
+        }
+        if args.get("executor").is_some() && crate::team_budget::current().is_some() {
+            return Err(CoreError::Other("team budget cannot meter external ACP executors".into()));
+        }
         let executor = match args.get("executor") {
             None => None,
             Some(value) => match value.as_str() {
@@ -791,10 +932,25 @@ impl<'a> AgentLoop<'a> {
         // statement about how much judgement the task needs rather than about
         // which machine is free.
         let named = args.get("model").and_then(|m| m.as_str()).map(str::trim).filter(|m| !m.is_empty());
-        let provider = match (careful, named) {
-            (true, _) => None,
-            (false, None) => Some(self.errand_provider().map_err(CoreError::Other)?),
-            (false, Some(named)) => Some(self.errand_on(named).await.map_err(CoreError::Other)?),
+        // Resolve every destination before spawning any child. Keep the existing
+        // per-assignment consent path and the pinned provider's no-fallback rule.
+        let mut routes = std::collections::BTreeMap::new();
+        if specialists {
+            for task in &tasks {
+                let profile = &self.rook.config.agent.team_roles[&roles[task]];
+                let selected =
+                    self.errand_on(&profile.model, Some(&roles[task])).await.map_err(CoreError::Other)?;
+                routes.insert(task.clone(), selected);
+            }
+        }
+        let provider = if specialists {
+            None
+        } else {
+            match (careful, named) {
+                (true, _) => None,
+                (false, None) => Some(self.errand_provider().map_err(CoreError::Other)?),
+                (false, Some(named)) => Some(self.errand_on(named, None).await.map_err(CoreError::Other)?),
+            }
         };
         let effort = careful.then_some(self.effort);
         let max_steps = args
@@ -834,10 +990,11 @@ impl<'a> AgentLoop<'a> {
                         inherited.clone(),
                         Bounds {
                             role: roles.get(task).cloned(),
+                            handoff: handoff.clone(),
                             steps: max_steps,
                             by: crew.by,
                             tokens: 0,
-                            provider: provider.clone(),
+                            provider: routes.get(task).cloned().or_else(|| provider.clone()),
                             effort,
                             isolated,
                             recipe: None,
@@ -883,15 +1040,17 @@ impl<'a> AgentLoop<'a> {
                 let inherited = inherited.clone();
                 let doing = doing.clone();
                 let said = relayed[i].clone();
-                let provider = provider.clone();
+                let provider = routes.get(task).cloned().or_else(|| provider.clone());
                 let executor = executor.clone();
                 let result_schema = result_schemas.get(task).cloned().flatten();
                 let equipment = equipment.get(task).cloned().flatten();
                 let role = roles.get(task).cloned();
+                let handoff = handoff.clone();
                 async move {
                     let _permit = limit.acquire().await;
                     let bounds = Bounds {
                         role,
+                        handoff,
                         steps: max_steps,
                         by: self.by,
                         tokens: each,
@@ -1084,6 +1243,7 @@ impl<'a> AgentLoop<'a> {
             spawned: self.spawned.clone(),
             cost_unknown: self.composite_cost_unknown.clone(),
             parent: self.session,
+            refusal_ancestors: self.refusal_ancestors.clone(),
             depth: self.depth,
             max_steps: self.max_steps,
             left_to_spend,
@@ -1104,8 +1264,18 @@ impl<'a> AgentLoop<'a> {
     /// decision with a cost — somebody's tokens, or content leaving for a host
     /// they did not pick for this. Past it the agent decides alone and says
     /// which and why, rather than proceeding quietly.
-    async fn errand_on(&self, named: &str) -> std::result::Result<std::sync::Arc<dyn Provider>, String> {
+    async fn errand_on(
+        &self,
+        named: &str,
+        role: Option<&str>,
+    ) -> std::result::Result<std::sync::Arc<dyn Provider>, String> {
         let config = &self.rook.config;
+        if let Some(alias) = crate::remote_agents::worker::alias() {
+            if alias != named {
+                return Err("pinned workers cannot switch model".into());
+            }
+            return Ok(self.provider.clone());
+        }
         if !config.models.contains_key(named) {
             return Err(match config.models.is_empty() {
                 true => format!(
@@ -1127,9 +1297,10 @@ impl<'a> AgentLoop<'a> {
             .map(|endpoint| endpoint.url)
             .unwrap_or_else(|| named.to_string());
 
+        let source = role.map_or_else(|| "a sub-task".to_string(), |r| format!("configured team role {r}"));
         if self.policy.stance() <= Stance::Assist {
             let risk = rook_tools::policy::Risk::Network(going_to.clone());
-            let asking = format!("a sub-task would run on {named}, at {going_to}");
+            let asking = format!("{source} would run on {named}, at {going_to}");
             match self.approver.ask(DELEGATE, &risk, Some(&asking)).await {
                 rook_tools::policy::Approval::Once => {}
                 rook_tools::policy::Approval::ForRun => self.policy.grant_for_run(&risk.subject()),
@@ -1140,12 +1311,10 @@ impl<'a> AgentLoop<'a> {
                 }
             }
         } else {
-            self.report(Reported::Decision(format!(
-                "a sub-task on {named}, at {going_to} — asked for by the call"
-            )));
+            self.report(Reported::Decision(format!("{source} on {named}, at {going_to}")));
         }
 
-        match crate::models::errand_provider_for(config, &self.vault, named) {
+        match crate::models::pinned_errand(config, &self.vault, named) {
             Ok(chosen) => Ok(std::sync::Arc::from(chosen)),
             Err(why) => Err(format!("{named:?} cannot be used: {why}")),
         }
@@ -1161,18 +1330,22 @@ impl<'a> AgentLoop<'a> {
     /// is the way round that fails safely.
     fn errand_provider(&self) -> std::result::Result<std::sync::Arc<dyn Provider>, String> {
         let config = &self.rook.config.agent;
-        let spec = config.errand_model.trim();
-        if (spec.is_empty() || spec == config.model)
-            && config.fallbacks.errand.is_none()
-            && config.fallbacks.main.is_none()
-        {
+        if crate::remote_agents::worker::alias().is_some() {
             return Ok(self.provider.clone());
         }
-        let spec =
-            if spec.is_empty() { self.provider.configured_source().unwrap_or(&config.model) } else { spec };
+        let spec = config.errand_model.trim();
+        let active = self.provider.configured_source().unwrap_or(&config.model);
+        if config.fallbacks.reuse_primary(spec, active, config.fallbacks.errand.as_deref()) {
+            return Ok(self.provider.clone());
+        }
+        let spec = if spec.is_empty() { active } else { spec };
         match crate::models::errand_provider_for(&self.rook.config, &self.vault, spec) {
             Ok(provider) => Ok(std::sync::Arc::from(provider)),
-            Err(e) if config.fallbacks.errand.is_some() || config.fallbacks.main.is_some() => {
+            Err(e)
+                if config.fallbacks.explicit_only
+                    || config.fallbacks.errand.is_some()
+                    || config.fallbacks.main.is_some() =>
+            {
                 Err(format!("explicit errand route unavailable: {e}"))
             }
             Err(e) => {

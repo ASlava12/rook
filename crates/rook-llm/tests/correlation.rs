@@ -427,3 +427,82 @@ async fn failover_keeps_the_actual_leaf_attempt_and_its_provider_request_id() {
     assert_eq!(ended[1].1.wire_request.unwrap().api, Api::Responses);
     assert_eq!(answered.seen.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn serialized_window_caps_all_dialects_without_losing_input() {
+    for dialect in ["openai", "responses", "anthropic", "google"] {
+        let server = Server::new(dialect, 0, false).await;
+        let model = provider(dialect, &server.url);
+        let text = format!("preserve-task {} end-of-task", "\"\\\n".repeat(250));
+        let mut req = Request::new(vec![Message::system("preserve-system"), Message::user(text.clone())]);
+        req.tools.push(tool());
+        req.context_limit = Some(350);
+        req.max_output_tokens = 1;
+        // The unescaped text alone fits. The encoded envelope cannot fit.
+        assert!(
+            matches!(
+                model.complete(req.clone()).await,
+                Err(rook_llm::LlmError::ContextOverflow { window: 350, .. })
+            ),
+            "{dialect}"
+        );
+        assert!(server.seen.lock().unwrap().is_empty());
+        req.context_limit = Some(1024);
+        req.max_output_tokens = 1024;
+        let log = Arc::new(Log::default());
+        let observer = Arc::new(Recorder { log: log.clone(), propagate: false });
+        model.complete_observed(req, observer).await.unwrap();
+        let seen = server.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let (headers, body) = &seen[0];
+        let wire = log.ended.lock().unwrap()[0].1.wire_request.unwrap();
+        let shape = wire.shape.unwrap();
+        let output = shape.max_output_tokens.unwrap() as usize;
+        assert!(output > 0 && output + content_length(headers).div_ceil(4) <= 1024, "{dialect}: {output}");
+        assert_eq!((shape.user, shape.system, shape.tools), (1, 1, 1));
+        assert!(body.to_string().contains(&serde_json::to_string(&text).unwrap()), "{dialect}");
+        assert!(body.to_string().contains("preserve-system"));
+        assert!(!body.to_string().contains("context_limit"));
+    }
+}
+
+#[tokio::test]
+async fn image_payload_is_charged_by_dimensions_instead_of_base64() {
+    let server = Server::new("openai", 0, false).await;
+    let model = provider("openai", &server.url);
+    let mut message = Message::user("describe");
+    message.images.push(rook_llm::Image {
+        mime_type: "image/png".into(),
+        width: 64,
+        height: 64,
+        data: "AAAA".repeat(4000),
+    });
+    let mut req = Request::new(vec![message]);
+    req.context_limit = Some(2048);
+    model.complete(req).await.unwrap();
+    let seen = server.seen.lock().unwrap();
+    let output = seen[0].1["max_tokens"].as_u64().unwrap();
+    assert!(output > 0 && output <= 512);
+    assert!(content_length(&seen[0].0) > 16000);
+}
+
+#[tokio::test]
+async fn explicit_endpoint_caps_even_without_a_host_budget() {
+    let server = Server::new("openai", 0, false).await;
+    let mut config = rook_llm::openai::Config::new(server.url.clone(), None, 1024);
+    config.proxy = rook_llm::Proxy::Direct;
+    config.context_window_explicit = true;
+    let model = rook_llm::openai::OpenAiCompatible::new("test", "gpt-5-mini", config).unwrap();
+    for cap in [0, 32000] {
+        let mut req = Request::new(vec![Message::user("small task")]);
+        req.max_output_tokens = cap;
+        req.context_limit = (cap != 0).then_some(32000);
+        model.complete(req).await.unwrap();
+    }
+    let seen = server.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for (header, body) in seen.iter() {
+        let output = body["max_completion_tokens"].as_u64().unwrap() as usize;
+        assert!(output > 0 && output + content_length(header).div_ceil(4) <= 1024);
+    }
+}

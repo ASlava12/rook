@@ -71,6 +71,8 @@ pub(super) fn valid_role(role: &str) -> bool {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Board {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_budget: Option<crate::team_budget::Report>,
     tasks: Vec<Task>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<Note>,
@@ -295,6 +297,12 @@ fn read(rook: &Rook, session: u128) -> crate::Result<(Archive, Option<Vec<u8>>)>
         return Err(CoreError::Other("invalid team board".into()));
     }
     Ok((boards, bytes))
+}
+pub(super) fn completed(rook: &Rook, parent: u128, board: &str, child: &str) -> crate::Result<bool> {
+    let (boards, _) = read(rook, parent)?;
+    Ok(boards
+        .get(board)
+        .is_some_and(|b| b.roles.values().flatten().any(|e| e.session == child && e.status == "finished")))
 }
 impl Rook {
     /// Read archived progress without acquiring or reviving any agent.

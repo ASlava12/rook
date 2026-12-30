@@ -1,0 +1,17 @@
+[workspace]
+[package]
+name = "rook-relay-test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+anyhow = "1"
+iroh = { version = "=0.98.2", default-features = false, features = ["tls-ring","test-utils"] }
+iroh-relay = { version = "=0.98.0", default-features = false, features = ["server","test-utils"] }
+rook-bridge = { path = ".." }
+tokio = { version = "1", features = ["net","macros","time","io-util","rt-multi-thread"] }
+
+[profile.release]
+opt-level = 1
+debug = 0

@@ -1,0 +1,42 @@
+;; Git "%H %s" to a compact Markdown list. Output is always shorter than input.
+(module
+ (memory (export "memory") 1)
+ (func $hex (param $b i32) (result i32)
+   (i32.or
+     (i32.lt_u (i32.sub (local.get $b) (i32.const 48)) (i32.const 10))
+     (i32.lt_u (i32.sub (local.get $b) (i32.const 97)) (i32.const 6))))
+ (func (export "rook_text_v1") (param $n i32) (result i32)
+  (local $i i32) (local $out i32) (local $start i32) (local $width i32)
+  (local $subject i32) (local $length i32)
+  (block $done (loop $line
+    (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+    (local.set $start (local.get $i))
+    (block $gap (loop $hash
+      (br_if $gap (i32.ge_u (local.get $i) (local.get $n)))
+      (br_if $gap (i32.eqz (call $hex (i32.load8_u (local.get $i)))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $hash)))
+    (local.set $width (i32.sub (local.get $i) (local.get $start)))
+    (if (i32.ne (i32.load8_u (local.get $i)) (i32.const 32))
+      (then (local.set $width (i32.const 0))))
+    (local.set $subject (i32.add (local.get $i) (i32.const 1)))
+    (block $end (loop $scan
+      (br_if $end (i32.ge_u (local.get $i) (local.get $n)))
+      (br_if $end (i32.eq (i32.load8_u (local.get $i)) (i32.const 10)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $scan)))
+    (if (i32.or (i32.eq (local.get $width) (i32.const 40)) (i32.eq (local.get $width) (i32.const 64)))
+      (then
+        (local.set $length (i32.sub (local.get $i) (local.get $subject)))
+        (memory.copy (i32.add (local.get $out) (i32.const 3)) (local.get $start) (i32.const 8))
+        (i32.store16 (local.get $out) (i32.const 0x202d))
+        (i32.store8 offset=2 (local.get $out) (i32.const 96))
+        (i32.store16 offset=11 (local.get $out) (i32.const 0x2060))
+        (local.set $out (i32.add (local.get $out) (i32.const 13)))
+        (memory.copy (local.get $out) (local.get $subject) (local.get $length))
+        (local.set $out (i32.add (local.get $out) (local.get $length)))
+        (i32.store8 (local.get $out) (i32.const 10))
+        (local.set $out (i32.add (local.get $out) (i32.const 1)))))
+    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+    (br $line)))
+  (local.get $out)))

@@ -12,6 +12,7 @@ const CHANGE_LOOKUPS: usize = 4;
 const PAYLOAD_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) struct Excerpt {
+    pub(super) remote: crate::remote_agents::RecentReceipts,
     pub(super) entries: Vec<TranscriptEntry>,
     through: Option<u64>,
     unread_before: Option<u64>,
@@ -29,6 +30,7 @@ pub(super) struct Excerpt {
 impl Excerpt {
     fn empty(through: Option<u64>) -> Self {
         Self {
+            remote: Default::default(),
             entries: Vec::new(),
             through,
             unread_before: None,
@@ -131,6 +133,10 @@ fn read_at(rook: &Rook, session: u128, floor: u64, through: u64) -> Excerpt {
         };
         before = event.seq;
         out.scanned += 1;
+        if event.record.kind == EventKind::Note && event.record.label == crate::remote_agents::OBSERVATION {
+            out.remote.observe(&rook.store, &event);
+            continue;
+        }
         if event.record.kind == EventKind::Note && event.record.label == crate::diagnostics::TIMING_LABEL {
             if out.timing_reads == KEEP_ENTRIES {
                 if !timing_limit_reported {
@@ -302,6 +308,33 @@ mod tests {
             rook_skills::SkillIndex::default(),
             root.into(),
         )
+    }
+
+    #[test]
+    fn remote_review_keeps_distinct_outcomes_at_the_checked_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let rook = engine(root.path());
+        let session = rook.start_session("mixed workers").unwrap();
+        let id = rook_store::format_session_id(123);
+        let observe = |peer: &str, status: &str| {
+            let body = serde_json::json!({"peer":peer,"id":id,"status":status,"pending":false});
+            rook.log(session, EventKind::Note, crate::remote_agents::OBSERVATION, &body.to_string()).unwrap()
+        };
+        observe("previous", "completed");
+        let floor = observe("build", "running");
+        observe("review", "blocked");
+        let done = observe("build", "completed");
+        let future = observe("review", "completed");
+        let early = read_at(&rook, session, floor, done).remote.reminder().unwrap();
+        assert!(early.contains("status=running"));
+        assert!(!early.contains("status=completed"));
+        let stage = read_at(&rook, session, floor, future);
+        assert!(stage.entries.is_empty());
+        let summary = stage.remote.reminder().unwrap();
+        assert!(summary.contains(&format!("peer=build id={id} status=completed")));
+        assert!(summary.contains(&format!("peer=review id={id} status=blocked")));
+        assert!(!summary.contains("running") && !summary.contains("previous"));
+        assert_eq!(summary.matches("peer=").count(), 2);
     }
 
     #[test]

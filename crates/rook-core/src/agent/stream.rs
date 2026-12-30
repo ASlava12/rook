@@ -8,6 +8,13 @@ use rook_llm::{Assembler, ResponseStream};
 use rook_store::EventKind;
 
 impl AgentLoop<'_> {
+    pub(super) fn screen_report(&self) -> bool {
+        self.policy.is_scheduled()
+            && self.policy.stance() == rook_tools::policy::Stance::ReadOnly
+            && self.depth == 0
+            && !self.checking
+    }
+
     pub(super) fn unconfirmed_reason(&self, assembler: &Assembler, reason: &str) -> Option<String> {
         if assembler.completion_confirmed() {
             return None;
@@ -77,7 +84,10 @@ impl AgentLoop<'_> {
                                 nothing_yet = false;
                             }
                             if !matches!(delta, rook_llm::Delta::ToolCall(_) | rook_llm::Delta::ReasoningDone(_) | rook_llm::Delta::IncompleteDetails(_)) {
-                                on_progress(Progress::Delta(&delta));
+                                // The assembled report is emitted once it has passed the envelope check.
+                                if !self.screen_report() || !matches!(delta, rook_llm::Delta::Text(_)) {
+                                    on_progress(Progress::Delta(&delta));
+                                }
                             }
                             if let Err(e) = assembler.push(delta) {
                                 broke = Some(CoreError::Other(e.to_string()));
@@ -161,7 +171,9 @@ impl AgentLoop<'_> {
                     .ok();
             }
             let partial = assembler.finish();
-            if !partial.message.content.is_empty() {
+            if !partial.message.content.is_empty()
+                && !(self.screen_report() && crate::sources::tool_result_echo(&partial.message.content))
+            {
                 let said = partial.message.content;
                 self.rook.log(self.session, EventKind::AssistantMessage, "cut off", &said).ok();
             }

@@ -28,6 +28,8 @@ use crate::AppState;
 use rook_core::delivery;
 pub(crate) mod activity;
 pub(crate) mod followups;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod mobile;
 mod replay;
 mod work_slot;
 
@@ -585,6 +587,21 @@ async fn serve(
                     false => text,
                 };
                 let requested_goal = text.strip_prefix("/goal ").map(str::trim).filter(|s| !s.is_empty());
+                if let Some(team) = &options.team {
+                    if let Err(why) = team.validate() {
+                        report_window(&outbound, why.into()).await;
+                        continue;
+                    }
+                    if requested_goal.is_some()
+                        || options.recipe.is_some()
+                        || submission_target.is_some()
+                        || (team.role.is_some()
+                            && (options.output.is_some() || options.output_schema.is_some()))
+                    {
+                        report_window(&outbound,"team selection needs a new ordinary prompt without recipes or direct-role output contracts".into()).await;
+                        continue;
+                    }
+                }
                 // Cover the first-session claim and live registration with the
                 // same admission lock used for ordinary turn starts. A second
                 // socket must see either the saved claim or its live turn.
@@ -716,6 +733,10 @@ async fn serve(
                         continue;
                     }
                 };
+                if existing.is_some() && options.team.is_some() {
+                    report_window(&outbound, "a team prompt cannot steer an active goal".into()).await;
+                    continue;
+                }
                 if requested_goal.is_some() || existing.is_some() {
                     let continuation = existing.is_some() && text == rook_core::agent::CARRY_ON;
                     let identified_continuation =
@@ -972,6 +993,10 @@ async fn serve(
                 // everything the turn had done to say one sentence to it.
                 let current = state.live.read().await.get(&id).filter(|l| l.running()).cloned();
                 if let Some(live) = current {
+                    if options.team.is_some() {
+                        report_window(&outbound, "a team prompt cannot steer a running turn".into()).await;
+                        continue;
+                    }
                     if !options.attachments.is_empty() {
                         report_window(&outbound, "Attachments cannot be added to a running turn; wait for it to finish or stop it first.".into()).await;
                         continue;
@@ -1428,6 +1453,42 @@ async fn begin(
     prompt: StartTurn,
     options: rook_proto::TurnOptions,
 ) -> Arc<Live> {
+    // Resolve before assigning UI controls, installing shared servers or
+    // persisting follow-up settings. Core also enforces this for other clients.
+    let inherited;
+    let settings = if !settings.policy.is_fixed_read_only()
+        && match &prompt {
+            StartTurn::FollowUps => true,
+            StartTurn::Prompt(text, _) => {
+                rook_core::agent::carrying_on(text) || text == rook_core::agent::CARRY_ON
+            }
+        }
+        && engine.read().await.store.replay_boundary(session).map_or(true, |b| b.phone)
+    {
+        inherited = Arc::new(Settings::mobile(&*engine.read().await));
+        &inherited
+    } else {
+        settings
+    };
+    let calendar;
+    let settings = if settings.policy.is_fixed_read_only() {
+        settings
+    } else {
+        let rook = engine.read().await;
+        use rook_tools::policy::{Policy, Stance};
+        match rook_core::schedules::active_stance(&rook, session).unwrap_or(Some(Stance::ReadOnly)) {
+            Some(stance @ (Stance::Assist | Stance::ReadOnly)) => {
+                calendar = Arc::new(Settings {
+                    policy: Arc::new(Policy::scheduled(stance, &rook.config.sandbox.deny)),
+                    effort: std::sync::RwLock::new(settings.effort()),
+                    model: std::sync::RwLock::new(settings.model()),
+                    config: settings.config.clone(),
+                });
+                &calendar
+            }
+            _ => settings,
+        }
+    };
     let input_limits = engine.read().await.config.user_input;
     let patience = engine.read().await.config.agent.answer_timeout();
     // A question waits longer than an approval, and for the opposite reason:
@@ -1440,6 +1501,10 @@ async fn begin(
     // window attached and to the backlog for the next one.
     let (from_turn, events) = mpsc::unbounded_channel::<ChatEvent>();
     let (approver, relay) = approver(from_turn.clone(), patience, input_limits);
+    #[cfg(any(windows, target_os = "linux"))]
+    if state.phone_approvals && !settings.policy.is_fixed_read_only() {
+        approver.enable_phone_reviews();
+    }
     let (asker, ask_relay) = asker(from_turn.clone(), deciding, input_limits);
     let activity = activity::Observation::new(&*engine.read().await, session);
     let watchdog = activity.start(approver.clone(), asker.clone(), from_turn.clone());
@@ -1486,6 +1551,7 @@ async fn begin(
     });
 
     Arc::new(Live {
+        started: std::time::Instant::now(),
         epoch: rook_store::format_session_id(rook_store::new_session_id()),
         task,
         helpers,
@@ -1580,6 +1646,7 @@ where
 /// approver and the asker belong to the turn, so a question put while nobody
 /// was watching is still there to answer when somebody is.
 pub struct Live {
+    started: std::time::Instant,
     epoch: String,
     activity: Option<Arc<activity::Observation>>,
     completed: Arc<AtomicBool>,
@@ -1748,6 +1815,7 @@ impl Live {
         asker: Arc<ChannelAsker>,
     ) -> Self {
         Self {
+            started: std::time::Instant::now(),
             epoch: rook_store::format_session_id(rook_store::new_session_id()),
             task,
             activity: None,
@@ -1914,7 +1982,7 @@ async fn turn(
     };
 
     let equipment = shared.clone();
-    let shared = shared.get_or_init(|| Shared::for_project(&rook)).await;
+    let shared = Shared::for_turn(&shared, &rook, &connection.settings).await;
 
     let mut agent = AgentLoop::new(&rook, provider.into(), session);
     agent.observer = connection
@@ -1934,7 +2002,7 @@ async fn turn(
     agent.approver = connection.approver.clone();
     agent.ask_via(connection.asker.clone());
     agent.options = connection.options.clone();
-    rook_core::agent::equip(&mut agent, shared.servers.clone(), &shared.mcp, shared.jobs.clone());
+    Shared::attach(shared, &mut agent);
 
     let emit = outbound.clone();
     // Cloned out before the loop borrows the agent: a call's phrase names paths
@@ -2005,7 +2073,7 @@ async fn goal_turn(
 ) {
     let shared = {
         let rook = engine.read().await;
-        equipment.get_or_init(|| Shared::for_project(&rook)).await
+        Shared::for_turn(equipment, &rook, &connection.settings).await
     };
     let _ = outbound.send(ChatEvent::Agent { receipt: None, admission: None, extension_ui: None, text: "Goal started in this session; continuing automatically between stages. Ctrl-C pauses; /continue resumes.".into() });
     let mut announced_retry = None;
@@ -2122,7 +2190,7 @@ async fn goal_turn(
                 if run.iterations > 0 {
                     agent.options.attachments.clear();
                 }
-                rook_core::agent::equip(&mut agent, shared.servers.clone(), &shared.mcp, shared.jobs.clone());
+                Shared::attach(shared, &mut agent);
                 Ok(agent)
             },
             |progress| {
@@ -2194,7 +2262,7 @@ async fn ended_goal(
     session: u128,
     run: Run,
     connection: &Connection,
-    shared: &Shared,
+    shared: Option<&Shared>,
     followups_ready: bool,
 ) -> bool {
     if followups_ready {
@@ -2220,7 +2288,7 @@ async fn ended_goal(
         agent.effort = connection.settings.effort();
         agent.approver = connection.approver.clone();
         agent.ask_via(connection.asker.clone());
-        rook_core::agent::equip(&mut agent, shared.servers.clone(), &shared.mcp, shared.jobs.clone());
+        Shared::attach(shared, &mut agent);
         let result = agent
             .run_followups(|progress| {
                 if let Some(event) = as_event(progress, &rook.workspace) {
@@ -2415,6 +2483,25 @@ pub struct Shared {
 }
 
 impl Shared {
+    // Do not initialize a project pool for a phone, or reuse one started by
+    // a desktop window. Connecting an MCP stdio server can itself run code.
+    async fn for_turn<'a>(
+        cell: &'a tokio::sync::OnceCell<Self>,
+        rook: &rook_core::Rook,
+        settings: &Settings,
+    ) -> Option<&'a Self> {
+        if settings.policy.is_fixed_read_only() {
+            return None;
+        }
+        Some(cell.get_or_init(|| Self::for_project(rook)).await)
+    }
+
+    fn attach(shared: Option<&Self>, agent: &mut AgentLoop<'_>) {
+        if let Some(shared) = shared {
+            rook_core::agent::equip(agent, shared.servers.clone(), &shared.mcp, shared.jobs.clone());
+        }
+    }
+
     pub async fn for_project(rook: &rook_core::Rook) -> Self {
         Self {
             servers: rook_core::agent::servers_for(&rook.config, &rook.workspace),
@@ -2452,6 +2539,10 @@ impl Settings {
         }
     }
 
+    fn mobile(rook: &rook_core::Rook) -> Self {
+        Self { policy: Arc::new(rook_tools::policy::Policy::fixed_read_only()), ..Self::new(rook) }
+    }
+
     /// A policy and an effort that no config was read for, so the registry's
     /// own bookkeeping can be tested without a project on disk. Reached only
     /// through `Live::for_test`, which is the seam.
@@ -2480,7 +2571,11 @@ impl Settings {
         ChatEvent::Settings {
             mode: self.policy.stance().as_str().into(),
             effort: self.effort().as_str().into(),
-            stances: rook_tools::policy::Stance::ALL.iter().map(|s| s.as_str().to_string()).collect(),
+            stances: if self.policy.is_fixed_read_only() || self.policy.is_scheduled() {
+                vec![self.policy.stance().as_str().to_owned()]
+            } else {
+                rook_tools::policy::Stance::ALL.iter().map(|s| s.as_str().to_string()).collect()
+            },
             efforts: rook_llm::Effort::ALL.iter().map(|e| e.as_str().to_string()).collect(),
             // What it is running on and what else it could: a page that drew
             // its own list would be drawing its memory of the file rather than
@@ -2492,6 +2587,12 @@ impl Settings {
 
     fn set(&self, name: &str, value: &str) -> Result<(), String> {
         match name {
+            "stance" | "mode" if self.policy.is_scheduled() && value != self.policy.stance().as_str() => {
+                Err("the schedule fixes permissions for this run".into())
+            }
+            "stance" | "mode" if self.policy.is_fixed_read_only() && value != "readonly" => {
+                Err("phone turns are restricted to read-only mode".into())
+            }
             "stance" | "mode" => rook_tools::policy::Stance::parse(value)
                 .map(|mode| self.policy.set_stance(mode))
                 .ok_or_else(|| format!("no mode {value:?}")),
@@ -2609,6 +2710,7 @@ mod tests {
             approver(to_turn.clone(), std::time::Duration::from_secs(1), Default::default());
         let (asker, ask_relay) = asker(to_turn, std::time::Duration::from_secs(1), Default::default());
         Live {
+            started: std::time::Instant::now(),
             epoch: rook_store::format_session_id(rook_store::new_session_id()),
             task: tokio::spawn(std::future::pending()),
             activity: None,

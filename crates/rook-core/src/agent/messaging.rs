@@ -133,6 +133,22 @@ impl Mailboxes {
         })
     }
 
+    pub(super) fn save_budget(
+        &self,
+        rook: &crate::Rook,
+        name: &str,
+        report: crate::team_budget::Report,
+    ) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = state.board.clone();
+        let Some(saved) = state.saved.as_mut().filter(|s| s.name() == name) else {
+            return Ok(());
+        };
+        next.last_budget = Some(report);
+        saved.save(rook, &next).map_err(crate::CoreError::Other)?;
+        state.board = next;
+        Ok(())
+    }
     pub(super) fn open_board(&self, rook: &crate::Rook, session: u128, name: &str) -> Result<()> {
         let (saved, board) = super::team::Saved::open(rook, session, name)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

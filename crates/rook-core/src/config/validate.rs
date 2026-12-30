@@ -11,7 +11,17 @@ impl Config {
             errors.push("memory.sleep_days must be between 1 and 36500".into());
         }
         errors.extend(self.telemetry.runtime_diagnostics.errors());
+        if let Some(usd) = self.agent.team_budget_usd
+            && let Err(why) = crate::team_budget::Ledger::new(usd)
+        {
+            errors.push(why.to_string());
+        }
         errors.extend(self.remote_agents.errors());
+        for (route, alias) in &self.remote_agents.worker_models {
+            if let Err(why) = crate::models::worker_destination(self, alias) {
+                errors.push(format!("remote_agents.worker_models.{route}: {why}"));
+            }
+        }
         for route in &self.remote_agents.routes {
             if !self.inbound.enabled || !self.inbound.routes.contains_key(route) {
                 errors.push(format!(

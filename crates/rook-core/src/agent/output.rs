@@ -60,6 +60,7 @@ impl<'a> AgentLoop<'a> {
                 effort: Some(rook_llm::Effort::Low),
                 cache_ttl: Default::default(),
                 model_capabilities: Default::default(),
+                context_limit: Some(self.budget.window),
                 trace: Default::default(),
             };
             let input = request.messages.iter().map(|m| m.content.len().div_ceil(3)).sum::<usize>();

@@ -38,6 +38,25 @@ fn devices_use_operator_home_and_allow_exact_revocation_with_broken_config() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["revoked"], id);
     assert_eq!(list(), serde_json::json!([]));
+    let activity = run(&["activity", "--limit", "1"]);
+    assert!(activity.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&activity.stdout).unwrap();
+    let entry = &data["activity"][0];
+    assert_eq!(entry["action"], "revoke");
+    assert_eq!(entry["device"], id);
+    assert_eq!(entry["ok"], true);
+    assert_eq!(entry.as_object().unwrap().len(), 4);
+    for limit in ["0", "257"] {
+        assert!(!run(&["activity", "--limit", limit]).status.success());
+    }
+    // Corruption of local history must neither leak its contents nor block revocation.
+    std::fs::write(local.join("activity.json"), "sensitive-test-string").unwrap();
+    let broken = run(&["activity"]);
+    assert!(!broken.status.success() && broken.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&broken.stderr).contains("sensitive-test-string"));
+    std::fs::write(local.join("devices.json"), records.to_string()).unwrap();
+    assert!(run(&["revoke", &id]).status.success());
+    assert_eq!(list(), serde_json::json!([]));
     assert!(!run(&["revoke", &id]).status.success());
 }
 
@@ -417,4 +436,44 @@ task="Review the attached text without modifying files."
     assert!(!publisher().output().await.unwrap().status.success());
     assert!(!action(&["probe"], "").await.unwrap().status.success());
     server.abort();
+}
+
+#[cfg(windows)]
+#[test]
+fn revoker_cli_requires_an_independent_pin_and_preserves_pending_on_restart() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let cmd = |home: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rook"))
+            .env("ROOK_HOME", home)
+            .env("ROOK_CONFIG_DIR", home)
+            .args(["--json", "devices"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let parse = |o: std::process::Output| {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+    };
+    let host = parse(cmd(a.path(), &["identity", "--init"]));
+    let path = b.path().join("pc.der");
+    let file = path.to_str().unwrap();
+    let remote = parse(cmd(b.path(), &["identity", "--init", "--export-cert", file]));
+    let pin = remote["pin"].as_str().unwrap();
+    let trust = |key: &str| {
+        cmd(a.path(), &["trust-revoker", "--cert", file, "--pin", key, "--address", "127.0.0.1:9030"])
+    };
+    let id = "ab".repeat(16);
+    let list = serde_json::json!([{"id":id,"route":"home","policy":"a".repeat(64),"host":host["pin"],"phone":"b".repeat(64)}]);
+    std::fs::write(a.path().join("controllers/devices.json"), list.to_string()).unwrap();
+    assert!(!trust(&"ab".repeat(32)).status.success());
+    parse(trust(pin));
+    parse(cmd(a.path(), &["revoke", &id]));
+    let rows = parse(cmd(a.path(), &["revokers"]));
+    assert_eq!(rows["peers"][0]["pending"], 1);
+    assert_eq!(rows["peers"][0]["pin"], pin);
+    assert!(rows["peers"][0].get("cert").is_none());
+    parse(cmd(a.path(), &["forget-revoker", pin]));
+    assert_eq!(parse(cmd(a.path(), &["revokers"]))["peers"], serde_json::json!([]));
 }

@@ -2708,3 +2708,195 @@ async fn a_goal_continues_the_existing_conversation_across_limits_and_restart() 
     assert!(provider.seen.lock().unwrap()[0].contains("ORIGINAL_REQUIREMENT"));
     assert!(provider.seen.lock().unwrap().iter().any(|p| p.contains("More work remains")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_files_must_exist_even_after_a_passing_review() {
+    fn save(path: &str) -> rook_llm::Result<Response> {
+        let mut response = answer("").unwrap();
+        response.stop_reason = StopReason::ToolUse;
+        response.message.tool_calls.push(ToolCall {
+            id: path.into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path":path,"content":"done"}),
+        });
+        Ok(response)
+    }
+    for pair in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let rook = engine(workspace.path(), store.path());
+        let task =
+            if pair { "Create evidence.txt and second.txt" } else { "Создай файл second.txt." };
+        let run = work::start(
+            &rook,
+            Start {
+                conversation: None,
+                goal: task.into(),
+                workspace: None,
+                autonomous: true,
+                max_iterations: Some(3),
+                max_tokens: None,
+                max_seconds: None,
+            },
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        if pair {
+            replies.push(save("evidence.txt"));
+        } else {
+            std::fs::write(workspace.path().join("evidence.txt"), "unrelated").unwrap();
+        }
+        let claim = "I created second.txt.";
+        replies.extend([answer(claim), read(), answer("VERDICT: holds")]);
+        let provider = Script::new(replies);
+        let first = work::advance(
+            &rook,
+            &run.id,
+            |session| {
+                let mut agent = AgentLoop::new(&rook, provider.clone(), session);
+                agent.allow_everything_not_denied();
+                Ok(agent)
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.status, Status::Queued, "{first:?}");
+        assert!(first.verification.contains("missing"), "{first:?}");
+        assert!(!first.reply.contains(claim));
+        assert!(!first.recent.last().unwrap().summary.contains(claim));
+        assert!(!workspace.path().join("second.txt").exists());
+        drop(rook);
+        let rook = engine(workspace.path(), store.path());
+        let repair = Script::new(vec![save("second.txt"), answer(claim), read(), answer("VERDICT: holds")]);
+        let final_run = work::advance(
+            &rook,
+            &run.id,
+            |session| {
+                let mut agent = AgentLoop::new(&rook, repair.clone(), session);
+                agent.allow_everything_not_denied();
+                Ok(agent)
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(final_run.status, Status::Completed, "{final_run:?}");
+        assert!(repair.seen.lock().unwrap()[0].contains("missing"));
+        assert_eq!(std::fs::read(workspace.path().join("second.txt")).unwrap(), b"done");
+        assert_eq!(final_run.recent[1].changed, ["second.txt"]);
+    }
+}
+
+#[test]
+fn child_refusal_survives_managed_verification_outage() {
+    // The parent, delegate and independent verifier can share a single
+    // debug stack. Match rookd's worker size without changing other tests.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_managed_child_refusal());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn check_managed_child_refusal() {
+    let workspace = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("evidence.txt"), "unrelated").unwrap();
+    let rook = engine(workspace.path(), store.path());
+    let session = rook.start_session("saved refusal").unwrap();
+    let run = conversation_goal(&rook, session, "Create other.txt");
+    let tool = |name: &str, arguments| {
+        let mut response = answer("").unwrap();
+        response.stop_reason = StopReason::ToolUse;
+        response.message.tool_calls.push(ToolCall { id: name.into(), name: name.into(), arguments });
+        Ok(response)
+    };
+    let provider = Script::new(vec![
+        tool("delegate", serde_json::json!({"task":"Handle the restricted document"})),
+        tool("write_file", serde_json::json!({"path":"other.txt","content":"private"})),
+        answer("Access refused."),
+        answer("I created other.txt."),
+        Err(rook_llm::LlmError::Other("provider temporarily unavailable".into())),
+    ]);
+    let first = work::advance(
+        &rook,
+        &run.id,
+        |session| {
+            let mut agent = AgentLoop::new(&rook, provider.clone(), session);
+            agent.policy = Arc::new(
+                rook_tools::policy::Policy::compile(
+                    rook_tools::policy::Stance::Assist,
+                    &[],
+                    &[],
+                    &["other.txt".into()],
+                )
+                .0,
+            );
+            Ok(agent)
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.status, Status::RetryWait, "{first:?}");
+    assert!(work::read(&rook, &run.id).unwrap().active.unwrap().answer.is_some());
+    work::update(&rook, &run.id, |s| {
+        s.run.next_attempt_at = Some(0);
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..140 {
+        rook.log(session, rook_store::EventKind::Note, "noise", "irrelevant").unwrap();
+    }
+    drop(rook);
+    let rook = engine(workspace.path(), store.path());
+    let checker = Script::new(vec![read(), answer("VERDICT: holds")]);
+    let result =
+        work::advance(&rook, &run.id, |session| Ok(AgentLoop::new(&rook, checker.clone(), session)), |_| {})
+            .await
+            .unwrap();
+    assert_eq!(result.status, Status::Blocked, "{result:?}");
+    assert!(result.reply.contains("refusal"), "{result:?}");
+    assert_eq!(checker.seen.lock().unwrap().len(), 2);
+    assert!(!workspace.path().join("other.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_output_check_uses_only_applied_goal_changes() {
+    for replace in [false, true] {
+        let workspace = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("evidence.txt"), "unrelated").unwrap();
+        let rook = engine(workspace.path(), store.path());
+        let session = rook.start_session("corrected files").unwrap();
+        let run = conversation_goal(&rook, session, "Create original.md");
+        if replace {
+            work::steer(&rook, &run.id, correction("swap", "/goal Create final.md")).unwrap();
+            std::fs::write(workspace.path().join("original.md"), "old").unwrap();
+        }
+        work::steer(&rook, &run.id, correction("withdrawn", "/goal Create evidence.txt")).unwrap();
+        work::withdraw_instruction(&rook, &run.id, "withdrawn", WithdrawInstruction { revision: 0 }).unwrap();
+        let provider = Script::new(vec![answer("Done."), read(), answer("VERDICT: holds")]);
+        let result = work::advance(
+            &rook,
+            &run.id,
+            |session| Ok(AgentLoop::new(&rook, provider.clone(), session)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, Status::Queued, "{result:?}");
+        assert!(result.verification.contains("file #1"), "{result:?}");
+        assert_eq!(result.goal, if replace { "Create final.md" } else { "Create original.md" });
+    }
+}

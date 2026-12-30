@@ -6,11 +6,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# Keep the standard portable-pty dependency of rterm-pty. The fork's
+# passthrough mode echoed resize requests while PowerShell kept 100 columns.
 [dependencies]
 rterm-core = { git = "https://github.com/ASlava12/rterm", rev = "1a7cbe3c5fd317a49b8fb05fd7df60af33018b36" }
 rterm-pty = { git = "https://github.com/ASlava12/rterm", rev = "1a7cbe3c5fd317a49b8fb05fd7df60af33018b36" }
 serde_json = "1"
 anyhow = "1"
-
-[patch.crates-io]
-portable-pty = { git = "https://github.com/ASlava12/rterm", rev = "1a7cbe3c5fd317a49b8fb05fd7df60af33018b36" }

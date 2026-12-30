@@ -55,7 +55,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 
 tempfile = "3.27.0"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 
 [dev-dependencies]

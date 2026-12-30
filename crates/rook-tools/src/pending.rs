@@ -51,19 +51,21 @@ impl Default for Limits {
     }
 }
 
-struct Entry<Q, A> {
+struct Entry<Q, A, D> {
+    detail: Option<D>,
+    started: tokio::time::Instant,
     request: Q,
     answer: oneshot::Sender<A>,
     bytes: usize,
 }
 
-pub struct Pending<Q, A> {
+pub struct Pending<Q, A, D = ()> {
     requests: UnboundedSender<Q>,
     /// A plain mutex, never held across an await: the answer arrives on a key
     /// press in the TUI, which is not async, and `try_lock` there dropped the
     /// answer on the floor whenever a second question was in flight — the person
     /// had answered and then waited out the whole timeout for nothing.
-    waiting: Mutex<BTreeMap<String, Entry<Q, A>>>,
+    waiting: Mutex<BTreeMap<String, Entry<Q, A, D>>>,
     next_id: AtomicU64,
     epoch: String,
     patience: Duration,
@@ -75,6 +77,12 @@ impl<Q, A> Pending<Q, A> {
     /// `patience` bounds the wait: a closed tab or an abandoned terminal would
     /// otherwise leave the turn pending forever, holding its locks with it.
     pub fn new(requests: UnboundedSender<Q>, patience: Duration, limits: Limits) -> Self {
+        Self::with_details(requests, patience, limits)
+    }
+}
+
+impl<Q, A, D> Pending<Q, A, D> {
+    pub(crate) fn with_details(requests: UnboundedSender<Q>, patience: Duration, limits: Limits) -> Self {
         let limits = Limits {
             max_requests: limits.max_requests.clamp(1, 4096),
             max_bytes: limits.max_bytes.clamp(4096, 32 * 1024 * 1024),
@@ -128,6 +136,19 @@ impl<Q, A> Pending<Q, A> {
     where
         Q: Clone + Serialize,
     {
+        self.ask_with_detail(build, None).await
+    }
+
+    /// The extra, local-only material never goes through the event channel or
+    /// into replay. If space is tight the ordinary local question still works.
+    pub(crate) async fn ask_with_detail(
+        &self,
+        build: impl FnOnce(String) -> Q,
+        detail: Option<(D, usize)>,
+    ) -> Result<A, Unanswered>
+    where
+        Q: Clone + Serialize,
+    {
         let id = format!("{}-{}", self.epoch, self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         let request = build(id.clone());
@@ -144,7 +165,22 @@ impl<Q, A> Pending<Q, A> {
                 return Err(Unanswered::Full("user_input.max_bytes"));
             }
             // Admission precedes the extra copy retained for reconnecting views.
-            waiting.insert(id.clone(), Entry { request: request.clone(), answer: tx, bytes: counted.bytes });
+            let detail = detail
+                .filter(|(_, cost)| *cost <= self.limits.max_bytes - retained - counted.bytes)
+                .map(|(value, cost)| {
+                    counted.bytes += cost;
+                    value
+                });
+            waiting.insert(
+                id.clone(),
+                Entry {
+                    detail,
+                    started: tokio::time::Instant::now(),
+                    request: request.clone(),
+                    answer: tx,
+                    bytes: counted.bytes,
+                },
+            );
         }
         // Cancellation drops the future at its await, bypassing all ordinary
         // return paths. Keep removal tied to the future's lifetime instead.
@@ -194,9 +230,48 @@ impl<Q, A> Pending<Q, A> {
         true
     }
 
+    pub(crate) fn first_detail<R>(
+        &self,
+        ttl: Duration,
+        select: impl Fn(&Q, &D, Duration) -> Option<R>,
+    ) -> Option<R> {
+        self.hold().values().find_map(|e| {
+            let remaining = self.patience.min(ttl).checked_sub(e.started.elapsed())?;
+            if e.answer.is_closed() || remaining.is_zero() {
+                return None;
+            }
+            select(&e.request, e.detail.as_ref()?, remaining)
+        })
+    }
+
+    pub(crate) fn answer_detail(
+        &self,
+        id: &str,
+        ttl: Duration,
+        matches: impl FnOnce(&D) -> bool,
+        answer: A,
+    ) -> bool {
+        let mut waiting = self.hold();
+        let Some(e) = waiting.get(id) else {
+            return false;
+        };
+        if e.answer.is_closed()
+            || !e.detail.as_ref().is_some_and(matches)
+            || e.started.elapsed() >= self.patience.min(ttl)
+        {
+            return false;
+        }
+        let Some(e) = waiting.remove(id) else {
+            return false;
+        };
+        drop(waiting);
+        self.changed();
+        e.answer.send(answer).is_ok()
+    }
+
     /// A poisoned map is one a panicking asker left mid-insert; the entries are
     /// still sound, and refusing to answer anything afterwards is worse.
-    fn hold(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry<Q, A>>> {
+    fn hold(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Entry<Q, A, D>>> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -219,12 +294,12 @@ impl std::io::Write for Count {
     }
 }
 
-struct Waiting<'a, Q, A> {
-    pending: &'a Pending<Q, A>,
+struct Waiting<'a, Q, A, D> {
+    pending: &'a Pending<Q, A, D>,
     id: &'a str,
 }
 
-impl<Q, A> Drop for Waiting<'_, Q, A> {
+impl<Q, A, D> Drop for Waiting<'_, Q, A, D> {
     fn drop(&mut self) {
         if self.pending.hold().remove(self.id).is_some() {
             self.pending.changed();

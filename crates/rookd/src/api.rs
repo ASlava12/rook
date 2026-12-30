@@ -92,6 +92,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/{id}/bookmarks", get(bookmarks).post(mark_bookmark))
         .route("/api/sessions/{id}/history", get(history_page))
         .route("/api/sessions/{id}/last-answer", get(last_answer))
+        .route("/api/sessions/{id}/teams", get(team_boards))
+        .route("/api/team-roles", get(team_roles))
         .route("/api/sessions/{id}/delegated-results", get(delegated_results))
         .route(
             "/api/sessions/{id}/export",
@@ -140,6 +142,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/{id}/rewind", post(rewind))
         .route("/api/sessions/{id}/move", post(move_session))
         .route("/api/memory/sleep", get(sleep_view).post(sleep_action))
+        .route("/api/project/graph", post(project_graph).layer(axum::extract::DefaultBodyLimit::max(16384)))
         .route("/api/memory", get(memory).post(forget))
         .route("/api/memory/search", get(memory_search))
         .route("/api/memory/add", post(remember))
@@ -223,7 +226,10 @@ impl From<CoreError> for Fail {
     fn from(e: CoreError) -> Self {
         let (status, kind, hint) = match &e {
             CoreError::NoSession(_) => (StatusCode::NOT_FOUND, "not_found", None),
-            CoreError::InvalidConversationRecall(_) => (StatusCode::BAD_REQUEST, "bad_request", None),
+            CoreError::InvalidConversationRecall(_) | CoreError::InvalidInspectionNote => {
+                (StatusCode::BAD_REQUEST, "bad_request", None)
+            }
+            CoreError::RecoveryConflict(_) => (StatusCode::CONFLICT, "recovery_conflict", None),
             CoreError::Skill(rook_skills::SkillError::NotFound(_)) => {
                 (StatusCode::NOT_FOUND, "not_found", None)
             }
@@ -354,40 +360,73 @@ async fn edit_tasks(
     Json(edit): Json<rook_core::execution::TaskEdit>,
 ) -> ApiResult<u64> {
     let session = session_id(&id)?;
-    // Check the operator file at write time. Revocation must also work
-    // while a long-running turn elsewhere prevents the usual config reload.
-    if !rook_core::Config::load_from(s.config_path.clone())
-        .is_ok_and(|c| c.agent.allow_task_edits && c.agent.turn_checklist)
-    {
-        return Err(Fail(
-            StatusCode::FORBIDDEN,
-            ApiError::new("task_edits_disabled", "enable agent.turn_checklist and agent.allow_task_edits"),
-        ));
-    }
-    let revision = s.rook.read().await.edit_incomplete_tasks(session, edit).map_err(|_| {
-        Fail(
-            StatusCode::CONFLICT,
-            ApiError::new(
-                "task_conflict",
-                "requires enabled checklist, valid marks and matching idle incomplete execution",
-            ),
-        )
-    })?;
-    Ok(Json(revision))
+    tokio::task::spawn_blocking(move || {
+        let rook = s.rook.blocking_read();
+        // Check the operator file at write time. Revocation must also work
+        // while a long-running turn elsewhere prevents the usual config reload.
+        if !rook_core::Config::load_from(s.config_path.clone())
+            .is_ok_and(|c| c.agent.allow_task_edits && c.agent.turn_checklist)
+        {
+            return Err(Fail(
+                StatusCode::FORBIDDEN,
+                ApiError::new(
+                    "task_edits_disabled",
+                    "enable agent.turn_checklist and agent.allow_task_edits",
+                ),
+            ));
+        }
+        let revision = rook.edit_incomplete_tasks(session, edit).map_err(|_| {
+            Fail(
+                StatusCode::CONFLICT,
+                ApiError::new(
+                    "task_conflict",
+                    "requires enabled checklist, valid marks and matching idle incomplete execution",
+                ),
+            )
+        })?;
+        Ok(Json(revision))
+    })
+    .await
+    .map_err(|e| Fail(StatusCode::INTERNAL_SERVER_ERROR, ApiError::new("internal", e.to_string())))?
 }
 
 async fn task_progress(
     State(s): State<Shared>,
     Path(id): Path<String>,
 ) -> ApiResult<Option<rook_core::execution::TaskProgress>> {
-    Ok(Json(s.rook.read().await.task_progress(session_id(&id)?)?))
+    let session = session_id(&id)?;
+    history_read(s, move |rook| rook.task_progress(session)).await
+}
+
+#[derive(Deserialize)]
+struct RecoveryQuery {
+    #[serde(default)]
+    family: bool,
+    after: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RecoveryView {
+    Local(Vec<rook_core::execution::Execution>),
+    Family(rook_core::execution::ReviewPage),
 }
 
 async fn execution(
     State(s): State<Shared>,
     Path(id): Path<String>,
-) -> ApiResult<Vec<rook_core::execution::Execution>> {
-    Ok(Json(s.rook.read().await.execution(session_id(&id)?)?))
+    Query(query): Query<RecoveryQuery>,
+) -> ApiResult<RecoveryView> {
+    let session = session_id(&id)?;
+    let after = query.after.as_deref().map(session_id).transpose()?;
+    history_read(s, move |rook| {
+        if query.family {
+            rook.review_page(session, after).map(RecoveryView::Family)
+        } else {
+            rook.execution(session).map(RecoveryView::Local)
+        }
+    })
+    .await
 }
 
 async fn composite_request(
@@ -886,6 +925,21 @@ async fn last_answer(
     history_read(state, move |rook| rook.last_answer(session, query.summary)).await
 }
 
+async fn team_roles(State(s): State<Shared>) -> ApiResult<serde_json::Value> {
+    history_read(s, |rook| Ok(serde_json::json!({"team_budget_usd":rook.config.agent.team_budget_usd,"roles":rook.config.agent.team_roles}))).await
+}
+
+async fn team_boards(State(s): State<Shared>, Path(id): Path<String>) -> ApiResult<serde_json::Value> {
+    let session = session_id(&id)?;
+    history_read(s, move |rook| {
+        if rook.store.get_session_limited(session, rook_core::diagnostics::MAX_SESSION_METADATA)?.is_none() {
+            return Err(CoreError::NoSession(id));
+        }
+        Ok(serde_json::json!({"team_budget_usd":rook.config.agent.team_budget_usd,"roles":rook.config.agent.team_roles,"boards":rook.team_boards(session)?}))
+    })
+    .await
+}
+
 async fn delegated_results(
     State(s): State<Shared>,
     Path(id): Path<String>,
@@ -1311,6 +1365,35 @@ async fn sleep_action(
         return Ok(Json(serde_json::json!({"reviewed":count})));
     }
     Ok(Json(serde_json::json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphRequest {
+    workspace: std::path::PathBuf,
+    selection: rook_tools::project_graph::Browse,
+}
+
+async fn project_graph(
+    State(s): State<Shared>,
+    Json(body): Json<GraphRequest>,
+) -> ApiResult<serde_json::Value> {
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = READS.try_acquire().map_err(|_| CoreError::Other("graph busy".into()))?;
+    let engine = s.engine_for(Some(&body.workspace)).await.map_err(CoreError::Other)?;
+    // Release the engine read lock before walking the project or ranking source lines.
+    let (cache, root, limit) = {
+        let rook = engine.read().await;
+        (rook.graph_cache(), rook.workspace.clone(), rook.config.sandbox.max_files_searched)
+    };
+    let page = tokio::spawn(async move {
+        let _permit = permit;
+        cache.browse(root, limit, body.selection).await
+    })
+    .await
+    .map_err(|e| CoreError::Other(e.to_string()))?
+    .map_err(|e| CoreError::Other(e.to_string()))?;
+    Ok(Json(page))
 }
 
 async fn memory(
@@ -2517,6 +2600,8 @@ mod tests {
             arch: std::env::consts::ARCH.to_string(),
         };
         let state = Arc::new(AppState {
+            #[cfg(any(windows, target_os = "linux"))]
+            phone_approvals: false,
             drain: Default::default(),
             restart_cli: std::path::PathBuf::from("missing-rook-restart-controller"),
             work: Default::default(),

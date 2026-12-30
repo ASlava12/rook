@@ -238,6 +238,9 @@ impl Rook {
         session: u128,
         fallback: Option<&str>,
     ) -> Result<Box<dyn rook_llm::Provider>> {
+        if let Some(alias) = crate::remote_agents::worker::alias() {
+            return Ok(crate::models::pinned_errand(&self.config, &crate::Vault::load()?, &alias)?);
+        }
         for _ in 0..8 {
             let (old, mut state) = read(self, session)?;
             let Some(name) = &state.selected else {

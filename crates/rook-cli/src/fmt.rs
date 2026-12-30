@@ -2,6 +2,41 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(crate) fn input_allocation(a: &rook_core::context::InputAllocation) -> String {
+    format!(
+        "Input estimate · instructions {} · schemas {} · task and guidance {} · overhead {}\n\
+         Memory {} · results {} · history {} · output reserve {} of {}\n\
+         Soft targets · memory {} · results {} · history {}",
+        a.instructions,
+        a.schemas,
+        a.task,
+        a.overhead,
+        a.memory,
+        a.results,
+        a.history,
+        a.reserve_output,
+        a.window,
+        a.targets.memory,
+        a.targets.results,
+        a.targets.history
+    )
+}
+
+pub(crate) fn recall_budget(b: &rook_core::context::RecallBudget) -> String {
+    format!(
+        "Automatic memory ~{} of {} tokens · window {} · output reserve {} · compact at {}\n\
+         Before memory ~{} message tokens · {} native schema tokens · {} overhead",
+        b.included,
+        b.allowance,
+        b.window,
+        b.reserve_output,
+        b.threshold,
+        b.messages,
+        b.native_schemas,
+        b.overhead
+    )
+}
+
 fn columns(text: &str) -> usize {
     ratatui::text::Line::raw(text).width()
 }

@@ -12,7 +12,7 @@ mod agent_api;
 mod api;
 mod auto_sleep;
 mod chat;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod controllers;
 mod drain;
 mod inbound;
@@ -41,13 +41,47 @@ struct Args {
     /// Serve on a non-loopback address. Requires an explicit --bind.
     #[arg(long)]
     allow_remote: bool,
-    /// Separate TLS endpoint for registered controllers (IP:port). Requires a loopback admin API.
-    #[cfg(windows)]
+    /// Run the paired-device listener and work supervisor without HTTP, ACP or Telegram.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_bind", conflicts_with_all = ["bind", "port", "allow_remote"])]
+    controller_only: bool,
+    /// Separate TLS endpoint for registered controllers (IP:port). Any admin API must be loopback.
+    #[cfg(any(windows, target_os = "linux"))]
     #[arg(long)]
     controller_bind: Option<SocketAddr>,
+    /// Grant one paired registration read access to chats in its project for this process.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_bind")]
+    controller_chat_device: Option<String>,
+    /// Allow stopping chats and starting read-only turns on the selected phone.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_chat_device")]
+    controller_manage_chats: bool,
+    /// Allow stopping active chats on the selected phone.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_chat_device")]
+    controller_stop_chats: bool,
+    /// Allow new read-only turns in idle chats on the selected phone.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_chat_device")]
+    controller_continue_chats: bool,
+    /// Let the selected registration answer individual local chat tool approvals.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_chat_device")]
+    controller_chat_approvals: bool,
+    /// Accept bounded files outside the project from the selected phone.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_bind")]
+    controller_file_device: Option<String>,
+    /// Public transport identity disclosed to authenticated phones.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[arg(long, requires = "controller_bind")]
+    controller_peer: Option<String>,
 }
 
 pub struct AppState {
+    #[cfg(any(windows, target_os = "linux"))]
+    phone_approvals: bool,
     pub drain: Arc<rook_core::drain::Control>,
     pub restart_cli: std::path::PathBuf,
     pub work: work::Tasks,
@@ -373,7 +407,15 @@ fn main() -> Result<()> {
     // The same file the CLI reads, for the same reason: the daemon runs the
     // turns, and a key it cannot see is a key the turn does not have.
     rook_core::config::load_env_file();
-    serve()
+    // A scheduled chat can enter independent verification on the same
+    // worker. The default stack overflows here on Windows debug builds.
+    // Match the CLI's agent stack without changing the process environment.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .context("starting the daemon runtime")?
+        .block_on(serve())
 }
 
 /// What this daemon is, for `/api/health`.
@@ -420,7 +462,6 @@ fn publish_address(path: &std::path::Path, address: &str) {
     }
 }
 
-#[tokio::main]
 async fn serve() -> Result<()> {
     let args = Args::parse();
     let rook = Rook::open(args.workspace).context("opening the store")?;
@@ -428,27 +469,47 @@ async fn serve() -> Result<()> {
     // The daemon draws nothing: its stderr is a log file or a console.
     rook_core::telemetry::init(&config.telemetry, true);
     let _runtime_probe = rook_core::runtime_diagnostics::start(&config.telemetry.runtime_diagnostics)?;
-    let port = args.port.unwrap_or(config.server.port);
-    let bind: IpAddr =
-        args.bind.unwrap_or(config.server.bind.clone()).parse().context("--bind must be an IP address")?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let controller_only = args.controller_only;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let controller_only = false;
 
-    if !bind.is_loopback() && !(args.allow_remote || config.server.allow_remote) {
-        anyhow::bail!(
-            "refusing to bind {bind}: it is not loopback. Pass --allow-remote if you really mean \
+    // Decide before binding. Even a short-lived administrative socket exposes
+    // an unrelated API to other local accounts on a shared Linux host.
+    let admin = if controller_only {
+        None
+    } else {
+        let port = args.port.unwrap_or(config.server.port);
+        let bind: IpAddr = args
+            .bind
+            .unwrap_or(config.server.bind.clone())
+            .parse()
+            .context("--bind must be an IP address")?;
+
+        if !bind.is_loopback() && !(args.allow_remote || config.server.allow_remote) {
+            anyhow::bail!(
+                "refusing to bind {bind}: it is not loopback. Pass --allow-remote if you really mean \
              to expose the agent's transcripts on the network, and put an authenticating proxy \
              in front of it."
-        );
-    }
+            );
+        }
 
-    #[cfg(windows)]
-    if args.controller_bind.is_some() && !bind.is_loopback() {
-        anyhow::bail!("--controller-bind requires a loopback administrative --bind");
-    }
+        #[cfg(any(windows, target_os = "linux"))]
+        if args.controller_bind.is_some() && !bind.is_loopback() {
+            anyhow::bail!("--controller-bind requires a loopback administrative --bind");
+        }
 
+        let addr = SocketAddr::new(bind, port);
+        let listener =
+            tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
+        Some((listener, addr))
+    };
     let about = about(&rook);
     let restart_cli =
         std::env::current_exe()?.with_file_name(if cfg!(windows) { "rook.exe" } else { "rook" });
     let state = Arc::new(AppState {
+        #[cfg(any(windows, target_os = "linux"))]
+        phone_approvals: args.controller_chat_approvals,
         drain: Default::default(),
         restart_cli,
         work: Default::default(),
@@ -472,20 +533,52 @@ async fn serve() -> Result<()> {
         started: std::time::Instant::now(),
         about,
     });
-    let app = api::router(state.clone()).layer(axum::middleware::from_fn_with_state(
-        config.server.allowed_hosts.clone(),
-        chat::trusted_authority,
-    ));
-
-    let addr = SocketAddr::new(bind, port);
-    let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let controllers = match args.controller_bind {
-        Some(addr) => Some(controllers::start(state.clone(), addr).await?),
+        Some(addr) => Some(
+            controllers::start(
+                state.clone(),
+                addr,
+                args.controller_chat_device,
+                args.controller_file_device,
+                chat::mobile::Rights {
+                    approve: args.controller_chat_approvals,
+                    stop: args.controller_manage_chats || args.controller_stop_chats,
+                    resume: args.controller_manage_chats || args.controller_continue_chats,
+                },
+                args.controller_peer,
+            )
+            .await?,
+        ),
         None => None,
     };
     let maintenance = tokio::spawn(maintain(state.clone(), config.storage.maintenance_interval_hours));
     let work = tokio::spawn(work::supervise(state.clone()));
+    #[cfg(any(windows, target_os = "linux"))]
+    if controller_only {
+        let mut controller = controllers.context("controller listener required")?;
+        println!("rook controller ready");
+        let result = tokio::select! {
+            _ = shutdown(state.clone(), false) => {
+                controller.abort();
+                let _ = controller.await;
+                Ok(())
+            }
+            ended = &mut controller => Err(anyhow::anyhow!("controller listener stopped unexpectedly: {ended:?}")),
+        };
+        maintenance.abort();
+        work.abort();
+        let _ = work.await;
+        work::stop(&state).await;
+        let _ = maintenance.await;
+        return result;
+    }
+
+    let (listener, addr) = admin.context("administrative listener required")?;
+    let app = api::router(state.clone()).layer(axum::middleware::from_fn_with_state(
+        config.server.allowed_hosts.clone(),
+        chat::trusted_authority,
+    ));
     let telegram = tokio::spawn(telegram::run(state.clone()));
     let drain = tokio::spawn(drain::supervise(state.clone()));
 
@@ -508,8 +601,8 @@ async fn serve() -> Result<()> {
     let stopping = state.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown(stopping).await;
-            #[cfg(windows)]
+            shutdown(stopping, true).await;
+            #[cfg(any(windows, target_os = "linux"))]
             if let Some(task) = controllers {
                 task.abort();
                 let _ = task.await;
@@ -594,7 +687,7 @@ pub fn replaced_since(started: std::time::SystemTime) -> bool {
 /// Both signals, because the address file and the store lock are released on
 /// the way out and a service manager sends SIGTERM, not SIGINT — and the API,
 /// because `rook daemon stop` should not mean going to find a process id.
-async fn shutdown(state: Arc<AppState>) {
+async fn shutdown(state: Arc<AppState>, published_address: bool) {
     let asked = async { state.stopping.notified().await };
     #[cfg(unix)]
     {
@@ -629,10 +722,12 @@ async fn shutdown(state: Arc<AppState>) {
     // instead of stopping. Whoever asked was told what was running and said so
     // anyway; the store is crash-safe by design, and the address file is the
     // one thing that would be left behind.
-    tokio::spawn(async {
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
         tracing::warn!("a connection is still open five seconds on; exiting anyway");
-        std::fs::remove_file(rook_core::paths::daemon_address_file()).ok();
+        if published_address {
+            std::fs::remove_file(rook_core::paths::daemon_address_file()).ok();
+        }
         std::process::exit(0);
     });
 }

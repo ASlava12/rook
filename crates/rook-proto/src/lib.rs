@@ -134,10 +134,38 @@ pub enum Attachment {
     Text { name: String, text: String },
 }
 
+/// One named board for this prompt. No role means the coordinator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamSelection {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+impl TeamSelection {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid = |s: &str, max: usize| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        };
+        if !valid(&self.name, 48) {
+            return Err("invalid team name (letters, digits, _ or -, up to 48 UTF-8 bytes)");
+        }
+        if self.role.as_ref().is_some_and(|s| !valid(s, 32)) {
+            return Err("invalid team role (letters, digits, _ or -, up to 32 UTF-8 bytes)");
+        }
+        Ok(())
+    }
+}
+
 /// An explicit output contract for one turn, shared by every front end.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TurnOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamSelection>,
     /// Explicit local model-call recording override. Omitted preserves config.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_model_calls: Option<bool>,
@@ -152,6 +180,7 @@ pub struct TurnOptions {
 impl Default for TurnOptions {
     fn default() -> Self {
         Self {
+            team: None,
             record_model_calls: None,
             attachments: Vec::new(),
             recipe: None,

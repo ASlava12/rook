@@ -9,13 +9,13 @@ const REGISTERED: &[u8] = b"rook-registered/1";
 #[derive(Clone)]
 pub(super) enum Engine {
     Standalone(Arc<Rook>),
-    Daemon(Arc<RwLock<Rook>>, Arc<Control>),
+    Daemon(Arc<RwLock<Rook>>, Arc<Control>, Option<Arc<dyn SessionAccess>>),
 }
 impl Engine {
     pub(super) fn with<T>(&self, f: impl FnOnce(&Rook) -> crate::Result<T>) -> crate::Result<T> {
         match self {
             Self::Standalone(engine) => f(engine),
-            Self::Daemon(engine, drain) => {
+            Self::Daemon(engine, drain, _) => {
                 let _permit = drain.request()?;
                 let guard = engine
                     .try_read()
@@ -89,15 +89,44 @@ impl Identity {
         engine: Arc<RwLock<Rook>>,
         drain: Arc<Control>,
     ) -> io::Result<()> {
+        self.serve_with_sessions(io, engine, drain, None).await
+    }
+
+    /// The optional handler is supplied by the operator's daemon, never by the peer.
+    pub async fn serve_with_sessions<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: S,
+        engine: Arc<RwLock<Rook>>,
+        drain: Arc<Control>,
+        sessions: Option<Arc<dyn SessionAccess>>,
+    ) -> io::Result<()> {
         if drain.active() {
             return Err(denied());
         }
+        let registry = Registry::operator();
+        if let Some((stream, peer, id)) = self.accept_controller(io, registry.clone(), &drain).await? {
+            self.process(stream, peer, &registry, &id, Some(Engine::Daemon(engine, drain, sessions))).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn accept_controller<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        io: S,
+        registry: Registry,
+        drain: &Control,
+    ) -> io::Result<Option<(tokio_rustls::server::TlsStream<S>, Pin, String)>> {
         let host = self.pin();
-        let devices =
-            timeout(LIMIT, tokio::task::spawn_blocking(move || Registry::operator().certificates(host)))
-                .await?
-                .map_err(io::Error::other)??;
-        if devices.is_empty() {
+        let snapshot = registry.clone();
+        let (devices, peers) = timeout(
+            LIMIT,
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, io::Error>((snapshot.certificates(host)?, snapshot.trusted(host)?))
+            }),
+        )
+        .await?
+        .map_err(io::Error::other)??;
+        if devices.is_empty() && peers.is_empty() {
             return Err(denied());
         }
         let mut roots = RootCertStore::empty();
@@ -107,11 +136,29 @@ impl Identity {
             owners.insert(fingerprint(&cert), id);
             roots.add(cert).map_err(io::Error::other)?;
         }
-        let acceptor = TlsAcceptor::from(Arc::new(server_with_roots(self, roots, REGISTERED)?));
+        let mut revokers = std::collections::BTreeSet::new();
+        for p in peers {
+            let cert = CertificateDer::from(p.certificate()?);
+            revokers.insert(fingerprint(&cert));
+            roots.add(cert).map_err(io::Error::other)?;
+        }
+        let mut config = server_with_roots(self, roots, REGISTERED)?;
+        if !revokers.is_empty() {
+            config.alpn_protocols.push(revocations::PROTOCOL.to_vec());
+        }
+        let acceptor = TlsAcceptor::from(Arc::new(config));
         let mut stream = timeout(LIMIT, acceptor.accept(io)).await??;
         let state = stream.get_ref().1;
         let leaf = state.peer_certificates().and_then(|c| c.first()).ok_or_else(denied)?;
         let peer = fingerprint(leaf);
+        if state.alpn_protocol() == Some(revocations::PROTOCOL) {
+            if drain.active() || !revokers.contains(&peer) {
+                return Err(denied());
+            }
+            verify(state, peer, revocations::PROTOCOL)?;
+            timeout(LIMIT, revocations::receive(stream, registry, host, peer)).await??;
+            return Ok(None);
+        }
         let id = owners.get(&peer).ok_or_else(denied)?;
         verify(state, peer, REGISTERED)?;
         let mut presented = [0; 16];
@@ -119,6 +166,6 @@ impl Identity {
         if &hex::encode(presented) != id || drain.active() {
             return Err(denied());
         }
-        self.process(stream, peer, &Registry::operator(), id, Some(Engine::Daemon(engine, drain))).await
+        Ok(Some((stream, peer, id.clone())))
     }
 }

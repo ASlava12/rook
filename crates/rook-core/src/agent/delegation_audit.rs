@@ -139,6 +139,7 @@ async fn a_delayed_display_reader_keeps_exact_child_operations_without_fragment_
         let bounds = Bounds {
             role: None,
             isolated: false,
+            handoff: None,
             steps: Some(3),
             by: None,
             tokens: 0,
@@ -275,6 +276,7 @@ async fn an_actual_child_retry_reaches_the_bounded_parent_display_without_a_runt
     let bounds = Bounds {
         role: None,
         isolated: false,
+        handoff: None,
         steps: Some(3),
         by: None,
         tokens: 0,
@@ -298,4 +300,207 @@ async fn an_actual_child_retry_reaches_the_bounded_parent_display_without_a_runt
     let (result, ()) = tokio::join!(running, display);
     assert_eq!(result.unwrap().1.reply, "child report");
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+struct MockRole {
+    stop: std::sync::mpsc::Sender<()>,
+    handle: std::thread::JoinHandle<Vec<serde_json::Value>>,
+}
+fn role_endpoint(answer: &'static str) -> (String, MockRole) {
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (stop, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while let Err(std::sync::mpsc::TryRecvError::Empty) = rx.try_recv() {
+            let Ok((mut socket, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
+            let mut reader = std::io::BufReader::new(&mut socket);
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let answer = if request["messages"].to_string().contains("Classify whether an assistant") {
+                r#"{"action":"finish"}"#
+            } else {
+                answer
+            };
+            let (mime, body) = if request["stream"] == true {
+                let reply = serde_json::json!({"model":answer,"choices":[{"index":0,"delta":{"role":"assistant","content":answer},"finish_reason":"stop"}]});
+                ("text/event-stream", format!("data: {reply}\n\ndata: [DONE]\n\n"))
+            } else {
+                ("application/json",serde_json::json!({"model":answer,"choices":[{"message":{"role":"assistant","content":answer},"finish_reason":"stop"}]}).to_string())
+            };
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            requests.push(request);
+        }
+        requests
+    });
+    (url, MockRole { stop, handle: worker })
+}
+
+#[tokio::test]
+async fn named_specialists_pin_each_request_before_spawn() {
+    use serde_json::json;
+    let (a, first) = role_endpoint("analysis-done");
+    let (b, second) = role_endpoint("review-done");
+    let config: crate::Config = toml::from_str(&format!(
+        r#"
+[agent.team_roles.researcher]
+model="left"
+tools=["read_file","search"]
+max_steps=4
+max_tokens=30000
+[agent.team_roles.reviewer]
+model="right"
+tools=["list_dir"]
+max_steps=5
+max_tokens=40000
+[models.left]
+api="openai"
+model="research-local"
+url="{a}"
+proxy="direct"
+[models.right]
+api="openai"
+model="review-local"
+url="{b}"
+proxy="direct"
+"#
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let rook = Rook::from_parts(
+        rook_store::Store::open(dir.path().join("store")).unwrap(),
+        config,
+        rook_skills::Environment::bare("linux", "x86_64", "test"),
+        rook_skills::SkillIndex::default(),
+        dir.path().to_owned(),
+    );
+    let parent = rook.start_session("parent").unwrap();
+    let mut agent = AgentLoop::new(&rook, Arc::new(Batch { first: Mutex::new(false), fragments: 1 }), parent);
+    agent.team_tasks = true;
+    agent.team_name = Some("release".into());
+    agent.allow_everything_not_denied();
+    let catalog = agent.tool_specs();
+    let schema = &catalog.iter().find(|t| t.name == DELEGATE).unwrap().parameters["properties"];
+    assert_eq!(schema["tasks"]["items"]["required"], json!(["role", "task"]));
+    assert_eq!(schema["tasks"]["items"]["properties"]["role"]["enum"], json!(["researcher", "reviewer"]));
+    for field in ["context", "care", "model", "executor"] {
+        assert!(schema.get(field).is_none());
+    }
+    agent.mailboxes.open_board(&rook, parent, "release").unwrap();
+    let _membership = agent.mailboxes.join(parent, None, "coordinate").unwrap();
+    let crew = agent.crew(0);
+    let (mut nursery, _steps) = Nursery::new(2, 32);
+    let mut outcome = TurnOutcome {
+        steps: 0,
+        stopped: "end_turn".into(),
+        reply: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        tools_called: vec![],
+        skills_loaded: vec![],
+        skills_written: vec![],
+        facts_learned: vec![],
+        facts_forgotten: vec![],
+        files_changed: vec![],
+        delegated: vec![],
+        compactions: 0,
+        decisions: vec![],
+        open_questions: vec![],
+    };
+    let args = json!({"tasks":[{"role":"researcher","task":"find ALPHA_ONLY","tools":["read_file","write_file"]},{"role":"reviewer","task":"verify BETA_ONLY"}]});
+    for (key, value) in [
+        ("model", json!("right")),
+        ("context", json!("recent")),
+        ("tasks", json!([{"role":"researcher","task":"abc"},{"role":"unknown","task":"def"}])),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        assert!(agent.delegate(&bad, &mut outcome, &mut |_| {}, &crew, &mut nursery).await.is_err());
+        assert_eq!(agent.spawned.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    let report = agent.delegate(&args, &mut outcome, &mut |_| {}, &crew, &mut nursery).await.unwrap();
+    assert!(report.contains("analysis-done") && report.contains("review-done"), "{report}");
+    assert_eq!(outcome.delegated.len(), 2);
+    let mut background = args.clone();
+    background["wait"] = false.into();
+    agent.delegate(&background, &mut outcome, &mut |_| {}, &crew, &mut nursery).await.unwrap();
+    let background = agent.subagents(&json!({"wait_secs":15}), &mut outcome, &mut nursery).await;
+    assert!(background.contains("analysis-done") && background.contains("review-done"), "{background}");
+    assert_eq!(outcome.delegated.len(), 4);
+    for (worker, model, task, other, allowed) in [
+        (first, "research-local", "ALPHA_ONLY", "BETA_ONLY", "read_file"),
+        (second, "review-local", "BETA_ONLY", "ALPHA_ONLY", "list_dir"),
+    ] {
+        worker.stop.send(()).unwrap();
+        let requests = worker.handle.join().unwrap();
+        let mut calls = 0;
+        for req in requests {
+            assert_eq!(req["model"], model);
+            let text = req["messages"].to_string();
+            assert!(!text.contains(other));
+            if text.contains("Classify whether an assistant") {
+                continue;
+            }
+            assert!(text.contains(task));
+            calls += 1;
+            let tools = req["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(tools, [allowed]);
+        }
+        assert_eq!(calls, 2);
+    }
+    let board = agent.team_task(&json!({"action":"list"})).unwrap();
+    for role in ["reviewer", "researcher"] {
+        assert_eq!(board["roster"][role]["status"], "finished", "{board} {report} {background}");
+    }
+}
+
+#[test]
+fn specialist_budget_never_widens_shared_or_background_allowances() {
+    let profile = crate::config::TeamRole {
+        model: "example".into(),
+        max_steps: 4,
+        max_tokens: 6000,
+        tools: Default::default(),
+        worktree: true,
+    };
+    for (steps, tokens, want_steps, want_tokens) in [(2, 700, 2, 700), (20, 0, 4, 6000), (21, 8000, 4, 6000)]
+    {
+        let (eq, s, t) = specialist_limits(&profile, None, steps, tokens);
+        assert_eq!((s, t), (want_steps, want_tokens));
+        assert!(!eq.allows("write_file"));
+    }
+    let mut config = crate::Config::default();
+    config.models.insert("example".into(), Default::default());
+    config.agent.team_roles.insert("dev".into(), profile);
+    let mut args = serde_json::json!({"tasks":[{"task":"write","role":"dev"}]});
+    let roles = roles_for(&args, true).unwrap();
+    let tasks = requested_tasks(&args).unwrap();
+    assert!(validate_specialists(&config, &tasks, &roles, &args).is_err());
+    args["isolation"] = "worktree".into();
+    validate_specialists(&config, &tasks, &roles, &args).unwrap();
 }

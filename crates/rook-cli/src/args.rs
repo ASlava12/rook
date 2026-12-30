@@ -673,6 +673,9 @@ pub(crate) enum SessionCmd {
     /// Inspect interrupted execution, or acknowledge one reviewed operation.
     Recovery {
         id: String,
+        /// Inspect the delegation root and its descendants. Acknowledgements require the owning session.
+        #[arg(long, conflicts_with = "acknowledge")]
+        family: bool,
         #[arg(long, requires = "note")]
         acknowledge: Option<String>,
         /// What was checked and what happened; acknowledgement never retries it.
@@ -1098,8 +1101,31 @@ pub(crate) enum TaskCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum DevicesCmd {
-    /// Show the local controller certificate fingerprint (Windows DPAPI).
-    #[cfg(windows)]
+    /// Trust this PC only for phone revocations. Verify its SHA-256 pin independently.
+    #[cfg(any(windows, target_os = "linux"))]
+    TrustRevoker {
+        #[arg(long)]
+        cert: PathBuf,
+        #[arg(long)]
+        pin: String,
+        /// Controller IP:port, iroh:ID (public discovery), or iroh:ID@https://relay (private).
+        #[arg(long)]
+        address: String,
+    },
+    /// List revocation peers and pending delivery counts.
+    Revokers,
+    /// Remove trust immediately and discard undelivered notices for this peer.
+    ForgetRevoker { pin: String },
+    /// Try delivering queued phone revocations now. Offline peers stay pending.
+    #[cfg(any(windows, target_os = "linux"))]
+    SyncRevocations,
+    /// Local controller activity, newest first. Excludes automatic status polling.
+    Activity {
+        #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u16).range(1..=256))]
+        limit: u16,
+    },
+    /// Show the local controller certificate fingerprint.
+    #[cfg(any(windows, target_os = "linux"))]
     Identity {
         /// Create the identity if absent. Never replaces an existing identity.
         #[arg(long)]
@@ -1144,7 +1170,7 @@ pub(crate) enum DevicesCmd {
         action: DeviceAction,
     },
     /// Pair one controller interactively using its public DER certificate.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     Pair {
         /// Approved inbound route.
         #[arg(long)]
@@ -1155,6 +1181,15 @@ pub(crate) enum DevicesCmd {
         /// Public certificate exported directly from the controller.
         #[arg(long)]
         phone_cert: PathBuf,
+        /// Allow submitting, tracking, reading and cancelling this phone's route tasks.
+        #[arg(long)]
+        tasks: bool,
+    },
+    /// Enable or disable tasks for one registration without changing chat access.
+    Tasks {
+        id: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
     },
     /// List registered controllers and their local routes.
     List,

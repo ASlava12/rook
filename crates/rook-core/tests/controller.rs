@@ -14,6 +14,35 @@ use rook_core::{
 use std::sync::Arc;
 use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
+#[derive(Default)]
+struct InFlight {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    first: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl rook_llm::Provider for InFlight {
+    fn id(&self) -> &str {
+        "fixture/revoked"
+    }
+    fn context_window(&self) -> usize {
+        32768
+    }
+    async fn complete(&self, _: rook_llm::Request) -> rook_llm::Result<rook_llm::Response> {
+        if !self.first.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        Ok(rook_llm::Response {
+            message: rook_llm::Message::assistant("Reviewed the attached text."),
+            stop_reason: rook_llm::StopReason::EndTurn,
+            usage: Default::default(),
+            model: self.id().into(),
+        })
+    }
+}
+
 fn identity() -> Identity {
     let c = rcgen::generate_simple_self_signed(vec!["controller.rook.invalid".into()]).unwrap();
     Identity::new(c.cert.der().clone(), PrivatePkcs8KeyDer::from(c.key_pair.serialize_der()).into())
@@ -89,7 +118,7 @@ task="Review the attached text without modifying files."
     let approve = async {
         let pending = offer.receive(a, phone.public_certificate()).await.unwrap();
         let (_, receipt) = pending.confirm().unwrap();
-        receipt.send().await.unwrap();
+        assert!(!receipt.send_confirmed().await.unwrap(), "v1 cannot acknowledge delivery");
     };
     let (_, paired) = tokio::join!(approve, phone.pair(b, qr.expose()));
     let paired = paired.unwrap();
@@ -146,6 +175,14 @@ task="Review the attached text without modifying files."
     let (a, b) = tokio::io::duplex(8192);
     let client = async {
         let mut channel = phone.connect(b, paired.certificate.clone(), host.pin()).await.unwrap();
+        // A restart lost the acknowledgement, not the durable admission.
+        assert_eq!(channel.lookup_receipt(&request).await.unwrap().as_ref(), Some(&first_id));
+        assert!(channel.lookup_receipt(&second).await.unwrap().is_none());
+        let mut altered = serde_json::to_value(&request).unwrap();
+        altered["expires_at"] = 1.into();
+        let wrong: Submission = serde_json::from_value(altered).unwrap();
+        assert!(channel.lookup_receipt(&wrong).await.unwrap().is_none());
+        assert_eq!(engine.pending_events().unwrap(), std::slice::from_ref(&first_id));
         let replay = channel.submit(&request).await.unwrap();
         assert!(replay.duplicate);
         assert_eq!(replay.receipt, first_id);
@@ -162,6 +199,11 @@ task="Review the attached text without modifying files."
     );
     assert!(result.is_err());
     assert_eq!(engine.pending_events().unwrap().len(), 2);
+    registry.set_tasks(&paired.id, false).unwrap();
+    assert!(engine.event_workspace(&first_id).is_err());
+    assert!(engine.launch_event(&first_id).is_err());
+    assert_eq!(engine.pending_events().unwrap().len(), 2);
+    registry.set_tasks(&paired.id, true).unwrap();
     let run = engine.launch_event(&first_id).unwrap();
     assert_eq!(run["run"], engine.launch_event(&first_id).unwrap()["run"]);
     use rook_proto::work::Status;
@@ -173,11 +215,14 @@ task="Review the attached text without modifying files."
     let (a, b) = tokio::io::duplex(8192);
     let approve = async {
         let pending = offer.receive(a, guest.public_certificate()).await.unwrap();
-        let (_, receipt) = pending.confirm().unwrap();
+        let (device, receipt) = pending.confirm_with_tasks(false).unwrap();
+        assert!(!device.tasks);
+        assert!(registry.list().unwrap().iter().any(|d| d.id == device.id && !d.tasks));
         receipt.send().await.unwrap();
     };
     let (_, guest_pair) = tokio::join!(approve, guest.pair(b, qr.expose()));
     let guest_pair = guest_pair.unwrap();
+    registry.set_tasks(&guest_pair.id, true).unwrap();
     let denied = async |op| {
         let (a, b) = tokio::io::duplex(8192);
         let client = async {
@@ -361,14 +406,101 @@ task="Review the attached text without modifying files."
     engine.store.kv_update(&[], &[&body_key]).unwrap();
     assert!(managed::read(&engine, run_id).is_err());
     engine.store.kv_set(&body_key, &bytes).unwrap();
+    let (a, b) = tokio::io::duplex(8192);
+    let submit = async {
+        let mut channel = phone.connect(b, paired.certificate.clone(), host.pin()).await.unwrap();
+        channel
+            .submit(&Submission::new("LOCAL_REVIEW_ONLY".into(), managed::now()).unwrap())
+            .await
+            .unwrap()
+            .receipt
+    };
+    let (_, started) = tokio::join!(
+        host.serve_tasks(a, phone.public_certificate().to_vec().into(), &paired.id, engine.clone()),
+        submit
+    );
+    let launch = engine.launch_event(&started).unwrap();
+    let generation = launch["run"]["generation"].as_str().unwrap().to_string();
+    let running = launch["run"]["id"].as_str().unwrap();
+    let provider = Arc::new(InFlight::default());
+    let mut step = Box::pin(managed::advance(
+        &engine,
+        running,
+        |session| Ok(rook_core::agent::AgentLoop::new(&engine, provider.clone(), session)),
+        |_| {},
+    ));
+    tokio::select! {
+        result=&mut step=>panic!("step ended before the provider was reached: {result:?}"),
+        _=provider.reached.notified()=>{},
+        _=tokio::time::sleep(std::time::Duration::from_secs(8))=>panic!("provider not reached"),
+    }
     registry.revoke(&paired.id).unwrap();
+    let jobs =
+        |device: String| engine.event_request(Request::ControllerJobs { device, after: None }).unwrap();
+    let cancel = |device: String, id: &str, generation: Option<String>| {
+        engine.event_request(Request::CancelControllerJob { device, id: id.into(), generation })
+    };
+    let report = jobs(paired.id.clone());
+    assert!(!report.to_string().contains("LOCAL_REVIEW_ONLY"));
+    assert!(report["jobs"].as_array().unwrap().iter().any(|r| r["id"] == started
+        && r["can_cancel"] == true
+        && r["active"] == true
+        && r["status"] == "running"));
+    assert_eq!(jobs("00".repeat(16))["jobs"], serde_json::json!([]));
+    assert!(cancel("00".repeat(16), &started, Some(generation.clone())).is_err());
+    assert!(cancel(paired.id.clone(), &started, None).is_err());
+    assert!(cancel(paired.id.clone(), &started, Some(first_id.clone())).is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            cancel(paired.id.clone(), &started, Some(generation.clone())).unwrap()["status"],
+            "cancelled"
+        );
+    }
+    assert!(managed::read(&engine, running).unwrap().active.is_some());
+    provider.release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(8), step).await.unwrap().unwrap().status,
+        Status::Cancelled
+    );
+    assert!(managed::read(&engine, running).unwrap().active.is_none());
     assert!(engine.event_workspace(&other).is_err());
     assert!(engine.launch_event(&other).is_err());
-    assert_eq!(managed::list(&engine).unwrap().len(), 2);
-    engine.event_request(Request::Cancel { id: other.clone() }).unwrap();
+    assert_eq!(managed::list(&engine).unwrap().len(), 3);
+    assert!(cancel("00".repeat(16), &other, None).is_err());
+    assert_eq!(cancel(paired.id.clone(), &other, None).unwrap()["state"], "cancelled");
     assert!(engine.event_request(Request::Forget { id: other }).is_err());
     engine.store.kv_set(&body_key, b"damaged").unwrap();
     assert!(managed::read(&engine, run_id).is_err());
     managed::forget(&engine, run_id).unwrap();
     assert!(engine.store.kv_get(&body_key).unwrap().is_none());
+
+    // Revoke between the handler reading a chat and the TLS layer returning it.
+    // The test must actually reach the handler, not just fail authentication.
+    use rook_core::remote_agents::{
+        channel::{SessionAccess, SessionResponse},
+        devices::ChatGrant,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct RevokeDuringRead(AtomicBool);
+    impl SessionAccess for RevokeDuringRead {
+        fn request(&self, grant: ChatGrant, _: std::path::PathBuf, body: Vec<u8>) -> SessionResponse {
+            assert_eq!(body, br#"{"op":"list"}"#);
+            let response = serde_json::json!({"enabled":true, "items":[{"title":"private"}]});
+            Registry::operator().revoke(grant.id()).unwrap();
+            self.0.store(true, Ordering::SeqCst);
+            Box::pin(async move { Ok(response) })
+        }
+    }
+    let handler = Arc::new(RevokeDuringRead(AtomicBool::new(false)));
+    let core = Arc::new(tokio::sync::RwLock::new(Arc::into_inner(engine).unwrap()));
+    let (a, b) = tokio::io::duplex(8192);
+    let read = async {
+        let mut channel = guest.connect_registered(b, &guest_pair, host.pin()).await.unwrap();
+        channel.chat(&serde_json::json!({"op":"list"})).await
+    };
+    let (server, response) =
+        tokio::join!(host.serve_with_sessions(a, core, Arc::default(), Some(handler.clone())), read);
+    assert!(handler.0.load(Ordering::SeqCst));
+    assert!(server.is_err());
+    assert!(response.is_err());
 }

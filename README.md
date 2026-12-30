@@ -1,5 +1,7 @@
 # Rook
 
+[Flutter preview for Windows and Android](app/README.md) · Native desktop chat, terminal and direct phone pairing.
+
 [Rook 0.27.1](docs/releases/0.27.1.md): periodic patch release
 
 [Domain network policy with OS containment](docs/domain-network-policy.md).
@@ -1060,6 +1062,28 @@ being off are three sets of reachable endpoints and one file — which is what
 `priority` is for, and why a source without one is used only when it is named
 outright: a paid gateway should not become what the agent reaches for because the
 desk machine is asleep.
+
+To allow only explicitly listed backup models, configure
+
+```toml
+[agent.fallbacks]
+explicit_only = true
+main = ["backup"]  # use a source name from [models]
+compaction = []
+errand = []
+```
+
+Only ordinary requests can use `backup` in this example. With
+`explicit_only = true`, an omitted list also disables fallback for that
+purpose. By default each omitted list independently inherits `priority`.
+Setting just `main = []` leaves that inheritance in place for summaries
+and delegated errands.
+
+Review `compaction_model`, `errand_model` and `implementation_model` too.
+These select primary models for their phases. A delegation that names a
+specific model stays on that model even on failure. Changes to the routes
+of a saved selection may require selecting the model again. This can
+also happen on the first upgrade with separate summary or errand routes.
 
 `[agent] stream_idle_timeout_secs` bounds the time between signs of model
 generation. The first wait includes an allowance for reading the prompt,

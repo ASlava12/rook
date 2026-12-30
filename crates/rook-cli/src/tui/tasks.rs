@@ -12,7 +12,7 @@ pub(super) struct Tasks {
     create_id: String,
     workspace: String,
     pending: bool,
-    confirming_cancel: bool,
+    confirming_cancel: Option<(String, String)>,
     note: String,
     open: Option<String>,
     commands: mpsc::Sender<Command>,
@@ -73,7 +73,7 @@ impl Tasks {
             create_id: String::new(),
             workspace: source.workspace().display().to_string(),
             pending: false,
-            confirming_cancel: false,
+            confirming_cancel: None,
             note,
             open: None,
             commands,
@@ -137,12 +137,11 @@ impl Tasks {
         }
     }
     pub(super) fn key(&mut self, key: crossterm::event::KeyEvent) -> bool {
-        if self.confirming_cancel {
-            self.confirming_cancel = false;
-            if key.code == KeyCode::Char('y')
-                && let Some(task) = self.tasks.get(self.selected)
-            {
-                self.send(Command::Control(task.id.clone(), Action::CancelRun));
+        if let Some((id, session)) = self.confirming_cancel.take() {
+            if key.code == KeyCode::Char('y') {
+                self.send(Command::Control(id, Action::CancelSession(session)));
+            } else {
+                self.note.clear();
             }
             return false;
         }
@@ -229,9 +228,12 @@ impl Tasks {
                 self.note = "No session for this history entry yet".into();
             }
             KeyCode::Char('x') => {
-                if self.tasks.get(self.selected).is_some_and(|t| !t.history.is_empty()) {
-                    self.confirming_cancel = true;
-                    self.note = "Cancel the latest session? y / n. Completed operations are kept.".into();
+                if let Some(task) = self.tasks.get(self.selected)
+                    && let Some(last) = task.history.last()
+                {
+                    self.confirming_cancel = Some((task.id.clone(), last.session.clone()));
+                    self.note =
+                        format!("Cancel session {}? y / n. Completed operations are kept.", last.session);
                 }
             }
             KeyCode::Char('r' | 'e' | 'p' | 'd') => {
@@ -253,6 +255,7 @@ impl Tasks {
     fn request(&self) -> Result<Create> {
         let f = &self.fields;
         let spec = Spec {
+            local_report: None,
             goal: f[0].clone(),
             timing: f[1].clone(),
             timezone: f[2].clone(),

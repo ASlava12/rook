@@ -9,6 +9,8 @@ pub(crate) struct Saved {
     effort: String,
     stance: String,
     #[serde(default)]
+    fixed_read_only: bool,
+    #[serde(default)]
     paused: bool,
     #[serde(default)]
     error: Option<String>,
@@ -39,11 +41,16 @@ impl Settings {
         if model.len() > 4096 || workspace.len() > 4096 {
             return Err("follow-up model and workspace names must each fit 4096 bytes".into());
         }
+        // An idle desktop window can save model or effort changes with its
+        // own policy. Only a fresh prompt can replace a remote turn's ceiling.
+        let fixed_read_only = self.policy.is_fixed_read_only()
+            || (!resume && previous.as_ref().is_some_and(|s| s.fixed_read_only));
         let saved = Saved {
             workspace: workspace.into_owned(),
             model: model.clone(),
             effort: self.effort().as_str().into(),
-            stance: self.policy.stance().as_str().into(),
+            stance: if fixed_read_only { "readonly" } else { self.policy.stance().as_str() }.into(),
+            fixed_read_only,
             paused: !resume && previous.as_ref().is_some_and(|s| s.paused),
             error: None,
         };
@@ -165,6 +172,14 @@ pub(crate) async fn supervise(state: &Arc<AppState>, legacy_running: usize, curs
         *cursor = None;
     }
 }
+fn restore_settings(rook: &rook_core::Rook, saved: &Saved) -> Result<Arc<Settings>, String> {
+    let settings = Arc::new(if saved.fixed_read_only { Settings::mobile(rook) } else { Settings::new(rook) });
+    settings.set("model", &saved.model)?;
+    settings.set("effort", &saved.effort)?;
+    settings.set("stance", &saved.stance)?;
+    Ok(settings)
+}
+
 async fn resume(state: &Arc<AppState>, session: u128, saved: &Saved) -> Result<Arc<Live>, String> {
     let engine = state.engine_for(Some(std::path::Path::new(&saved.workspace))).await?;
     let shared = state.equipment_for(&engine).await;
@@ -178,11 +193,7 @@ async fn resume(state: &Arc<AppState>, session: u128, saved: &Saved) -> Result<A
         if std::path::Path::new(&meta.workspace) != std::path::Path::new(&saved.workspace) {
             return Err("follow-up workspace changed; open the session and select its settings".into());
         }
-        let settings = Arc::new(Settings::new(&rook));
-        settings.set("model", &saved.model)?;
-        settings.set("effort", &saved.effort)?;
-        settings.set("stance", &saved.stance)?;
-        settings
+        restore_settings(&rook, saved)?
     };
     Ok(begin(state, &engine, &shared, &settings, session, StartTurn::FollowUps, Default::default()).await)
 }
@@ -221,6 +232,56 @@ mod tests {
             dir.into(),
         )
     }
+    #[tokio::test]
+    async fn phone_turn_neither_creates_nor_borrows_desktop_equipment() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = engine(dir.path());
+        let pool = tokio::sync::OnceCell::new();
+        let phone = Settings::mobile(&rook);
+        assert!(Shared::for_turn(&pool, &rook, &phone).await.is_none());
+        assert!(!pool.initialized());
+        let local = Settings::new(&rook);
+        let shared = Shared::for_turn(&pool, &rook, &local).await.unwrap();
+        assert!(Shared::for_turn(&pool, &rook, &phone).await.is_none());
+        assert!(std::ptr::eq(shared, Shared::for_turn(&pool, &rook, &local).await.unwrap()));
+    }
+
+    #[test]
+    fn phone_settings_cannot_be_raised_even_after_reopening_the_store() {
+        use rook_tools::policy::{Decision, Risk, Stance};
+        let dir = tempfile::tempdir().unwrap();
+        let session = {
+            let rook = engine(dir.path());
+            let session = rook.start_session("mobile").unwrap();
+            Settings::mobile(&rook).save_followups(&rook, session, true).unwrap();
+            session
+        };
+        let rook = engine(dir.path());
+        let mut saved = read(&rook, session).unwrap().unwrap();
+        assert!(saved.fixed_read_only);
+        let restored = restore_settings(&rook, &saved).unwrap();
+        assert!(restored.set("mode", "autonomous").is_err());
+        restored.policy.set_stance(Stance::Free);
+        assert_eq!(restored.policy.stance(), Stance::ReadOnly);
+        let request = Risk::Stance(Stance::Free);
+        assert!(matches!(restored.policy.decide(&request), Decision::Deny(_)));
+        assert_eq!(restored.policy.decide(&Risk::ReadOnly), Decision::Allow);
+        let ordinary = Settings::new(&rook);
+        ordinary.set("mode", "readonly").unwrap();
+        assert_eq!(ordinary.policy.decide(&request), Decision::Ask);
+        ordinary.set("mode", "autonomous").unwrap();
+        ordinary.save_followups(&rook, session, false).unwrap();
+        let idle = read(&rook, session).unwrap().unwrap();
+        assert_eq!(idle.stance, "readonly");
+        assert!(restore_settings(&rook, &idle).unwrap().policy.is_fixed_read_only());
+        ordinary.save_followups(&rook, session, true).unwrap();
+        let local = read(&rook, session).unwrap().unwrap();
+        assert_eq!(local.stance, "autonomous");
+        assert!(!local.fixed_read_only);
+        saved.stance = "free".into();
+        assert!(restore_settings(&rook, &saved).is_err());
+    }
+
     #[test]
     fn saved_settings_keep_pause_across_changes_and_an_explicit_prompt_resumes() {
         let dir = tempfile::tempdir().unwrap();

@@ -709,6 +709,8 @@ pub struct Policy {
     /// Behind a lock so a front end can change it mid-run: the policy is shared
     /// and the editor offers the modes as a control.
     stance: RwLock<Stance>,
+    fixed_read_only: bool,
+    scheduled: bool,
     pub allow: Vec<Rule>,
     pub ask: Vec<Rule>,
     pub deny: Vec<Rule>,
@@ -734,7 +736,32 @@ impl Policy {
         *self.stance.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// For remote turns whose authority cannot be widened by a local UI,
+    /// remembered grants, or an approval request from the model.
+    pub fn fixed_read_only() -> Self {
+        Self { fixed_read_only: true, ..Self::new(Stance::ReadOnly) }
+    }
+
+    pub fn is_fixed_read_only(&self) -> bool {
+        self.fixed_read_only
+    }
+
+    /// The schedule is the authority for the whole run, including recovery.
+    /// Keep configured denials, but never inherit ambient or bulk grants.
+    pub fn scheduled(stance: Stance, deny: &[String]) -> Self {
+        let (mut policy, _) = Self::compile(stance, &[], &[], deny);
+        policy.scheduled = true;
+        policy
+    }
+
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled
+    }
+
     pub fn set_stance(&self, stance: Stance) {
+        if self.fixed_read_only || self.scheduled {
+            return;
+        }
         *self.stance.write().unwrap_or_else(|e| e.into_inner()) = stance;
     }
 
@@ -767,6 +794,8 @@ impl Policy {
 
         let policy = Self {
             stance: RwLock::new(stance),
+            fixed_read_only: false,
+            scheduled: false,
             allow: allow_rules,
             ask: ask_rules,
             deny: deny_rules,
@@ -782,6 +811,11 @@ impl Policy {
         // wrong with it.
         if *risk == Risk::ReadOnly {
             return Decision::Allow;
+        }
+        if self.fixed_read_only {
+            return Decision::Deny(
+                "read-only mode: this turn cannot change the machine or raise permissions".into(),
+            );
         }
         if !self.broken_deny.is_empty() {
             return Decision::Deny(format!(
@@ -810,10 +844,16 @@ impl Policy {
         // Asked even at read-only: asking for more is the one thing a stance
         // that changes nothing is still allowed to do.
         if let Risk::Stance(_) = risk {
+            if self.scheduled {
+                return Decision::Deny("a schedule cannot change its permissions during a run".into());
+            }
             return Decision::Ask;
         }
         if self.stance() == Stance::ReadOnly {
             return Decision::Deny("read-only mode: nothing may change the machine".into());
+        }
+        if self.scheduled && self.stance() == Stance::Assist {
+            return Decision::Ask;
         }
         if self.granted.lock().is_ok_and(|g| g.contains(&subject)) {
             return Decision::Allow;
@@ -926,6 +966,20 @@ pub trait Approver: Send + Sync {
     /// beside the risk rather than folded into it: the risk is what a rule
     /// matches on, and a diff is not that.
     async fn ask(&self, tool: &str, risk: &Risk, preview: Option<&str>) -> Approval;
+
+    /// A prompt for a concrete built-in call. Existing front ends still see
+    /// their normal preview and never receive the raw argument object.
+    async fn ask_call(
+        &self,
+        tool: &str,
+        risk: &Risk,
+        preview: Option<&str>,
+        _session: u128,
+        _ctx: &crate::ToolContext,
+        _args: &serde_json::Value,
+    ) -> Approval {
+        self.ask(tool, risk, preview).await
+    }
 }
 
 /// The approver used when nothing can prompt — a script, a cron run, the daemon.
@@ -970,7 +1024,27 @@ pub struct ApprovalRequest {
 
 /// An approver that hands the question to whatever is driving the UI and waits
 /// for an answer to come back by id.
-pub struct ChannelApprover(crate::pending::Pending<ApprovalRequest, Approval>);
+pub struct ChannelApprover(
+    crate::pending::Pending<ApprovalRequest, Approval, PhoneReview>,
+    std::sync::atomic::AtomicBool,
+);
+
+struct PhoneReview {
+    session: u128,
+    workspace: std::path::PathBuf,
+    ticket: String,
+    arguments: String,
+}
+
+const PHONE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+pub struct PhoneApproval {
+    pub id: String,
+    pub tool: String,
+    pub ticket: String,
+    pub arguments: String,
+    pub seconds: u64,
+}
 
 impl ChannelApprover {
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -991,7 +1065,7 @@ impl ChannelApprover {
         patience: std::time::Duration,
         limits: crate::pending::Limits,
     ) -> Self {
-        Self(crate::pending::Pending::new(requests, patience, limits))
+        Self(crate::pending::Pending::with_details(requests, patience, limits), Default::default())
     }
 
     /// Whether a live request still needs a person's answer.
@@ -1007,6 +1081,104 @@ impl ChannelApprover {
 #[async_trait]
 impl Approver for ChannelApprover {
     async fn ask(&self, tool: &str, risk: &Risk, preview: Option<&str>) -> Approval {
+        self.prompt(tool, risk, preview, None).await
+    }
+
+    async fn ask_call(
+        &self,
+        tool: &str,
+        risk: &Risk,
+        preview: Option<&str>,
+        session: u128,
+        ctx: &crate::ToolContext,
+        args: &serde_json::Value,
+    ) -> Approval {
+        let detail = (|| {
+            if !self.1.load(std::sync::atomic::Ordering::Relaxed)
+                || ctx.files.is_some()
+                || !matches!(
+                    (tool, risk),
+                    ("write_file" | "edit_file" | "move_file" | "delete_file", Risk::Write(_))
+                        | ("run_command", Risk::Execute(_))
+                )
+                || !args.is_object()
+                || args.get("secrets").is_some()
+            {
+                return None;
+            }
+            let arguments = serde_json::to_string_pretty(args).ok()?;
+            if arguments.len() > 4096
+                || arguments.chars().any(|c| {
+                    matches!(c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+                '\u{2060}'..='\u{206f}' | '\u{feff}')
+                })
+            {
+                return None;
+            }
+            if let Some(secrets) = &ctx.secrets {
+                for secret in secrets.redactions().into_iter().filter(|v| !v.is_empty()) {
+                    let encoded = serde_json::to_string(&secret).ok()?;
+                    if arguments.contains(&encoded[1..encoded.len() - 1]) {
+                        return None;
+                    }
+                }
+            }
+            let cost = arguments.len() + ctx.workspace.as_os_str().len() + 128;
+            Some((
+                PhoneReview {
+                    session,
+                    workspace: ctx.workspace.canonicalize().ok()?,
+                    ticket: ulid::Ulid::generate().to_string(),
+                    arguments,
+                },
+                cost,
+            ))
+        })();
+        self.prompt(tool, risk, preview, detail).await
+    }
+}
+
+impl ChannelApprover {
+    pub fn enable_phone_reviews(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn phone_review(&self, session: u128, root: &std::path::Path) -> Option<PhoneApproval> {
+        self.0.first_detail(PHONE_TTL, |q, d, left| {
+            (session == d.session && root == d.workspace && left.as_secs() > 0).then(|| PhoneApproval {
+                id: q.id.clone(),
+                tool: q.tool.clone(),
+                ticket: d.ticket.clone(),
+                arguments: d.arguments.clone(),
+                seconds: left.as_secs(),
+            })
+        })
+    }
+
+    pub fn answer_phone(
+        &self,
+        session: u128,
+        root: &std::path::Path,
+        id: &str,
+        ticket: &str,
+        once: bool,
+    ) -> bool {
+        self.0.answer_detail(
+            id,
+            PHONE_TTL,
+            |d| d.session == session && d.workspace == root && d.ticket == ticket,
+            if once { Approval::Once } else { Approval::declined() },
+        )
+    }
+
+    async fn prompt(
+        &self,
+        tool: &str,
+        risk: &Risk,
+        preview: Option<&str>,
+        detail: Option<(PhoneReview, usize)>,
+    ) -> Approval {
         let request = |id| ApprovalRequest {
             id,
             tool: tool.to_string(),
@@ -1014,7 +1186,7 @@ impl Approver for ChannelApprover {
             preview: preview.map(str::to_string),
             kind: risk.kind().unwrap_or_default(),
         };
-        match self.0.ask(request).await {
+        match self.0.ask_with_detail(request, detail).await {
             Ok(approval) => approval,
             // Not `Deny`. The two variants exist because they are different
             // things — a person decided, or no person was there — and this
@@ -1077,5 +1249,26 @@ mod waiting {
             !said.contains("refused"),
             "a refusal is a decision somebody took, and this was not one: {said}"
         );
+    }
+}
+
+#[cfg(test)]
+mod scheduled_tests {
+    use super::*;
+    #[test]
+    fn scheduled_changes_require_individual_consent() {
+        let p = Policy::scheduled(Stance::Assist, &["blocked".into()]);
+        let file = Risk::Write(vec!["src/repair".into()]);
+        p.grant_for_run(&file.subject());
+        p.grant_kind_for_run(&file);
+        p.set_stance(Stance::Free);
+        assert_eq!(p.stance(), Stance::Assist);
+        assert_eq!(p.decide(&Risk::ReadOnly), Decision::Allow);
+        assert_eq!(p.decide(&file), Decision::Ask);
+        assert_eq!(p.decide(&Risk::Execute("cargo test".into())), Decision::Ask);
+        assert!(matches!(p.decide(&Risk::Stance(Stance::Autonomous)), Decision::Deny(_)));
+        assert!(matches!(p.decide(&Risk::Write(vec!["blocked".into()])), Decision::Deny(_)));
+        let read = Policy::scheduled(Stance::ReadOnly, &[]);
+        assert!(matches!(read.decide(&file), Decision::Deny(_)));
     }
 }

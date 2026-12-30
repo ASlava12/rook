@@ -11,6 +11,8 @@ use rook_llm::ToolSpec;
 use crate::{Result, Tool, ToolContext, ToolError, ToolOutcome, arg_str, arg_usize};
 
 mod changes;
+mod log_summary;
+pub use log_summary::{summarize_log_events, unsupported_log};
 
 /// A directory where a file was expected, refused in words rather than in
 /// `Is a directory (os error 21)` — which names neither the argument that was
@@ -44,6 +46,8 @@ impl Tool for ReadFile {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path, relative to the workspace." },
+                    "projection": {"type":"string","enum":["log_events"],"description":"Group prose events over 24h. Returns event count and [code or null, count, latest timestamp] rows. No paging or summary parameter."},
+                    "summary": {"type":"string","enum":["errors_24h"],"description":"Count errors by code over 24h. Zoned timestamp LEVEL CODE, JSON Lines or key=value. Recognizes Java and Python traces. Returns final summary without messages. No paging."},
                     "offset": { "type": "integer", "description": "First line to return, 0-based.", "default": 0 },
                     "limit": { "type": "integer", "description": "How many lines to return.", "default": 2000 }
                 },
@@ -60,6 +64,20 @@ impl Tool for ReadFile {
         // message that was meant to save it one.
         if let Some(refused) = not_a_file(&path, "`list_dir` shows what is in it") {
             return Ok(refused);
+        }
+        if let Some(projection) = args.get("projection") {
+            if projection != "log_events"
+                || ["offset", "limit", "summary"].iter().any(|key| args.get(key).is_some())
+            {
+                return Ok(ToolOutcome::error("Use projection=log_events without summary, offset or limit."));
+            }
+            return log_summary::events(ctx, &path).await;
+        }
+        if let Some(summary) = args.get("summary") {
+            if summary != "errors_24h" || args.get("offset").is_some() || args.get("limit").is_some() {
+                return Ok(ToolOutcome::error("Use summary=errors_24h without offset or limit."));
+            }
+            return log_summary::read(ctx, &path).await;
         }
         let offset = arg_usize(args, "offset", 0);
         // A limit of zero returned no lines and a note to call again from where

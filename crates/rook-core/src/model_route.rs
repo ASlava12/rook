@@ -204,6 +204,10 @@ impl Prices {
         prices
     }
 
+    pub(crate) fn rates_for(&self, dispatch: &Dispatch) -> Option<&Cost> {
+        self.entries.get(&Self::key(&dispatch.provider, &dispatch.model)?)
+    }
+
     pub(crate) fn estimate(
         &self,
         dispatch: Option<&Dispatch>,
@@ -701,6 +705,19 @@ mod tests {
         // Current rates/models are absent. Saved estimates retain their snapshot.
         let rook = engine(home.path());
         for id in [session, child] {
+            let report = crate::session_model_usage(&rook.store, id).unwrap();
+            assert_eq!(report.branch, id == child);
+            assert_eq!(report.models.len(), 2);
+            let first = &report.models[0];
+            assert_eq!(first.model.as_deref(), Some("physical-model"));
+            assert_eq!(
+                (first.calls, first.reported, first.input, first.output, first.priced),
+                (1, 1, 120, 7, 1)
+            );
+            assert_eq!(first.known_usd, Some(estimate));
+            let unknown = &report.models[1];
+            assert!(unknown.model.is_none() && !unknown.other && unknown.known_usd.is_none());
+            assert_eq!(report.coverage.usage_events_without_receipt, 1);
             let coverage = rook.context_usage(id, Some(65536)).unwrap().cost_coverage.unwrap();
             assert_eq!(coverage.known_subtotal_usd, Some(estimate));
             assert_eq!(coverage.usage_events_without_receipt, 1);

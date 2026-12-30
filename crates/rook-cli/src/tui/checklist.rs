@@ -156,19 +156,23 @@ fn lines(progress: &TaskProgress, open_only: bool) -> Vec<Line<'static>> {
         text.chars().filter(|c| !c.is_control()).collect()
     }
 
-    if progress.steps.is_empty() {
-        return vec![Line::from(
-            "No plan recorded. Enable agent.turn_checklist for future requests.".to_string().dim(),
-        )];
-    }
-
     let mut out: Vec<Line<'static>> = Vec::new();
+    if progress.steps.is_empty() {
+        out.push(Line::from(
+            "No plan recorded. Enable agent.turn_checklist for future requests.".to_string().dim(),
+        ));
+    }
     for step in &progress.steps {
         if open_only && step.done {
             continue;
         }
         let mark = if step.done { "[x]" } else { "[ ]" };
-        let text = format!("{}. {} {}", step.index, mark, sanitize(&step.step));
+        let label = match step.kind {
+            rook_core::execution::StepKind::Action => "",
+            rook_core::execution::StepKind::Requirement => "requirement: ",
+            rook_core::execution::StepKind::Assumption => "assumption: ",
+        };
+        let text = format!("{}. {} {label}{}", step.index, mark, sanitize(&step.step));
         let span = if step.done { text.dim() } else { text.cyan() };
         out.push(Line::from(span));
     }
@@ -177,12 +181,74 @@ fn lines(progress: &TaskProgress, open_only: bool) -> Vec<Line<'static>> {
         out.push(Line::from(format!("All {} steps marked done.", progress.steps.len()).dim()));
     }
 
+    if progress.review_state() == "required" {
+        out.insert(
+            0,
+            Line::from(
+                "Inspect unresolved effects before retrying: rook session recovery <ID> --family".yellow(),
+            ),
+        );
+    }
+    for id in &progress.evidence.uncertain_calls {
+        out.push(Line::from(format!("Call #{id} has unknown effects. Inspect before retry.").yellow()));
+    }
+    if !open_only && !progress.evidence.results.is_empty() {
+        out.push(Line::from("Recent tool results (sample)".dim()));
+        for r in &progress.evidence.results {
+            let text = format!("#{}  {}  {}", r.result_id, r.kind.name(), r.status());
+            out.push(Line::from(if r.failed == Some(true) { text.yellow() } else { text.dim() }));
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_steps_and_typed_open_items_keep_original_indices() {
+        let v: TaskProgress = serde_json::from_value(serde_json::json!({
+            "turn":"turn-1","revision":2,"status":"incomplete","steps":[
+                {"index":1,"step":"old action","done":false},
+                {"index":2,"step":"keep format","kind":"requirement","done":true},
+                {"index":3,"step":"has newline","kind":"assumption","done":false}
+            ]
+        }))
+        .unwrap();
+        let all = lines(&v, false);
+        assert!(all[0].to_string().contains("1. [ ] old action"));
+        assert!(all[1].to_string().contains("2. [x] requirement: keep format"));
+        let open = lines(&v, true);
+        assert!(open[1].to_string().contains("3. [ ] assumption: has newline"));
+    }
+
+    #[test]
+    fn session_review_without_a_visible_call_stays_above_the_plan() {
+        let v: TaskProgress = serde_json::from_value(serde_json::json!({
+            "turn":"turn-1","revision":0,"status":"running","steps":[],
+            "evidence":{"goal_event":null,"partial":false,"uncertain_calls":[],
+                "results":[],"review_required":true}
+        }))
+        .unwrap();
+        for filter in [true, false] {
+            assert!(lines(&v, filter)[0].to_string().contains("rook session recovery"));
+        }
+    }
+
+    #[test]
+    fn result_ids_without_a_plan_and_uncertainty_survive_filtering() {
+        let v: TaskProgress = serde_json::from_value(serde_json::json!({
+            "turn":"turn-1","revision":0,"status":"incomplete","steps":[],
+            "evidence":{"goal_event":1,"partial":false,"uncertain_calls":[13],
+                "results":[{"result_id":12,"kind":"command","failed":true}]}
+        }))
+        .unwrap();
+        assert!(lines(&v, false).iter().any(|l| l.to_string().contains("#12  command  failed")));
+        let open = lines(&v, true);
+        assert!(open.iter().any(|l| l.to_string().contains("Call #13")));
+        assert!(!open.iter().any(|l| l.to_string().contains("#12")));
+    }
 
     fn local(home: &std::path::Path) -> rook_core::Rook {
         rook_core::Rook::from_parts(
@@ -312,6 +378,7 @@ mod tests {
         let steps = (1..=12)
             .map(|index| rook_core::execution::TaskStep {
                 index,
+                kind: Default::default(),
                 step: format!("step {index}"),
                 done: index % 3 == 0,
             })
@@ -319,6 +386,7 @@ mod tests {
         let mut pane = Pane {
             owner: Some((1, Some(42))),
             progress: Some(TaskProgress {
+                evidence: Default::default(),
                 turn: "turn-1".into(),
                 status: "running".into(),
                 revision: 7,
@@ -361,6 +429,7 @@ mod tests {
         let mut pane = Pane { owner: Some(owner), pending: Some((owner, receive)), ..Default::default() };
         pane.key(KeyCode::Char('r'));
         send.send(Ok(Some(TaskProgress {
+            evidence: Default::default(),
             turn: "obsolete".into(),
             status: "running".into(),
             revision: 1,

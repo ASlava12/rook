@@ -460,3 +460,26 @@ async fn a_tool_handed_a_directory_names_a_tool_that_exists() {
     // Or the loop proved nothing: every arm may have skipped.
     assert!(seen >= 4, "the directory message was reached by {seen} tools, which is too few");
 }
+
+#[tokio::test]
+async fn log_summary_never_falls_back_to_raw_lines_or_partial_pages() {
+    let w = Workspace::new();
+    let time = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
+    w.file("service.log", &format!("{time} ERROR E_42 token=canary\n{time} ERROR E_42 user=test"));
+    let args = serde_json::json!({"path":"service.log","summary":"errors_24h"});
+    let out = w.read(args.clone()).await;
+    assert!(!out.is_error);
+    assert_eq!(out.content, format!("E_42 — случаев: 2, последний: {time}"));
+    for bad in [
+        serde_json::json!({"path":"service.log","summary":"unknown"}),
+        serde_json::json!({"path":"service.log","summary":"errors_24h","offset":1}),
+    ] {
+        let out = w.read(bad).await;
+        assert!(out.is_error);
+        assert!(!out.content.contains("canary"));
+    }
+    w.file("service.log", "canary");
+    let out = w.read(args).await;
+    assert!(out.is_error);
+    assert!(!out.content.contains("canary"));
+}

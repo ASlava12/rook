@@ -107,6 +107,90 @@ HTTP needs explicit `allow_http = true`; signatures authenticate requests but do
 not encrypt traffic. The SSH tunnel above needs no such opt-in and does not expose
 the worker's general web/control API.
 
+## Selecting a worker model
+
+By default, the receiving daemon uses its usual session model. To run reviews
+on a specific model, add the following table to the worker's operator
+configuration. Here `laptop` is an enabled receiving route and `reviewer`
+is the name of an existing local `[models.reviewer]` section.
+
+```toml
+[remote_agents.worker_models]
+laptop = "reviewer"
+```
+
+Check the configuration with `rook config check --offline`. Create separate
+routes and credentials for different destinations. The caller can select
+a configured peer but cannot override its model in a submission. This setting
+applies to native A2A and explicitly enabled agent API routes. It does not
+change webhook, mobile controller or ordinary chat model selection.
+
+Rook saves the alias and a fingerprint of the destination at admission. Before
+launch and before another managed stage, it checks the binding again. Changing
+the alias, wire model, API, configured URL or proxy settings can hold a queued
+submission or block a running task at the next stage. Revoking the pinned route
+also stops new stages. Restore the original settings before resuming the job.
+A running request may finish under its existing settings. Replacing a model
+behind an unchanged server address and model ID is invisible to this check.
+
+The pinned provider also handles completion checks and compaction. Provider
+fallback, phase switching, forwarding work to another peer and external ACP
+delegation are disabled for the pinned worker. Shell commands, external tools
+and services still need their own access policies. Use the same model definition
+in the daemon and the target workspace.
+
+Run `python app/integration/check-peer-restart.py --rebind` to interrupt a
+funded worker, replace the configured model and verify that the restarted task
+is blocked before any further generation. Add `--wsl` on Windows for Ubuntu.
+
+## Retiring deliveries
+
+After a task completes or is cancelled, forgetting its receipt releases the
+queue slot. Rook retains one digest of the route and delivery ID in a separate
+store index. Removing the receipt and writing this marker commit together.
+A later peer or agent API submit with that ID is rejected, even after restart,
+a credential rotation or a change to the text. An active receipt still returns
+its original ID on an identical retry. Earlier receipts without transport metadata
+also create markers when forgotten. Previously deleted receipts cannot be recovered.
+
+There is no automatic expiration. The index grows by one fixed-size key and a
+one-byte value per retired delivery, plus database overhead. Keep the receiver's
+store when migrating. A new sender session, route, request name or a replacement
+store can admit another task. Check the original outcome locally before deliberately
+creating new work. This protects queue admission only. It cannot guarantee that an
+external tool interrupted mid-operation has applied its changes exactly once.
+
+Run `python app/integration/check-peer-restart.py` after building the CLI and
+daemon. On Windows add `--wsl` to run a separately built Ubuntu daemon from
+`target/linux/debug`. The two isolated profiles use loopback and model fixtures.
+The receiver reads and verifies a random file value. The sender checks that exact
+result, repeats delivery after restart and retries after forgetting and restarting
+again. Neither a private chat marker nor the route credential should reach the
+worker model.
+
+Use `--lost-ack` to drop the first successful HTTP reply after admission. The
+sender retries the same delivery, then a fresh CLI process recovers the receipt
+via `/continue` while the worker is running. After the worker daemon restarts,
+the parent retrieves the result and independently checks the recorded delivery
+ID, completion flag and random value via `session_recall`. The test requires one
+recorded write, unchanged worker output and no unresolved parent questions.
+The same scenario then adds a blocked task, polls it before retrieving the
+successful result again and proposes a false claim that both tasks succeeded.
+The test checks exit code 2, the final status, saved history and
+`session last-answer`. A follow-up status inquiry independently reads the
+blocked receipt via `session_recall` and exits successfully without resubmitting.
+This works with `--wsl` and exercises loopback HTTP with scripted models.
+
+The autonomous parent checker reads the latest observed state per peer and
+receipt within its saved history excerpt. It samples up to four distinct
+receipts from at most 32 recent markers. Windows of at least 8192 tokens
+include the summary in the checker prompt. A blocked, limited, paused or
+cancelled task in the sample combined with an inconclusive check leaves the
+parent at `goal_unresolved`. The unverified draft stays internal and the
+reply lists observed states. The check itself never resubmits work. A verified
+status report can still satisfy a request to inspect a stopped task. Missing
+receipts and remote state changes after the snapshot require a fresh lookup.
+
 ## Operations
 
 These are `remote_agent` arguments:
@@ -120,6 +204,17 @@ These are `remote_agent` arguments:
 {"action":"result","peer":"worker","id":"RECEIPT_FROM_SUBMIT"}
 {"action":"cancel","peer":"worker","request":"cancel-1","id":"RECEIPT_FROM_SUBMIT"}
 ```
+
+For a team with a spending limit, use `funded_submit` instead of `submit`
+and include the integer `budget_nano_usd` (0 through 10^15). Look for this
+capability in `info`. The acknowledgement echoes the allocation. The worker
+records reservations before sending model requests, across stages and restarts.
+The `budget` object in `status` contains `limit_nano_usd` and `usage`.
+The coordinator charges the entire slice without refund. Repeating an identical
+delivery within that team turn does not charge it twice. A new turn has its own
+allocation. Check status before resubmitting. Only use trusted workers with known
+model rates. The cap excludes external tool expenses. See the
+[team example](team-specialists.md#лимит-удалённого-задания).
 
 Writes require a stable `request` name of 1–64 ASCII letters, digits, underscores
 or hyphens. Retries keep the same peer, name, operation, target and text. Wire
@@ -141,6 +236,26 @@ user permission grants and do not resume paused or blocked work.
 reply rejects continuation, preventing pages from different versions being mixed.
 Secrets are redacted before pagination and preview truncation. Status identifies
 whether the reply is final.
+
+The sending agent adds `worker_completed` to the tool envelope for
+`submit`, `funded_submit`, `status` and `result`. Only a status or result
+with a known `completed` worker state sets it to true. A successful submission,
+a reply preview and the end of pagination can all occur before completion.
+A cancelled task also returns false. Check the actual evidence against the
+user's goal. For a submission-only request, report acceptance separately.
+Each result page must carry a known worker status and advance the byte cursor
+when bytes remain. The worker reads its status and both redacted previews
+from one saved task snapshot.
+
+On explicit continuation, Rook samples up to four distinct remote receipts
+from the latest 32 recorded observations for that task. The reminder gives
+the configured peer alias, receipt ID and last observed state. For windows
+of at least 8192 tokens it can appear in the work prompt when the remote
+tool is enabled and allowed, and in the goal review. The reminder performs
+no network request. Refresh status using the existing ID before relying on
+it. A later receipt can be absent after a transport failure. Keep the
+original stable request name if recovery requires a delivery retry.
+
 
 Remote work persists independently. Stopping the sender does not cancel it;
 use `cancel` with its receipt. Messages and cancellation bind the original remote
@@ -307,8 +422,16 @@ Choose the computer's specific trusted interface address
 and an approved route. For a client on this same machine, run
 
 ```powershell
-rook devices pair --route review --bind 127.0.0.1:0 --phone-cert .\phone.der
+rook devices pair --route review --bind 127.0.0.1:0 --phone-cert .\phone.der --tasks
 ```
+
+Omit `--tasks` to pair without route tasks. Use `rook devices list` to
+check the registration ID and current grant. On the host, run
+`rook devices tasks ID off` or `rook devices tasks ID on` with that full
+ID. This controls submission, status, cancellation and result access for
+that device's own tasks. It leaves chat permissions unchanged. Disabling
+access does not stop running jobs. Check pending jobs before re-enabling
+it. Use `rook devices revoke ID` to remove the registration entirely.
 
 On the controlling computer, run `rook devices join --connect IP:PORT`
 using the temporary address printed by the host. Type the invitation at

@@ -11,6 +11,8 @@
   "remote_agents.enabled": {"kind":"boolean","help":"Default false. Enable the remote_agent model tool for configured peers and /api/a2a/{route} ingress for existing enabled inbound routes."},
   "remote_agents.routes": {"kind":"array","help":"Explicit inbound route names that accept A2A task/status/message/result/cancel requests. Default empty; enabling outbound peers never exposes ordinary webhook routes."},
   "remote_agents.api_routes": {"kind":"array","help":"Additional explicit opt-in for bearer HTTP API and Streamable HTTP MCP. Must be a subset of remote_agents.routes. Each route uses its inbound vault credential and finite worker policy; default empty."},
+  "remote_agents.worker_models": {"kind":"table","help":"Optional inbound route to local model alias. Pinned tasks stay on this destination, including verification and compaction. A changed destination blocks recovery."},
+  "remote_agents.worker_models.*": {"kind":"string","help":"Existing model alias for this enabled receiving route. No automatic fallback or phase switching."},
   "remote_agents.peers": {"kind":"table","help":"Named trusted destinations; each has url, route, secret (vault entry name), optional description and allow_http. HTTPS is required outside loopback unless allow_http=true."},
   "remote_agents.peers.*.url": {"kind":"string","help":"Daemon base URL, optionally with a proxy path prefix. No userinfo, query or fragment. HTTP loopback supports SSH tunnels."},
   "remote_agents.peers.*.route": {"kind":"string","help":"Remote operator's inbound route name; the sender cannot choose its workspace or budget."},
@@ -22,6 +24,8 @@
   "remote_agents.request_bytes": {"kind":"integer","help":"Bound escaped JSON requests before sending and while receiving; 1024..65536 bytes, default 32768. Incoming requests also obey inbound.body_bytes."},
   "remote_agents.response_bytes": {"kind":"integer","help":"Bound JSON responses while arriving and before server encoding; 32768..1048576 bytes, default 65536. Result pages carry at most 4096 UTF-8 bytes."},
   "remote_agents.timeout_secs": {"kind":"integer","help":"Whole bounded HTTP request patience; 1..120 seconds, default 30. Timeout never proves a write was rejected; retry the original request name and arguments."},
+  "agent.team_budget_usd": {"kind":"number","help":"Optional USD ceiling per named team turn, from 0 to 1000000. Every model needs explicit input, output and both cache rates. Remote allocations are charged in full."},
+  "agent.team_roles": {"kind":"table","help":"Named specialists on the team board. Each entry selects a model alias and can narrow the available tools and turn limits."},
   "agent.max_agent_message_bytes": {"kind":"integer","help":"UTF-8 bytes per agent message, before and after redaction. Default 8192; hard ceiling 65536; zero disables sends."},
   "agent.max_agent_inbox_messages": {"kind":"integer","help":"Pending messages per agent. Default 32; hard ceiling 256. Full inboxes refuse new mail."},
   "agent.max_agent_messages_per_turn": {"kind":"integer","help":"Accepted messages across a root turn and descendants, including delivered mail. Default 256; hard ceiling 4096. Mail is runtime-local; delivered source records persist."},
@@ -33,7 +37,8 @@
   "models.*.reasoning.budget_max": {"kind":"integer","help":"Maximum google-budget tokens, at least budget_min and at most 131072; default 32768."},
   "models.*.reasoning.parameter": {"kind":"string","help":"Dotted custom reasoning path, such as chat_template_kwargs.enable_thinking for Chat Completions."},
   "models.*.reasoning.values": {"kind":"table","help":"Map low, medium, high, xhigh or max to a boolean, number or short string in TOML."},
-  "agent.fallbacks": {"kind":"table","help":"Independent model fallback chains. Omitted purpose inherits global model priorities; an explicit empty list disables its fallback."},
+  "agent.fallbacks": {"kind":"table","help":"Independent model fallback chains. An empty list disables fallback. Omitted purposes inherit model priorities unless explicit_only is enabled."},
+  "agent.fallbacks.explicit_only": {"kind":"boolean","help":"Disable implicit backup rotation by model priority. Only explicitly listed backups for the current purpose are eligible. This does not disable separately selected primary models."},
   "agent.fallbacks.main": {"kind":"array","help":"Up to 16 unique configured backup sources for ordinary turns, in order; the selected primary always comes first."},
   "agent.fallbacks.compaction": {"kind":"array","help":"Independent configured backups for summary requests; [] forbids falling through to the ordinary global rotation."},
   "agent.fallbacks.errand": {"kind":"array","help":"Independent configured backups for delegated errands; existing permission, retry, context and cost rules still apply."},
@@ -552,7 +557,7 @@
   },
   "memory.context_budget_tokens": {
     "kind": "integer",
-    "help": "Ceiling on what recalled facts may cost in a request. Memory that silently grows into the context window is the failure this prevents."
+    "help": "Estimated token ceiling for automatically recalled memory, including the heading, fact IDs, escaped text and JSON source wrapper. Zero skips automatic recall."
   },
   "web.enabled": {
     "kind": "boolean",

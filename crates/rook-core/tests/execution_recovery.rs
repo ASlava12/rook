@@ -88,6 +88,10 @@ async fn recovery_child() {
         let recovered = rook.execution(session).unwrap();
         assert_eq!(recovered[0].status, "interrupted");
         assert_eq!(recovered[0].unknown.len(), 1);
+        let progress = rook.task_progress(session).unwrap().unwrap();
+        assert_eq!(progress.status, "interrupted");
+        assert_eq!(progress.evidence.uncertain_calls, vec![recovered[0].unknown[0].call_seq]);
+        assert!(progress.evidence.results.is_empty());
         let prompt = recovered[0].prompt.as_ref().expect("admission survives a killed writer");
         let events = rook.store.events(session, 0, 100).unwrap();
         assert_eq!(events.iter().filter(|e| e.record.kind == rook_store::EventKind::UserMessage).count(), 1);

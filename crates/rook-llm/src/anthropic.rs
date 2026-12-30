@@ -121,8 +121,10 @@ impl Anthropic {
     }
 
     async fn send(&self, request: &Request, stream: bool, bytes: usize) -> Result<reqwest::Response> {
-        let body = wire_request(&self.model, request, stream);
-        let req = self.authorized(self.http.post(self.endpoint("v1/messages")).json(&body));
+        let req = request.checked_body(self, |request| {
+            let body = wire_request(&self.model, request, stream);
+            Ok(self.authorized(self.http.post(self.endpoint("v1/messages")).json(&body)))
+        })?;
         let patience = crate::first_token_patience(self.config.stream_idle_timeout, bytes);
         let base = self.config.base_url.clone();
         let response = crate::once_it_answers(patience, bytes, async move {

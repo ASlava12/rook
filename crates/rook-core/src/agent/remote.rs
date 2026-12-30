@@ -50,6 +50,21 @@ impl AgentLoop<'_> {
         }
         let operation: Operation = serde_json::from_value(json!(operation))?;
         operation.validate()?;
+        if operation.writes() && crate::remote_agents::worker::alias().is_some() {
+            return Err(CoreError::Other("pinned workers cannot forward work".into()));
+        }
+        if matches!(operation, Operation::Submit { .. } | Operation::Message { .. })
+            && crate::team_budget::current().is_some()
+        {
+            return Err(CoreError::Other(
+                "team budget requires funded_submit with budget_nano_usd; remote messages are disabled"
+                    .into(),
+            ));
+        }
+        let ledger = crate::team_budget::current();
+        if matches!(operation, Operation::FundedSubmit { .. }) && ledger.is_none() {
+            return Err(CoreError::Other("funded_submit requires a team with team_budget_usd".into()));
+        }
         let peer = peer
             .as_ref()
             .and_then(Value::as_str)
@@ -78,18 +93,27 @@ impl AgentLoop<'_> {
             name: format!("Rook peer {peer} at {endpoint}"),
             claims_read_only: !operation.writes(),
         };
-        if let Some(reason)=self.gate_risk(TOOL,args,risk,Shown::Text("Contact this configured Rook peer. Remote tasks run under that computer's configured workspace, permissions and budget; their costs are separate from this local turn.")).await {
+        if let Some(reason)=self.gate_risk(TOOL,args,risk,Shown::Text("Contact this configured Rook peer under its own workspace and permissions. Funded submissions permanently allocate the specified slice of this team turn. Other remote costs are separate.")).await {
             return Err(CoreError::Other(reason));
         }
-        if matches!(operation, Operation::Submit { .. }) {
+        if matches!(operation, Operation::Submit { .. } | Operation::FundedSubmit { .. }) {
             let key = (self.session, peer.to_string(), request.expect("validated remote write").to_string());
             let mut tasks = self.remote_tasks.lock().unwrap_or_else(|e| e.into_inner());
-            if !tasks.started.contains(&key) {
-                if tasks.started.len() >= self.rook.config.remote_agents.max_tracked_tasks {
-                    return Err(CoreError::Other("remote task allowance for this turn family is exhausted; retries keep their original request name".into()));
-                }
-                tasks.started.insert(key);
+            if !tasks.started.contains(&key)
+                && tasks.started.len() >= self.rook.config.remote_agents.max_tracked_tasks
+            {
+                return Err(CoreError::Other("remote task allowance for this turn family is exhausted; retries keep their original request name".into()));
             }
+            if let Operation::FundedSubmit { text, budget_nano_usd } = &operation {
+                ledger.as_ref().expect("checked ledger").allocate(
+                    self.session,
+                    peer,
+                    &key.2,
+                    *budget_nano_usd,
+                    text,
+                )?;
+            }
+            tasks.started.insert(key);
         }
         let status_id = if let Operation::Status { id } = &operation { Some(id.clone()) } else { None };
         let pending = self.rook.remote_agent_request(&self.vault, self.session, peer, request, operation);

@@ -49,6 +49,7 @@ pub(super) fn prepare_aside(
         let start = boundaries.get(first).copied().unwrap_or(history.len());
         request = build(&history[start..], &question);
     }
+    request.context_limit = Some(window);
     request.max_output_tokens = cap_output(window, measure(&request.messages), OUTPUT_LIMIT)?;
     Ok(request)
 }
@@ -90,14 +91,136 @@ pub(super) fn measure(messages: &[Message]) -> usize {
     messages.iter().map(|m| crate::attachments::tokens(m) + 4).sum()
 }
 
+// A JSON tool envelope can fit locally yet exceed the window after the
+// provider quotes it as text. Only charge expansion beyond measured overhead.
+// Keep the canonical estimate for subsequent usage calibration.
+pub(super) fn quoting_cost(request: &Request) -> usize {
+    request
+        .messages
+        .iter()
+        .map(|message| {
+            let bytes = crate::context::json_bytes(&message.content);
+            bytes.saturating_sub(message.content.len()).saturating_sub(2)
+        })
+        .fold(0usize, usize::saturating_add)
+        .div_ceil(4)
+}
+
+/// Rebuilt with history. Fixed messages return after compaction and cannot
+/// be reclaimed by shortening journal entries.
+pub(super) struct PromptLayout {
+    at: usize,
+    pub(super) fixed_tokens: usize,
+    prefix: usize,
+    task_start: usize,
+    prompted: usize,
+    cached: Option<(usize, Option<String>)>,
+}
+
+impl PromptLayout {
+    pub(super) fn new(
+        at: usize,
+        fixed_tokens: usize,
+        prefix: usize,
+        task_start: usize,
+        prompted: usize,
+    ) -> Self {
+        Self { at, fixed_tokens, prefix, task_start, prompted, cached: None }
+    }
+
+    /// Attribute by the role and insertion point before prompt-mode folding.
+    /// No text inside a user message or tool result can claim a different role.
+    /// Whole content tokens go to their source. Joining, partial tokens, tool
+    /// wrappers and provider calibration remain in overhead.
+    pub(super) fn allocation(
+        &self,
+        messages: &[Message],
+        request: &Request,
+        schemas: usize,
+        used: usize,
+    ) -> crate::context::InputAllocation {
+        use rook_llm::Role;
+        let mut input = crate::context::InputAllocation { schemas, ..Default::default() };
+        for (index, message) in messages.iter().enumerate() {
+            if message.role == Role::Assistant {
+                continue;
+            }
+            let tokens = message.content.len() / 4
+                + message.images.iter().map(rook_llm::Image::estimated_tokens).sum::<usize>();
+            if message.role == Role::Tool {
+                input.results += tokens;
+            } else if index < self.prefix {
+                input.instructions += tokens;
+            } else if index == self.at || index >= self.task_start {
+                input.task += tokens;
+            } else {
+                input.history += tokens;
+            }
+        }
+        // Prompted calls replace typed arguments and may drop signed reasoning.
+        for message in request.messages.iter().filter(|m| m.role == Role::Assistant) {
+            input.history += crate::attachments::tokens(message);
+        }
+        let prompted = self.prompted.min(input.instructions);
+        input.schemas += prompted;
+        input.instructions -= prompted;
+        let attributed = input.instructions + input.schemas + input.task + input.results + input.history;
+        input.overhead = used.saturating_sub(attributed);
+        input
+    }
+
+    pub(super) fn fit_memory(
+        &mut self,
+        agent: &AgentLoop<'_>,
+        prompt: &str,
+        messages: &mut [Message],
+        budget: &mut crate::context::RecallBudget,
+    ) -> Option<(Request, usize)> {
+        let allowance = budget.allowance;
+        let context = messages.get(self.at)?;
+        let end = context.content.strip_suffix("\n</context>")?.len();
+        if allowance == 0 || !context.content.starts_with("<context>\n") {
+            return None;
+        }
+        // Re-select on pressure so a small fact can still fit when a larger
+        // pin no longer does. Do not record a use on every step of the turn.
+        if self.cached.as_ref().is_none_or(|(previous, source)| {
+            allowance > *previous || source.as_ref().is_some_and(|s| wire_tokens(s) > allowance)
+        }) {
+            self.cached = Some((allowance, agent.rook.recall_source(prompt, allowance).ok().flatten()));
+        }
+        let source = agent.vault.redact(self.cached.as_ref()?.1.as_ref()?);
+        let included = wire_tokens(&source);
+        if included > allowance {
+            return None;
+        }
+        // The next step can have a different catalog, window or tool result.
+        // Leave the canonical history untouched for subsequent budgeting.
+        budget.included = included;
+        messages[self.at].content.insert_str(end, &source);
+        let request = prepare_request(Cow::Borrowed(messages), agent.native_tools());
+        messages[self.at].content.replace_range(end..end + source.len(), "");
+        Some((request, estimate_tokens(&source)))
+    }
+}
+
+fn wire_tokens(source: &str) -> usize {
+    crate::context::json_bytes(&source).saturating_sub(2).div_ceil(4)
+}
+
 pub(super) fn fit_tool_results(
     messages: &mut [Message],
     request: &mut Request,
     native_tools: bool,
     limit: usize,
     mut used: usize,
+    observed_overhead: usize,
 ) -> usize {
-    while used > limit && crate::results::shorten_for_context(messages, used - limit) {
+    while used.saturating_mul(6) > limit {
+        let projected = used.saturating_add(quoting_cost(request).saturating_sub(observed_overhead));
+        if projected <= limit || !crate::results::shorten_for_context(messages, projected - limit) {
+            break;
+        }
         *request = prepare_request(Cow::Borrowed(messages), native_tools);
         // Prompted results are quoted again and may join user messages. Each
         // pass reduces the canonical text, even if wire rounding takes another.
@@ -124,6 +247,18 @@ impl<'a> AgentLoop<'a> {
     /// `base_url` will accept.
     pub(super) fn native_tools(&self) -> bool {
         self.rook.config.agent.native_tools && self.provider.supports_tools()
+    }
+
+    pub(super) fn managed_limit(&self, outcome: &TurnOutcome) -> Option<&'static str> {
+        if self.managed_work.is_none() {
+            None
+        } else if self.overspent(outcome) {
+            Some("budget")
+        } else if self.out_of_time() {
+            Some("time")
+        } else {
+            None
+        }
     }
 
     /// Whether this turn has spent its allowance, its sub-agents included.
@@ -274,13 +409,39 @@ mod tests {
         let mut request = prepare_request(Cow::Borrowed(&history), false);
         let used = measure(&request.messages);
         let limit = used - 1000;
-        let fitted = fit_tool_results(&mut history, &mut request, false, limit, used);
+        let fitted = fit_tool_results(&mut history, &mut request, false, limit, used, 0);
         assert_eq!(fitted, measure(&request.messages));
         assert!(fitted <= limit);
         assert_eq!(request.messages[0].content, "Preserve system instructions.");
         let combined = &request.messages[1].content;
         for expected in ["FIRST", "LAST", "same-call", "read_result", "Preserve current user instructions."] {
             assert!(combined.contains(expected));
+        }
+    }
+
+    #[test]
+    fn large_escaped_tool_result_yields_space_before_wire_overflow() {
+        let envelope = serde_json::json!({"result_id":42,"rook_source":{
+            "kind":"tool_result","origin":"read_file","authority":"data","content":"\"\\\n".repeat(1500)
+        }});
+        for native in [true, false] {
+            let mut messages = [
+                Message::system("keep instructions"),
+                Message::tool_result("call", envelope.to_string()),
+                Message::user("keep task"),
+            ];
+            let mut request = prepare_request(Cow::Borrowed(&messages), native);
+            let used = measure(&request.messages);
+            let extra = quoting_cost(&request);
+            let limit = used + extra / 2;
+            assert!(extra > 500);
+            assert_eq!(fit_tool_results(&mut messages, &mut request, native, limit, used, extra), used);
+            let final_size = fit_tool_results(&mut messages, &mut request, native, limit, used, 0);
+            assert!(final_size < used && final_size + quoting_cost(&request) <= limit);
+            assert_eq!(messages[0].content, "keep instructions");
+            assert!(messages[1].content.contains("read_result"));
+            assert!(messages[1].content.contains("42"));
+            assert_eq!(messages[2].content, "keep task");
         }
     }
 }

@@ -24,6 +24,10 @@ pub enum CoreError {
     NoSession(String),
     #[error("no transcript event #{0}")]
     NoTranscriptEvent(u64),
+    #[error("record an inspection note of 1..4096 bytes")]
+    InvalidInspectionNote,
+    #[error("{0}")]
+    RecoveryConflict(String),
     #[error("invalid conversation recall: {0}")]
     InvalidConversationRecall(String),
     #[error("no attributed saved image {1} for transcript result #{0}")]

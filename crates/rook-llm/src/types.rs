@@ -351,6 +351,9 @@ pub struct Request {
     /// serialized request. Wire adapters use only facts for their dialect.
     #[serde(skip)]
     pub model_capabilities: crate::ModelCapabilities,
+    /// Host-side window after discovery. Never accepted from replayed model data.
+    #[serde(skip)]
+    pub context_limit: Option<usize>,
     #[serde(skip)]
     pub trace: crate::RequestTrace,
 }
@@ -416,6 +419,7 @@ impl Request {
             effort: None,
             cache_ttl: CacheTtl::default(),
             model_capabilities: Default::default(),
+            context_limit: None,
             trace: Default::default(),
         }
     }

@@ -45,7 +45,7 @@ receipt rather than replaying that prompt. New instructions remain explicit.
 ## Inspect and resolve deliveries
 
 The same commands are available as `rook telegram '<JSON>'`, chat/TUI
-`/telegram <JSON>`, POST `/api/telegram`, and the Telegram panel under Tasks.
+`/telegram <JSON>`, POST `/api/telegram`, and the Telegram panel in Flutter Desktop (Ctrl+Shift+M). The panel filters each page by the open project’s top-level sessions. Status counts cover the entire bot.
 An empty command reports status, including the last adapter error. Input inspection
 retains the text and captured target even when the process stopped before prompt admission. Lists have 16-item pages and continuation keys:
 

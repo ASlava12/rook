@@ -11,15 +11,26 @@ use rook_llm::{Api, Endpoint, LlmError, Provider};
 use crate::config::{Config, ModelSource};
 use crate::secrets::Vault;
 
-/// Explicit per-purpose chains. None inherits legacy global priorities; [] disables fallback.
+/// Explicit per-purpose chains. [] always disables fallback. In strict mode omission does too.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Fallbacks {
+    /// Ignore model priorities for purposes without an explicit chain.
+    pub explicit_only: bool,
     pub main: Option<Vec<String>>,
     pub compaction: Option<Vec<String>>,
     pub errand: Option<Vec<String>>,
 }
 impl Fallbacks {
+    /// Reuse a live turn provider only when its primary and fallback policy match.
+    pub(crate) fn reuse_primary(&self, spec: &str, active: &str, chain: Option<&[String]>) -> bool {
+        (spec.is_empty() || spec == active) && self.main.is_none() && chain.is_none()
+    }
+
+    fn effective<'a>(&self, chain: Option<&'a [String]>) -> Option<&'a [String]> {
+        chain.or_else(|| self.explicit_only.then_some(&[][..]))
+    }
+
     pub(crate) fn errors(&self, config: &Config) -> Vec<String> {
         let mut errors = Vec::new();
         for (purpose, chain) in
@@ -57,10 +68,10 @@ pub fn provider_for(config: &Config, vault: &Vault, name: &str) -> Result<Box<dy
     validate_route(config, name)?;
     let inner =
         built(config, vault, name, rook_llm::Prefer::AsConfigured, config.agent.fallbacks.main.as_deref())?;
-    let Some(source) = config.models.get(name) else {
-        return Ok(inner);
-    };
-    Ok(Box::new(crate::phase_routing::Selected::new(name, &source.implementation_model, inner)))
+    // Retain provider/model spellings too. A display ID cannot reliably be
+    // resolved back to the admitted route when an auxiliary chain is rebuilt.
+    let target = config.models.get(name).map_or("", |s| s.implementation_model.as_str());
+    Ok(Box::new(crate::phase_routing::Selected::new(name, target, inner)))
 }
 
 /// A single request for callers that manage their own generation budget.
@@ -109,10 +120,18 @@ pub fn errand_provider_for(
         rook_llm::Prefer::WhicheverIsFree,
         config.agent.fallbacks.errand.as_deref(),
     )?;
-    Ok(match config.models.get(name.trim()) {
-        Some(_) => Box::new(crate::phase_routing::Selected::new(name.trim(), "", inner)),
-        None => inner,
-    })
+    Ok(Box::new(crate::phase_routing::Selected::new(name.trim(), "", inner)))
+}
+
+/// A named delegation was approved for one destination. Do not send its
+/// inputs to the least busy endpoint or retry on a different route.
+pub(crate) fn pinned_errand(
+    config: &Config,
+    vault: &Vault,
+    name: &str,
+) -> Result<Box<dyn Provider>, LlmError> {
+    let inner = built(config, vault, name, rook_llm::Prefer::AsConfigured, Some(&[]))?;
+    Ok(Box::new(crate::phase_routing::Selected::new(name, "", inner)))
 }
 
 pub(crate) fn compaction_provider_for(
@@ -189,7 +208,7 @@ fn endpoints_with_chain(
         }
     };
 
-    if let Some(chain) = chain {
+    if let Some(chain) = config.agent.fallbacks.effective(chain) {
         if chain.len() > 16 {
             return Err(LlmError::Other("fallback chain exceeds 16 sources".into()));
         }
@@ -357,6 +376,28 @@ pub(crate) fn source_errors(config: &Config) -> Vec<String> {
             .flatten()
         })
         .collect()
+}
+
+/// Stable destination, including inherited endpoint settings. No vault resolution.
+pub(crate) fn worker_destination(config: &Config, alias: &str) -> crate::Result<String> {
+    let source = config
+        .models
+        .get(alias)
+        .ok_or_else(|| crate::CoreError::Other("worker model alias is not configured".into()))?;
+    let (a, api) = checked_address(config, alias, source)?;
+    rook_llm::Dispatch::bounded(alias, source.model.trim(), false)
+        .ok_or_else(|| crate::CoreError::Other("worker model identity is not bounded".into()))?;
+    let fields = (
+        alias,
+        source.model.trim(),
+        api.as_str(),
+        a.url.trim(),
+        a.at,
+        a.proxy,
+        &config.proxy.models,
+        &config.proxy.url,
+    );
+    Ok(rook_store::ObjectId::of(&serde_json::to_vec(&fields)?).to_hex())
 }
 
 fn checked_address<'a>(
@@ -583,7 +624,33 @@ pub(crate) fn selection_scope(config: &Config, vault: &Vault, name: &str) -> Res
         .get(name.trim())
         .map(|source| source.implementation_model.as_str())
         .filter(|target| !target.is_empty());
-    if endpoints.len() == 1 && implementation.is_none() {
+    let policy = &config.agent.fallbacks;
+    let mut auxiliary = Vec::new();
+    for active in std::iter::once(name).chain(implementation) {
+        for (purpose, spec, chain) in [
+            ("compaction", config.agent.compaction_model.trim(), policy.compaction.as_deref()),
+            ("errand", config.agent.errand_model.trim(), policy.errand.as_deref()),
+        ] {
+            if policy.reuse_primary(spec, active, chain) {
+                continue;
+            }
+            let route = if spec.is_empty() { active } else { spec };
+            // Optional unavailable sources cannot receive requests. An available
+            // replacement must require a fresh selection before seeing history.
+            let Ok(routes) = endpoints_with_chain(config, vault, route, chain) else { continue };
+            // Do not conflate an explicit primary-only policy with reuse of a
+            // main provider that can already switch endpoints.
+            if routes.len() == 1 && route == active && endpoints.len() == 1 && implementation.is_none() {
+                continue;
+            }
+            let mut scopes = vec![source_scope(config, vault, route, false)?];
+            for endpoint in routes.iter().skip(1) {
+                scopes.push(source_scope(config, vault, &endpoint.name, false)?);
+            }
+            auxiliary.push((active, purpose, scopes));
+        }
+    }
+    if endpoints.len() == 1 && implementation.is_none() && auxiliary.is_empty() {
         // Preserve the saved hash for existing single-source sessions.
         return Ok(primary);
     }
@@ -596,6 +663,16 @@ pub(crate) fn selection_scope(config: &Config, vault: &Vault, name: &str) -> Res
     if let Some(target) = implementation {
         digest.update(b"implementation");
         digest.update(source_scope(config, vault, target, false)?);
+    }
+    for (active, purpose, scopes) in auxiliary {
+        digest.update(b"rook-auxiliary-route-v1");
+        digest.update((active.len() as u64).to_le_bytes());
+        digest.update(active.as_bytes());
+        digest.update(purpose);
+        digest.update((scopes.len() as u64).to_le_bytes());
+        for scope in scopes {
+            digest.update(scope);
+        }
     }
     Ok(hex::encode(digest.finalize()))
 }

@@ -152,7 +152,7 @@ fn task_server_is_read_only_scoped_and_skips_unchanged_results() {
         .unwrap();
     let session = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let server = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for round in 0..4 {
             for path in ["/api/health".to_owned(), format!("/api/sessions/{session}/tasks")] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = std::io::BufReader::new(&socket);
@@ -161,6 +161,8 @@ fn task_server_is_read_only_scoped_and_skips_unchanged_results() {
                 assert_eq!(request, format!("GET {path} HTTP/1.1\r\n"));
                 let body = if path.ends_with("health") {
                     r#"{"ok":true,"version":"test","api_version":1,"store_root":"","workspace":"","os":"windows","arch":"x86_64","uptime_secs":0}"#
+                } else if round >= 2 {
+                    r#"{"turn":"t","revision":2,"status":"running","steps":[{"index":1,"step":"finished","done":true},{"index":2,"step":"verify","kind":"assumption","done":false}],"evidence":{"goal_event":1,"results":[{"result_id":12,"kind":"file_change","failed":false}],"partial":false,"uncertain_calls":[],"review_required":true}}"#
                 } else {
                     r#"{"turn":"t","revision":2,"status":"running","steps":[{"index":1,"step":"finished","done":true},{"index":2,"step":"verify","done":false}]}"#
                 };
@@ -177,6 +179,7 @@ fn task_server_is_read_only_scoped_and_skips_unchanged_results() {
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_progress","arguments":{"session":"elsewhere"}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_progress","arguments":{"open_only":true}}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_progress","arguments":{"open_only":true,"cursor":"t:2:running:true"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_progress","arguments":{"open_only":true,"cursor":"t:2:running:true"}}}"#,
         ],
     );
     let tools = results[0]["result"]["tools"].as_array().unwrap();
@@ -187,8 +190,32 @@ fn task_server_is_read_only_scoped_and_skips_unchanged_results() {
         assert_eq!(results[i]["result"]["isError"], false, "{results:?}");
         serde_json::from_str(results[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    assert_eq!(read(2)["steps"], serde_json::json!([{"index":2,"step":"verify","done":false}]));
+    assert_eq!(
+        read(2)["steps"],
+        serde_json::json!([{"index":2,"step":"verify","done":false,"kind":"action"}])
+    );
+    assert_eq!(read(2)["next_step"], 2);
     assert_eq!(read(3)["unchanged"], true);
+    assert_eq!(read(3)["review_state"], "unavailable");
+    assert_eq!(read(4)["review_state"], "required");
+    assert_eq!(read(4)["evidence"]["results"][0]["result_id"], 12);
+    assert_ne!(read(4)["cursor"], read(3)["cursor"]);
+    assert_eq!(read(4)["steps"][0]["kind"], "assumption");
+    let coded = talk_with(
+        workspace.path(),
+        home.path(),
+        &["--tasks", session, "--task-code"],
+        &[
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_code","arguments":{"code":"emit(step_kind(next_open())); emit(step(next_open())); emit(review_state()); emit(goal_event());"}}}"#,
+        ],
+    );
+    let body = &coded[0]["result"];
+    assert_eq!(body["isError"], false, "{body:?}");
+    let query: serde_json::Value =
+        serde_json::from_str(body["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(query["lines"], serde_json::json!(["assumption", "verify", "required", "1"]));
+    assert_eq!(query["review_state"], "required");
+    assert_eq!(query["preview"]["marks"], serde_json::json!([]));
     server.join().unwrap();
 }
 

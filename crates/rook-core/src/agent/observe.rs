@@ -107,7 +107,21 @@ impl rook_llm::AttemptObserver for Model {
     }
 
     fn start(&self, dispatch: Option<&rook_llm::Dispatch>) -> rook_llm::Result<Box<dyn rook_llm::Attempt>> {
-        let attempt = self.inner.start(dispatch)?;
+        self.started(self.inner.start(dispatch)?)
+    }
+
+    fn start_generation(
+        &self,
+        dispatch: Option<&rook_llm::Dispatch>,
+        window: usize,
+        output: u32,
+    ) -> rook_llm::Result<Box<dyn rook_llm::Attempt>> {
+        self.started(self.inner.start_generation(dispatch, window, output)?)
+    }
+}
+
+impl Model {
+    fn started(&self, attempt: Box<dyn rook_llm::Attempt>) -> rook_llm::Result<Box<dyn rook_llm::Attempt>> {
         self.retry_status.send_if_modified(|wait| wait.take().is_some());
         if let Some(observer) = &self.observer {
             observer.observe(Event::ModelStarted { session: self.session });

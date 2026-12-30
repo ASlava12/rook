@@ -2,8 +2,17 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalReport {
+    Errors24h,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
+    /// Explicit local execution. Older daemons must reject this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_report: Option<LocalReport>,
     pub goal: String,
     pub workspace: String,
     /// once YYYY-MM-DD HH:MM, every Nm/Nh/Nd, daily HH:MM,
@@ -26,6 +35,9 @@ pub struct Create {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Launch {
+    /// A later goal may reuse this conversation. Legacy launches lack a generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     pub session: String,
     pub at: u64,
     pub status: String,
@@ -44,11 +56,13 @@ pub struct Task {
     pub history: Vec<Launch>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Enable,
     Disable,
     RunNow,
     CancelRun,
+    /// Cancel only the launch displayed when confirmation was requested.
+    CancelSession(String),
 }

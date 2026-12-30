@@ -301,6 +301,7 @@ impl<'a> AgentLoop<'a> {
             Bounds {
                 role: None,
                 isolated: false,
+                handoff: None,
                 steps: Some(self.max_steps),
                 tokens,
                 by: self.by,

@@ -114,14 +114,21 @@ pub(crate) fn dispatch_sample(
     rook: &Rook,
     event: &rook_store::Event,
 ) -> Result<Option<(u64, crate::transcript::ToolMeasurement)>> {
+    stored_dispatch_sample(&rook.store, event)
+}
+
+pub(crate) fn stored_dispatch_sample(
+    store: &Store,
+    event: &rook_store::Event,
+) -> Result<Option<(u64, crate::transcript::ToolMeasurement)>> {
     if event.record.kind != EventKind::Note || event.record.label != TIMING_LABEL {
         return Ok(None);
     }
-    let Some(meta) = rook.store.stat_object(&event.record.body)? else { return Ok(None) };
+    let Some(meta) = store.stat_object(&event.record.body)? else { return Ok(None) };
     if meta.size_raw > MAX_TIMING || meta.size_stored > MAX_TIMING * 2 {
         return Ok(None);
     }
-    let bytes = rook.store.get_range(&event.record.body, 0, MAX_TIMING as usize)?;
+    let bytes = store.get_range(&event.record.body, 0, MAX_TIMING as usize)?;
     let Ok(sample) = serde_json::from_slice::<Timing>(&bytes) else { return Ok(None) };
     let Some(seq) = sample.result_seq else { return Ok(None) };
     if !sample.valid()

@@ -45,6 +45,15 @@ pub trait AttemptObserver: Send + Sync {
     /// The sampled delay is already fixed. This does not admit or bill a request.
     fn waiting_to_retry(&self, _wait: RetryWait) {}
     fn start(&self, dispatch: Option<&Dispatch>) -> Result<Box<dyn Attempt>>;
+    /// Called once per physical attempt, after routing and before entering the leaf.
+    fn start_generation(
+        &self,
+        dispatch: Option<&Dispatch>,
+        _window: usize,
+        _output: u32,
+    ) -> Result<Box<dyn Attempt>> {
+        self.start(dispatch)
+    }
 }
 
 pub trait Attempt: Send {
@@ -75,8 +84,13 @@ struct Guard {
 }
 
 impl Guard {
-    fn new(observer: &dyn AttemptObserver, dispatch: Option<&Dispatch>, request: &Request) -> Result<Self> {
-        let sink = observer.start(dispatch)?;
+    fn new(
+        observer: &dyn AttemptObserver,
+        dispatch: Option<&Dispatch>,
+        request: &Request,
+        window: usize,
+    ) -> Result<Self> {
+        let sink = observer.start_generation(dispatch, window, request.max_output_tokens)?;
         let trace = crate::RequestTrace::new(sink.trace_context());
         // Construct the drop guard first: a content admission error must not
         // leave a silently open physical-attempt record or enter the provider.
@@ -152,7 +166,7 @@ pub(crate) async fn complete<P: Provider + ?Sized>(
     observer: Arc<dyn AttemptObserver>,
 ) -> Result<Completion> {
     let dispatch = provider.dispatch_identity();
-    let mut guard = Guard::new(observer.as_ref(), dispatch.as_ref(), &request)?;
+    let mut guard = Guard::new(observer.as_ref(), dispatch.as_ref(), &request, provider.context_window())?;
     request.trace = guard.trace.clone();
     match provider.complete_with_metadata(request).await {
         Ok(completed) => {
@@ -184,7 +198,7 @@ pub(crate) async fn stream<P: Provider + ?Sized>(
     observer: Arc<dyn AttemptObserver>,
 ) -> Result<ResponseStream> {
     let dispatch = provider.dispatch_identity();
-    let mut guard = Guard::new(observer.as_ref(), dispatch.as_ref(), &request)?;
+    let mut guard = Guard::new(observer.as_ref(), dispatch.as_ref(), &request, provider.context_window())?;
     request.trace = guard.trace.clone();
     match provider.stream(request).await {
         Ok(stream) => Ok(Box::pin(Observed { stream, guard, ended: false })),

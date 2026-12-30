@@ -9,6 +9,7 @@ pub(crate) struct Fold {
     pub last_response: Option<SavedReceipt>,
     usage_events: u64,
     breakdown: Option<Vec<ByPurpose>>,
+    models: Option<Vec<ModelUsage>>,
 }
 
 fn accounting_event(event: &Event) -> bool {
@@ -25,6 +26,9 @@ fn accounting_event(event: &Event) -> bool {
 impl Fold {
     fn response(&mut self, purpose: Purpose, receipt: &Receipt, auxiliary: bool) {
         self.coverage.include(receipt, auxiliary);
+        if let Some(rows) = &mut self.models {
+            ModelUsage::record(rows, receipt);
+        }
         let Some(rows) = self.breakdown.as_mut() else { return };
         let row = match rows.iter_mut().find(|r| r.purpose == purpose) {
             Some(row) => row,
@@ -145,11 +149,21 @@ pub(crate) fn add(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 }
 
 pub(crate) fn saved(store: &Store, session: u128, through: u64) -> Result<Option<CostCoverage>> {
-    Ok(scan(store, session, through, false)?.finish().0)
+    Ok(scan(store, session, through, Detail::None)?.finish().0)
 }
 
-fn scan(store: &Store, session: u128, through: u64, detail: bool) -> Result<Fold> {
-    let mut fold = Fold { breakdown: detail.then(Vec::new), ..Default::default() };
+enum Detail {
+    None,
+    Purpose,
+    Model,
+}
+
+fn scan(store: &Store, session: u128, through: u64, detail: Detail) -> Result<Fold> {
+    let mut fold = Fold {
+        breakdown: matches!(detail, Detail::Purpose).then(Vec::new),
+        models: matches!(detail, Detail::Model).then(Vec::new),
+        ..Default::default()
+    };
     let mut next = 0;
     while next < through {
         let page = store.events_range_bounded(
@@ -157,7 +171,7 @@ fn scan(store: &Store, session: u128, through: u64, detail: bool) -> Result<Fold
             next,
             through,
             256,
-            if detail { 65536 } else { usize::MAX },
+            if matches!(detail, Detail::None) { usize::MAX } else { 65536 },
         )?;
         let Some(last) = page.last() else { break };
         next = last.seq.saturating_add(1);
@@ -206,7 +220,7 @@ impl crate::Rook {
             .store
             .get_session_limited(session, 65536)?
             .ok_or_else(|| CoreError::NoSession(rook_store::format_session_id(session)))?;
-        let mut fold = scan(&self.store, session, meta.next_seq, true)?;
+        let mut fold = scan(&self.store, session, meta.next_seq, Detail::Purpose)?;
         let breakdown = fold.breakdown.take().unwrap_or_default();
         let coverage = fold.finish().0;
         let known_response_usd =
@@ -220,5 +234,104 @@ impl crate::Rook {
             coverage,
             known_response_usd,
         })
+    }
+}
+
+/// Direct responses only. Never assign old, unrouted responses to today's model.
+/// Keep memory and wire size bounded even when every dispatch has a different name.
+#[derive(Default, serde::Serialize)]
+pub struct ModelUsage {
+    pub model: Option<String>,
+    pub other: bool,
+    pub calls: u64,
+    pub reported: u64,
+    pub input: u64,
+    pub output: u64,
+    pub priced: u64,
+    pub known_usd: Option<f64>,
+}
+
+impl ModelUsage {
+    fn record(rows: &mut Vec<Self>, receipt: &Receipt) {
+        let model = receipt
+            .dispatch
+            .as_ref()
+            .map(|d| d.model.as_str())
+            .filter(|m| !m.is_empty() && m.len() <= 256 && !m.chars().any(char::is_control));
+        let index = rows.iter().position(|r| !r.other && r.model.as_deref() == model).unwrap_or_else(|| {
+            let other = model.is_some() && rows.iter().filter(|r| r.model.is_some()).count() >= 24;
+            if other && let Some(i) = rows.iter().position(|r| r.other) {
+                return i;
+            }
+            rows.push(Self {
+                model: model.filter(|_| !other).map(str::to_owned),
+                other,
+                ..Default::default()
+            });
+            rows.len() - 1
+        });
+        let row = &mut rows[index];
+        row.calls += 1;
+        if receipt.usage_reported {
+            row.reported += 1;
+            row.input = row.input.saturating_add(receipt.usage.input_tokens.into());
+            row.output = row.output.saturating_add(receipt.usage.output_tokens.into());
+        }
+        if let Some(cost) = &receipt.cost {
+            row.priced += 1;
+            row.known_usd = add(row.known_usd, Some(cost.estimated_usd));
+        }
+    }
+}
+
+pub struct ModelReport {
+    pub models: Vec<ModelUsage>,
+    pub coverage: CostCoverage,
+    pub branch: bool,
+}
+
+/// Fold one fixed branch prefix. Never open descendant sessions or apply current prices.
+pub fn session_model_usage(store: &Store, session: u128) -> Result<ModelReport> {
+    let meta = store
+        .get_session_limited(session, 65536)?
+        .ok_or_else(|| CoreError::NoSession(rook_store::format_session_id(session)))?;
+    let mut fold = scan(store, session, meta.next_seq, Detail::Model)?;
+    let models = fold.models.take().unwrap_or_default();
+    Ok(ModelReport { models, coverage: fold.finish().0.unwrap_or_default(), branch: meta.parent.is_some() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_limit_preserves_all_counts_separately_from_unknown_and_unreported_usage() {
+        let mut rows = vec![];
+        let mut receipt = Receipt {
+            selected: Some("alias".into()),
+            phase: "main".into(),
+            dispatch: None,
+            reported_model: Some("untrusted-echo".into()),
+            usage: rook_llm::Usage { input_tokens: 10, output_tokens: 5, ..Default::default() },
+            complete: true,
+            usage_reported: true,
+            elapsed_ms: 0,
+            cost: None,
+        };
+        for i in 0..30 {
+            receipt.dispatch = rook_llm::Dispatch::bounded("provider", &format!("m{i}"), true);
+            ModelUsage::record(&mut rows, &receipt);
+        }
+        receipt.dispatch = rook_llm::Dispatch::bounded("provider", "m0", true);
+        receipt.usage_reported = false;
+        ModelUsage::record(&mut rows, &receipt);
+        receipt.dispatch = None;
+        ModelUsage::record(&mut rows, &receipt);
+        assert_eq!(rows.len(), 26);
+        assert_eq!((rows[0].calls, rows[0].reported, rows[0].input), (2, 1, 10));
+        assert!(rows[24].other && rows[24].model.is_none());
+        assert_eq!((rows[24].calls, rows[24].input, rows[24].output), (6, 60, 30));
+        assert!(rows[25].model.is_none() && !rows[25].other && rows[25].known_usd.is_none());
+        assert_eq!(rows.iter().map(|r| r.calls).sum::<u64>(), 32);
+        assert_eq!(rows.iter().map(|r| r.output).sum::<u64>(), 150);
     }
 }

@@ -1,6 +1,7 @@
 //! Authenticated event data, durable delivery receipts and ordinary task admission.
 mod auth;
 mod controller;
+mod operator;
 use crate::remote_agents::devices::Registry;
 pub(crate) use controller::ResultSnapshot;
 mod peer;
@@ -31,6 +32,10 @@ pub(crate) struct SourceRef {
     pub session: String,
     pub object: String,
     pub receipt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_nano_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<crate::remote_agents::worker::Binding>,
 }
 // Set by the authenticated entry point, never by the event payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +88,14 @@ fn read(rook: &Rook) -> Result<(Option<Vec<u8>>, Book)> {
 fn encode(rook: &Rook, book: &Book) -> Result<Vec<u8>> {
     crate::persistence::encode_with_limit(book, rook.config.inbound.state_bytes)
 }
+// Forgetting a peer receipt frees a queue slot, but does not authorize
+// a late retry of a previously executed (or cancelled) remote command.
+// Match the same route + delivery namespace as live receipts, independent
+// of the task body, transport and credential rotation.
+fn retired_key(route: &str, delivery: &str) -> String {
+    format!("inbound/retired/v1/{}", ObjectId::of(format!("{route}\0{delivery}").as_bytes()).to_hex())
+}
+
 fn update(rook: &Rook, old: Option<&[u8]>, book: &Book) -> Result<()> {
     let next = encode(rook, book)?;
     if !rook.store.kv_update_checked(KEY, old, &[(KEY, &next)], None)? {
@@ -95,20 +108,37 @@ fn ack(receipt: &Receipt, duplicate: bool) -> Value {
         "state":receipt.state,"run":receipt.run,"duplicate":duplicate})
 }
 fn view(rook: &Rook, receipt: &Receipt) -> Result<Value> {
+    receipt_view(rook, receipt, None)
+}
+
+// Status, reply and verification must describe a single saved generation.
+// Redact full fields before cutting previews, including secrets crossing the cut.
+fn receipt_view(rook: &Rook, receipt: &Receipt, peer_vault: Option<&crate::Vault>) -> Result<Value> {
     let run = receipt.run.as_ref().map(|identity| managed::read(rook, &identity.id));
     let (work, work_error) = match run {
-        Some(Ok(saved)) if receipt.run.as_ref().is_some_and(|id| saved.run.identity() == *id) => (
-            Some(json!({"id":saved.run.id,"generation":saved.run.generation,"status":saved.run.status,
-            "reason":saved.run.reason,"session":saved.run.session,"iterations":saved.run.iterations,"tokens":saved.run.tokens,
-            "reply":saved.run.reply.chars().take(4096).collect::<String>(),"verification":saved.run.verification.chars().take(4096).collect::<String>()})),
-            None,
-        ),
+        Some(Ok(saved)) if receipt.run.as_ref().is_some_and(|id| saved.run.identity() == *id) => {
+            let mut work = json!({"id":saved.run.id,"generation":saved.run.generation,"status":saved.run.status,
+                "reason":saved.run.reason,"session":saved.run.session,"iterations":saved.run.iterations,"tokens":saved.run.tokens});
+            for (key, text) in [("reply", &saved.run.reply), ("verification", &saved.run.verification)] {
+                if let Some(vault) = peer_vault {
+                    let text = vault.redact(text);
+                    let preview = rook_llm::truncate(&text, 4096);
+                    work[key] = json!(preview);
+                    work[format!("{key}_bytes")] = json!(text.len());
+                    work[format!("{key}_truncated")] = json!(preview.len() < text.len());
+                } else {
+                    work[key] = json!(text.chars().take(4096).collect::<String>());
+                }
+            }
+            (Some(work), None)
+        }
         Some(Ok(_)) => (None, Some("task generation changed".to_owned())),
         Some(Err(e)) => (None, Some(e.to_string())),
         None => (None, None),
     };
     Ok(
         json!({"id":receipt.id,"route":receipt.route,"delivery":receipt.delivery,"body_hash":receipt.body_hash,
+        "budget":receipt.source.budget_nano_usd.map(|cap|crate::team_budget::worker_report(&rook.store,&receipt.id,cap)).transpose()?,
         "body_bytes":receipt.body_bytes,"received_at":receipt.received_at,"session":receipt.source.session,
         "state":receipt.state,"task":receipt.handler.task,"workspace":receipt.handler.workspace,
         "run":receipt.run,"work":work,"work_error":work_error,"error":receipt.error}),
@@ -117,10 +147,16 @@ fn view(rook: &Rook, receipt: &Receipt) -> Result<Value> {
 impl Rook {
     /// Verify exact request bytes before any delivery/session/task effect.
     pub fn receive_event(&self, request: Delivery<'_>, vault: &crate::Vault) -> Result<Value> {
-        self.receive_from(request, vault, Ingress::Webhook)
+        self.receive_from(request, vault, Ingress::Webhook, None)
     }
 
-    fn receive_from(&self, request: Delivery<'_>, vault: &crate::Vault, ingress: Ingress) -> Result<Value> {
+    fn receive_from(
+        &self,
+        request: Delivery<'_>,
+        vault: &crate::Vault,
+        ingress: Ingress,
+        budget_nano_usd: Option<u64>,
+    ) -> Result<Value> {
         let Delivery { route, id: delivery, timestamp, signature, body } = request;
         let settings = &self.config.inbound;
         if !settings.enabled || !settings.errors().is_empty() {
@@ -159,6 +195,15 @@ impl Rook {
             }
             return Ok(ack(saved, true));
         }
+        // CHANGES serializes admission with forgetting, including the read
+        // of the separate retirement index. Never evict on a queue limit.
+        if matches!(ingress, Ingress::Peer | Ingress::AgentApi)
+            && self.store.kv_get_limited(&retired_key(route, delivery), 1)?.is_some()
+        {
+            return Err(bad(
+                "remote delivery was retired; inspect the original task before submitting new work",
+            ));
+        }
         if book.receipts.len() >= settings.max_receipts
             || book.receipts.iter().filter(|r| r.state == "pending").count() >= settings.max_pending
         {
@@ -185,7 +230,17 @@ impl Rook {
             body_hash: hash,
             body_bytes: body.len(),
             received_at: managed::now(),
-            source: SourceRef { session: id.clone(), object: ObjectId::of(&source).to_hex(), receipt: id },
+            source: SourceRef {
+                budget_nano_usd,
+                worker: if matches!(ingress, Ingress::Peer | Ingress::AgentApi) {
+                    crate::remote_agents::worker::Binding::resolve(&self.config, route)?
+                } else {
+                    None
+                },
+                session: id.clone(),
+                object: ObjectId::of(&source).to_hex(),
+                receipt: id,
+            },
             handler,
             state: "pending".into(),
             run: None,
@@ -222,6 +277,39 @@ impl Rook {
         let (old, mut book) = read(self)?;
         let forgetting = matches!(request, Request::Forget { .. });
         let result: Result<Value> = match request {
+            Request::ControllerJobs { device, after } => {
+                let owner = operator::registration(&device)?;
+                if after.as_ref().is_some_and(|id| rook_store::parse_session_id(id).is_none()) {
+                    return Err(bad("invalid event cursor"));
+                }
+                let mut receipts = book
+                    .receipts
+                    .iter()
+                    .filter(|r| operator::owns(r, owner) && after.as_ref().is_none_or(|a| &r.id > a))
+                    .collect::<Vec<_>>();
+                receipts.sort_by(|a, b| a.id.cmp(&b.id));
+                let next = (receipts.len() > 16).then(|| receipts[15].id.clone());
+                let jobs =
+                    receipts.into_iter().take(16).map(|r| operator::summary(self, r)).collect::<Vec<_>>();
+                Ok(json!({"device":device,"jobs":jobs,"after":next}))
+            }
+            Request::CancelControllerJob { device, id, generation } => {
+                let owner = operator::registration(&device)?;
+                let saved = book
+                    .receipts
+                    .iter()
+                    .find(|r| r.id == id && operator::owns(r, owner))
+                    .ok_or_else(|| bad("unknown controller receipt"))?;
+                match (&saved.run, generation) {
+                    (None, None) if saved.state == "pending" || saved.state == "cancelled" => {
+                        self.event_request_locked(Request::Cancel { id })
+                    }
+                    (Some(run), Some(expected)) if run.generation == expected => {
+                        operator::cancel(self, saved, run)
+                    }
+                    _ => Err(bad("controller task changed; refresh the device jobs before cancelling")),
+                }
+            }
             Request::List { after } => {
                 if after.as_ref().is_some_and(|id| rook_store::parse_session_id(id).is_none()) {
                     return Err(bad("invalid event cursor"));
@@ -303,11 +391,27 @@ impl Rook {
                 let parent = rook_store::parse_session_id(&receipt.source.session)
                     .ok_or_else(|| bad("invalid event source parent"))?;
                 if forgetting {
-                    book.receipts.remove(index);
+                    let retired = book.receipts.remove(index);
+                    if matches!(retired.ingress, Some(Ingress::Peer | Ingress::AgentApi) | None) {
+                        // Older receipts omitted ingress, so protect them against
+                        // peer retries too. Webhooks never consult this index.
+                        let key = retired_key(&retired.route, &retired.delivery);
+                        let next = encode(self, &book)?;
+                        if !self.store.kv_update_checked(
+                            KEY,
+                            old.as_deref(),
+                            &[(KEY, &next), (&key, b"1")],
+                            None,
+                        )? {
+                            return Err(bad("inbound state changed concurrently; inspect and retry"));
+                        }
+                    } else {
+                        update(self, old.as_deref(), &book)?;
+                    }
                 } else {
                     book.receipts[index].state = "cancelled".into();
+                    update(self, old.as_deref(), &book)?;
                 }
-                update(self, old.as_deref(), &book)?;
                 self.store.update_session(parent, |m| m.tags.retain(|t| t != "rook:work"))?;
                 Ok(json!({"id":id,"state":if forgetting{"forgotten"}else{"cancelled"}}))
             }
@@ -354,6 +458,31 @@ impl Rook {
         Ok(current)
     }
 
+    fn check_worker(&self, receipt: &Receipt) -> Result<()> {
+        if matches!(receipt.ingress, Some(Ingress::Peer | Ingress::AgentApi))
+            && receipt.source.worker
+                != crate::remote_agents::worker::Binding::resolve(&self.config, &receipt.route)?
+        {
+            return Err(bad(
+                "worker model binding changed; restore the original route and model before execution",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_worker_stage(&self, source: &SourceRef) -> Result<()> {
+        let (_, book) = read(self)?;
+        let receipt = book
+            .receipts
+            .iter()
+            .find(|r| {
+                r.id == source.receipt && r.source.worker == source.worker && r.source.object == source.object
+            })
+            .ok_or_else(|| bad("pinned worker receipt is unavailable"))?;
+        self.receipt_route(receipt)?;
+        self.check_worker(receipt)
+    }
+
     /// Check the route before the daemon opens a workspace engine.
     pub fn event_workspace(&self, id: &str) -> Result<String> {
         let (_, book) = read(self)?;
@@ -380,6 +509,7 @@ impl Rook {
             .transpose()
             .map_err(|e| bad(e.to_string()))?;
         let current = self.receipt_route(&receipt)?;
+        self.check_worker(&receipt)?;
         let workspace = self.workspace.canonicalize().map_err(|_| bad("task workspace unavailable"))?;
         if workspace != std::path::Path::new(&receipt.handler.workspace) {
             return Err(bad("event workspace does not match the configured task engine"));
@@ -440,6 +570,8 @@ impl Rook {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    ControllerJobs { device: String, after: Option<String> },
+    CancelControllerJob { device: String, id: String, generation: Option<String> },
     List { after: Option<String> },
     Inspect { id: String },
     Read { id: String, offset: u64 },
@@ -515,6 +647,8 @@ pub(crate) fn read_session_source(rook: &Rook, session: u128, offset: u64) -> Re
         session: rook_store::format_session_id(session),
         object: event.record.body.to_hex(),
         receipt: String::new(),
+        budget_nano_usd: None,
+        worker: None,
     };
     let bytes = source_bytes(rook, &source)?;
     let offset = usize::try_from(offset).map_err(|_| bad("invalid source offset"))?;

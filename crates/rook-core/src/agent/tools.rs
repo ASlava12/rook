@@ -88,6 +88,16 @@ const DOC_PASSAGE_BYTES: usize = 1_200;
 /// is a few thousand words, and the ones that are not are mostly navigation.
 const DOC_PAGE_BYTES: usize = 8_000;
 
+#[derive(Default)]
+enum NoWrite {
+    #[default]
+    Unconfirmed,
+    Refused,
+    EditMismatch {
+        checkpoint: Option<u64>,
+    },
+}
+
 pub(super) struct Recorded {
     pub(super) text: String,
     pub(super) failed: bool,
@@ -96,6 +106,21 @@ pub(super) struct Recorded {
 }
 
 impl<'a> AgentLoop<'a> {
+    fn refused_file_change(&self, name: &str, call: Option<u64>, result: u64, counted: bool) -> Result<()> {
+        if super::CHANGES_FILES.contains(&name) {
+            let ids = serde_json::to_string(&(call, result))?;
+            self.rook.log(self.session, EventKind::Note, crate::completion::DENIAL_NOTE, &ids)?;
+            // Record the refusal at dispatch, even if the child is cancelled
+            // before collection. No path, child ID or tool data crosses sessions.
+            for &ancestor in &self.refusal_ancestors {
+                self.rook.log(ancestor, EventKind::Note, crate::completion::CHILD_DENIAL_NOTE, "1")?;
+            }
+            let mut denied = self.denied_writes.lock().unwrap_or_else(|e| e.into_inner());
+            *denied.get_or_insert(0) += usize::from(counted);
+        }
+        Ok(())
+    }
+
     pub(super) async fn dispatch_recorded<'f>(
         &self,
         call: &rook_llm::ToolCall,
@@ -130,17 +155,23 @@ impl<'a> AgentLoop<'a> {
                 call.name
             );
             let seq = self.rook.log(self.session, EventKind::ToolResult, &call.name, &text)?;
+            self.refused_file_change(&call.name, None, seq, false)?;
             return Ok(Recorded { text, failed: true, seq: Some(seq), job: None });
         }
         if !self.equipment.allows(&call.name) || !self.equipment.allows(effective) {
-            let text = format!("{} is unavailable under the selected recipe equipment", call.name);
-            self.rook.log(
+            let text = if self.policy.is_fixed_read_only() {
+                format!("refused: {} is unavailable in phone read-only mode", call.name)
+            } else {
+                format!("{} is unavailable under the selected recipe equipment", call.name)
+            };
+            let call_seq = self.rook.log(
                 self.session,
                 EventKind::ToolCall,
                 &call.name,
                 &self.vault.redact(&call.arguments.to_string()),
             )?;
             let seq = self.rook.log(self.session, EventKind::ToolResult, &call.name, &text)?;
+            self.refused_file_change(&call.name, Some(call_seq), seq, false)?;
             return Ok(Recorded { text, failed: true, seq: Some(seq), job: None });
         }
         let checkpoint = [crate::work::managed::deferred::TOOL, crate::work::managed::blocked::TOOL]
@@ -163,15 +194,44 @@ impl<'a> AgentLoop<'a> {
         if (effects || call.name == DELEGATE)
             && let Some(reason) = self.rook.recovery_block(self.session)?
         {
-            self.rook.log(
+            let call_seq = self.rook.log(
                 self.session,
                 EventKind::ToolCall,
                 &call.name,
                 &self.vault.redact(&call.arguments.to_string()),
             )?;
-            self.rook.log(self.session, EventKind::ToolResult, &call.name, &reason)?;
+            let seq = self.rook.log(self.session, EventKind::ToolResult, &call.name, &reason)?;
+            self.refused_file_change(&call.name, Some(call_seq), seq, false)?;
             return Ok(Recorded { text: reason, failed: true, seq: None, job: None });
         }
+        // A provider can regenerate a new call ID for the same action after
+        // an outage. Match the actual request, independently of cycle detection.
+        let effect_key = if effects
+            && !checkpoint
+            && self.managed_iteration
+            && self.depth == 0
+            && !self.checking
+        {
+            let mut args = call.arguments.clone();
+            args.sort_all_objects();
+            let key = rook_store::ObjectId::of(&serde_json::to_vec(&(&call.name, args))?).to_hex();
+            if let Some(previous) = self.recovered_effects.get(&key) {
+                let note = format!(
+                    "Recovery: this operation already succeeded before the interruption (result #{previous}). It was not repeated. Inspect the saved result and current state before continuing."
+                );
+                self.rook.log(
+                    self.session,
+                    EventKind::ToolCall,
+                    &call.name,
+                    &self.vault.redact(&call.arguments.to_string()),
+                )?;
+                let seq = self.rook.log(self.session, EventKind::ToolResult, &call.name, &note)?;
+                return Ok(Recorded { text: note, failed: true, seq: Some(seq), job: None });
+            }
+            Some(key)
+        } else {
+            None
+        };
         let journal = self
             .execution
             .as_ref()
@@ -184,7 +244,7 @@ impl<'a> AgentLoop<'a> {
         } else {
             None
         };
-        journal.begin(
+        let call_seq = journal.begin(
             &call.name,
             &self.vault.redact(&call.arguments.to_string()),
             effects,
@@ -199,7 +259,8 @@ impl<'a> AgentLoop<'a> {
         *self.tool_cycle_outcome.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // A dispatch can poll another agent. Keep each suspended dispatch off
         // the caller's stack, including the Windows CLI's 1 MiB main stack.
-        let result = Box::pin(self.dispatch(call, outcome, on_progress, crew, nursery)).await;
+        let mut no_write = NoWrite::default();
+        let result = Box::pin(self.dispatch(call, outcome, on_progress, crew, nursery, &mut no_write)).await;
         if self.tool_execution_uncertain.load(std::sync::atomic::Ordering::Acquire) {
             journal.retain_unknown()?;
         }
@@ -217,7 +278,17 @@ impl<'a> AgentLoop<'a> {
             job.as_deref(),
             phase.map(|(selected, target)| (self.rook, selected.as_str(), target.as_str())),
             companion.as_ref().map(|(key, bytes)| (key.as_str(), bytes.as_slice())),
+            effect_key.as_deref().filter(|_| !result.1),
         )?;
+        match no_write {
+            NoWrite::Refused => self.refused_file_change(&call.name, Some(call_seq), seq, true)?,
+            NoWrite::EditMismatch { checkpoint } => {
+                let ids = serde_json::to_string(&(call_seq, seq, checkpoint))?;
+                self.rook.log(self.session, EventKind::Note, crate::completion::UNAPPLIED_NOTE, &ids)?;
+                self.unapplied_edits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            NoWrite::Unconfirmed => {}
+        }
         Ok(Recorded { text: result.0, failed: result.1, seq: Some(seq), job })
     }
 
@@ -230,6 +301,7 @@ impl<'a> AgentLoop<'a> {
         on_progress: &mut impl FnMut(Progress<'_>),
         crew: &'f Crew<'a>,
         nursery: &mut Nursery<'f>,
+        no_write: &mut NoWrite,
     ) -> (String, bool)
     where
         'a: 'f,
@@ -520,7 +592,7 @@ impl<'a> AgentLoop<'a> {
                     else {
                         return ("marks require index (1-based) and done (boolean)".into(), true);
                     };
-                    let result = journal.change_checklist(revision, |current| {
+                    let result = journal.change_checklist(revision, None, |current| {
                         crate::execution::apply_marks(current.unwrap_or_default(), &marks)
                     });
                     let (rev, plan) = match result {
@@ -553,8 +625,19 @@ impl<'a> AgentLoop<'a> {
                 return ("use at most 32 checklist steps".into(), true);
             }
             let mut list = Vec::new();
+            let mut kinds = Vec::new();
             let mut left = 0;
             for step in steps {
+                if self.turn_checklist {
+                    let kind = step
+                        .get("kind")
+                        .map(|v| serde_json::from_value::<crate::execution::StepKind>(v.clone()))
+                        .transpose();
+                    let Ok(kind) = kind else {
+                        return ("kind must be action, requirement or assumption".into(), true);
+                    };
+                    kinds.push(kind);
+                }
                 let Some(text) = step["step"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     return ("each plan step needs text".into(), true);
                 };
@@ -571,7 +654,7 @@ impl<'a> AgentLoop<'a> {
             }
             let plan = self.vault.redact(&list.join("\n"));
             let said = if let Some(journal) = active {
-                let saved = journal.change_checklist(revision, |current| {
+                let saved = journal.change_checklist(revision, Some(&kinds), |current| {
                     if let Some(old) = current {
                         let mut new = plan.lines();
                         for line in old.lines() {
@@ -770,6 +853,7 @@ impl<'a> AgentLoop<'a> {
         }
 
         if let Some(refusal) = self.gate(call).await {
+            *no_write = NoWrite::Refused;
             self.rook.log(self.session, EventKind::ToolResult, &call.name, &refusal).ok();
             return (refusal, true);
         }
@@ -830,6 +914,13 @@ impl<'a> AgentLoop<'a> {
         };
         let ctx = rook_tools::ToolContext {
             call_seq,
+            max_output_bytes: if call.name == rook_tools::project_graph::NAME
+                && call.arguments.get("budget_tokens").is_none_or(serde_json::Value::is_null)
+            {
+                self.tool_ctx.max_output_bytes.min(self.budget.graph_page_bytes())
+            } else {
+                self.tool_ctx.max_output_bytes
+            },
             elicitor: self.mcp_elicitor(call),
             session: Some(self.session),
             read_only: self.checking || self.review_only || self.scope != super::scope::Scope::Normal,
@@ -886,6 +977,15 @@ impl<'a> AgentLoop<'a> {
             Err(e) => rook_tools::ToolOutcome::error(format!("tool error: {e}")),
         };
         let mut outcome = outcome;
+        // The built-in edit tool emits failed_edit only during validation of the
+        // whole batch. Never infer this from prose or a generic I/O error.
+        if call.name == "edit_file"
+            && outcome.is_error
+            && outcome.meta.get("failed_edit").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0)
+            && !outcome.meta.contains_key("execution_uncertain")
+        {
+            *no_write = NoWrite::EditMismatch { checkpoint };
+        }
         let hashes = outcome.meta.remove("_written_sha256");
         if !outcome.is_error
             && let Some(review) = review
@@ -1147,7 +1247,7 @@ impl<'a> AgentLoop<'a> {
                     string("query").ok_or_else(|| CoreError::Other("recall needs a query string".into()))?;
                 let facts = self
                     .rook
-                    .recall_for_agent(query, self.rook.config.memory.context_budget_tokens * 2)
+                    .recall_for_agent(query, self.rook.config.memory.context_budget_tokens.saturating_mul(2))
                     .map_err(|error| CoreError::Other(format!("could not recall: {error}")))?;
                 if facts.is_empty() {
                     return Ok("nothing remembered about that".into());

@@ -48,10 +48,11 @@ fn key(wait: Duration) -> Result<Option<KeyCode>> {
     Ok(None)
 }
 
-fn approve(route: &str, fingerprint: &str, deadline: Instant) -> Result<()> {
+fn approve(route: &str, fingerprint: &str, deadline: Instant, tasks: bool) -> Result<()> {
     execute!(io::stderr(), Clear(ClearType::All), MoveTo(0, 0))?;
+    let access = if tasks { "enabled" } else { "disabled" };
     eprint!(
-        "Grant access to route {route}?\r\nPhone SHA-256  {fingerprint}\r\nCompare the entire fingerprint with your device.\r\nEnter its last 8 hex digits and press Enter, or Esc to cancel.\r\n"
+        "Grant access to route {route} with tasks {access}?\r\nPhone SHA-256  {fingerprint}\r\nCompare the entire fingerprint with your device.\r\nEnter its last 8 hex digits and press Enter, or Esc to cancel.\r\n"
     );
     let mut input = String::new();
     loop {
@@ -83,7 +84,14 @@ fn certificate(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn run(registry: &Registry, route: &str, bind: SocketAddr, path: &Path, json: bool) -> Result<()> {
+pub(super) fn run(
+    registry: &Registry,
+    route: &str,
+    bind: SocketAddr,
+    path: &Path,
+    json: bool,
+    tasks: bool,
+) -> Result<()> {
     let ip = bind.ip().to_canonical();
     ensure!(!ip.is_unspecified() && !ip.is_multicast(), "Select a specific local interface IP");
     ensure!(
@@ -120,11 +128,14 @@ pub(super) fn run(registry: &Registry, route: &str, bind: SocketAddr, path: &Pat
             ensure!(Instant::now() < deadline, "Pairing expired");
             key(Duration::ZERO)?;
         }
-        approve(route, &hex::encode(Sha256::digest(&der)), deadline)?;
+        approve(route, &hex::encode(Sha256::digest(&der)), deadline, tasks)?;
         drop(screen);
-        let (device, receipt) = pending.confirm().context("Cannot confirm controller")?;
-        receipt.send().await.with_context(|| format!("Registration persisted but receipt delivery failed. Revoke with rook devices revoke {}",device.id))?;
+        let (device, receipt) = pending.confirm_with_tasks(tasks).context("Cannot confirm controller")?;
+        let confirmed = receipt.send_confirmed().await.with_context(|| format!("Registration persisted but receipt delivery failed. Revoke with rook devices revoke {}",device.id))?;
         println!("Registered controller {} on {route}.", device.id);
+        if !confirmed {
+            println!("Legacy phone protocol. Check that the computer appears on the phone before relying on this registration.");
+        }
         Ok(())
     })
 }

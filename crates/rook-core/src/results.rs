@@ -79,11 +79,11 @@ impl ReadWindow {
             .seen
             .iter()
             .rev()
-            .find(|(p, _, _)| *p == path_hash)
-            .filter(|(_, hash, _)| *hash == body_hash)
+            // Distinct pages of one file can alternate. Only reuse exact
+            // bytes that are still present in the current request.
+            .find(|(p, hash, _)| *p == path_hash && *hash == body_hash)
             .map(|&(_, _, id)| id)
             .filter(|&id| {
-                // Pruning or compaction may have removed the earlier evidence.
                 let full = envelope("read_file", id, body);
                 messages.iter().rev().any(|m| m.role == Role::Tool && m.content == full)
             });
@@ -126,6 +126,23 @@ mod read_window_tests {
         assert!(w.observe(&[], "a", &big(), 1).0.is_none());
         // Same body, but the prior envelope is no longer in the request: never stub.
         assert!(w.observe(&[], "a", &big(), 2).0.is_none());
+    }
+
+    #[test]
+    fn alternating_pages_only_reference_a_matching_visible_result() {
+        let mut w = ReadWindow::default();
+        let first = big();
+        let second = "y".repeat(600);
+        let visible = [
+            Message::tool_result("a", envelope("read_file", 1, &first)),
+            Message::tool_result("b", envelope("read_file", 2, &second)),
+        ];
+        w.observe(&[], "a", &first, 1);
+        w.observe(&visible[..1], "a", &second, 2);
+        let compact = w.observe(&visible, "a", &first, 3).0.unwrap();
+        assert!(compact.contains("result 1.") && !compact.contains("result 2."));
+        assert!(w.observe(&visible[1..], "a", &first, 4).0.is_none());
+        assert!(w.observe(&visible, "a", &format!("{second}x"), 5).0.is_none());
     }
 
     #[test]

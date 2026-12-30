@@ -283,38 +283,40 @@ async fn dropping_compaction_cancels_its_stream_and_never_commits_a_late_note() 
     assert!(rook.transcript(session, 0, 128, 1024).unwrap().iter().any(|entry| entry.kind == "user"));
 }
 
+async fn read_model_request(socket: &mut tokio::net::TcpStream) -> serde_json::Value {
+    use tokio::io::AsyncReadExt;
+    let mut raw = Vec::new();
+    let mut scratch = [0; 8192];
+    loop {
+        let n = socket.read(&mut scratch).await.unwrap();
+        assert!(n > 0 && raw.len() + n < 512 * 1024);
+        raw.extend_from_slice(&scratch[..n]);
+        let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|n| n.trim().parse().ok())
+            })
+            .unwrap();
+        if raw.len() < split + 4 + length {
+            continue;
+        }
+        let request: serde_json::Value = serde_json::from_slice(&raw[split + 4..split + 4 + length]).unwrap();
+        return request;
+    }
+}
+
 async fn answer_server() -> (String, tokio::sync::oneshot::Receiver<serde_json::Value>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut raw = Vec::new();
-        let mut scratch = [0; 8192];
-        let streaming = loop {
-            let n = socket.read(&mut scratch).await.unwrap();
-            assert!(n > 0 && raw.len() + n < 512 * 1024);
-            raw.extend_from_slice(&scratch[..n]);
-            let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
-            let head = String::from_utf8_lossy(&raw[..split]);
-            let length: usize = head
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|n| n.trim().parse().ok())
-                })
-                .unwrap();
-            if raw.len() < split + 4 + length {
-                continue;
-            }
-            let request: serde_json::Value =
-                serde_json::from_slice(&raw[split + 4..split + 4 + length]).unwrap();
-            let streaming = request["stream"] == true;
-            tx.send(request).unwrap();
-            break streaming;
-        };
+        let request = read_model_request(&mut socket).await;
+        let streaming = request["stream"] == true;
+        tx.send(request).unwrap();
         let (mime, body) = if streaming {
             (
                 "text/event-stream",
@@ -412,7 +414,7 @@ async fn purpose_fallbacks_use_distinct_real_routes_and_alias_effort_matches_the
 
 #[tokio::test]
 async fn an_inherited_errand_primary_still_uses_its_own_explicit_backup_chain() {
-    struct Parent(std::sync::atomic::AtomicUsize);
+    struct Parent(std::sync::atomic::AtomicUsize, bool);
     #[async_trait::async_trait]
     impl rook_llm::Provider for Parent {
         fn id(&self) -> &str {
@@ -438,7 +440,11 @@ async fn an_inherited_errand_primary_still_uses_its_own_explicit_backup_chain() 
                 message.tool_calls.push(rook_llm::ToolCall {
                     id: "errand".into(),
                     name: "delegate".into(),
-                    arguments: serde_json::json!({"task":"inspect without side effects"}),
+                    arguments: if self.1 {
+                        serde_json::json!({"task":"inspect without side effects","model":"B"})
+                    } else {
+                        serde_json::json!({"task":"inspect without side effects"})
+                    },
                 });
             }
             Ok(rook_llm::Response {
@@ -453,8 +459,8 @@ async fn an_inherited_errand_primary_still_uses_its_own_explicit_backup_chain() 
             })
         }
     }
-    for explicit in [false, true] {
-        let (url, request) = answer_server().await;
+    for (explicit, named) in [(false, false), (true, false), (true, true), (false, true)] {
+        let (url, mut request) = answer_server().await;
         let mut config = config();
         config.agent.fallbacks.main = Some(vec![]);
         config.agent.fallbacks.errand = explicit.then(|| vec!["errand-only".into()]);
@@ -472,15 +478,20 @@ async fn an_inherited_errand_primary_still_uses_its_own_explicit_backup_chain() 
         let root = tempfile::tempdir().unwrap();
         let rook = open(root.path(), config);
         let session = rook.start_session("inherited errand primary").unwrap();
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            AgentLoop::new(&rook, Arc::new(Parent(Default::default())), session).run("delegate once"),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let mut agent = AgentLoop::new(&rook, Arc::new(Parent(Default::default(), named)), session);
+        if named {
+            agent.allow_everything_not_denied();
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), agent.run("delegate once"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(outcome.delegated.len(), 1);
-        assert_eq!(request.await.unwrap()["model"], "errand-only-model");
+        if named {
+            assert!(matches!(request.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        } else {
+            assert_eq!(request.await.unwrap()["model"], "errand-only-model");
+        }
     }
 }
 
@@ -492,7 +503,9 @@ fn optional_reasoning_and_fallback_collections_are_reachable_through_typed_confi
     Config::set_in(&path, "models.desk.reasoning.control", "openai-effort").unwrap();
     Config::set_in(&path, "models.desk.reasoning.effort_levels", r#"["low","high"]"#).unwrap();
     Config::set_in(&path, "agent.fallbacks.main", "[]").unwrap();
+    Config::set_in(&path, "agent.fallbacks.explicit_only", "true").unwrap();
     let read = || toml::from_str::<Config>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(read().agent.fallbacks.explicit_only);
     assert_eq!(read().agent.fallbacks.main, Some(vec![]));
     assert_eq!(
         read().models["desk"].reasoning.as_ref().unwrap().effort_levels,
@@ -900,4 +913,214 @@ fn retrying_a_first_socket_prompt_never_replaces_the_session_choice() {
     assert_eq!(now.selected.as_deref(), Some("A"));
     assert_eq!(now.selected_effort, Some(Effort::Low));
     assert_eq!(rook.store.list_sessions().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn explicit_only_never_inherits_a_priority_and_only_the_named_purpose_can_fall_back() {
+    use rook_core::models::{endpoints_for, errand_provider_for, provider_for};
+    use rook_llm::{Message, Request};
+    let (url, mut backup) = answer_server().await;
+    let mut c = config();
+    c.models.get_mut("B").unwrap().url = url;
+    c.models.get_mut("B").unwrap().priority = Some(1);
+    let vault = rook_core::Vault::empty();
+    assert_eq!(endpoints_for(&c, &vault, "A").unwrap().len(), 2);
+    c.agent.fallbacks.explicit_only = true;
+    assert_eq!(endpoints_for(&c, &vault, "A").unwrap().len(), 1);
+    let request = || Request::new(vec![Message::user("sensitive test request")]);
+    let limit = std::time::Duration::from_secs(20);
+    let main = provider_for(&c, &vault, "A").unwrap();
+    assert!(tokio::time::timeout(limit, main.complete(request())).await.unwrap().is_err());
+    c.agent.fallbacks.main = Some(vec!["B".into()]);
+    let errand = errand_provider_for(&c, &vault, "A").unwrap();
+    assert!(tokio::time::timeout(limit, errand.complete(request())).await.unwrap().is_err());
+    let root = tempfile::tempdir().unwrap();
+    let rook = open(root.path(), c.clone());
+    let session = rook.start_session("strict summary").unwrap();
+    seed(&rook, session);
+    let parent = provider_for(&c, &vault, "A").unwrap();
+    tokio::time::timeout(limit, AgentLoop::new(&rook, Arc::from(parent), session).compact_now())
+        .await
+        .unwrap();
+    assert!(matches!(backup.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    let allowed = provider_for(&c, &vault, "A").unwrap();
+    tokio::time::timeout(limit, allowed.complete(request())).await.unwrap().unwrap();
+    assert_eq!(backup.await.unwrap()["model"], "B");
+}
+
+#[test]
+fn saved_selection_requires_reapproval_after_auxiliary_route_changes() {
+    for purpose in ["compaction", "errand", "compaction_backup", "errand_backup"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut c = config();
+        c.agent.fallbacks.explicit_only = true;
+        match purpose {
+            "compaction" => c.agent.compaction_model = "B".into(),
+            "errand" => c.agent.errand_model = "B".into(),
+            "compaction_backup" => c.agent.fallbacks.compaction = Some(vec!["B".into()]),
+            _ => c.agent.fallbacks.errand = Some(vec!["B".into()]),
+        }
+        let mut rook = open(root.path(), c);
+        let id = rook.start_session("auxiliary policy").unwrap();
+        rook.select_model(
+            id,
+            &Pick { id: "initial".into(), expected_revision: 0, model: "A".into(), effort: None },
+        )
+        .unwrap();
+        rook.provider_for_turn(id, None).unwrap();
+        rook.config.models.get_mut("B").unwrap().url = "http://127.0.0.1:18033/v1".into();
+        let error = rook.provider_for_turn(id, None).err().expect(purpose);
+        assert!(error.to_string().contains("select the model again"), "{purpose}: {error}");
+        rook.select_model(
+            id,
+            &Pick { id: "reviewed".into(), expected_revision: 1, model: "A".into(), effort: None },
+        )
+        .unwrap();
+        rook.provider_for_turn(id, None).unwrap();
+    }
+}
+
+#[test]
+fn disabling_priority_keeps_unrelated_models_out_of_the_saved_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.agent.fallbacks.explicit_only = true;
+    c.models.get_mut("B").unwrap().priority = Some(1);
+    let mut rook = open(root.path(), c);
+    let id = rook.start_session("strict").unwrap();
+    rook.select_model(
+        id,
+        &Pick { id: "strict".into(), expected_revision: 0, model: "A".into(), effort: None },
+    )
+    .unwrap();
+    rook.config.models.get_mut("B").unwrap().url = "http://127.0.0.1:18034/v1".into();
+    rook.provider_for_turn(id, None).unwrap();
+    rook.config.agent.fallbacks.explicit_only = false;
+    assert!(rook.provider_for_turn(id, None).is_err());
+}
+
+#[test]
+fn removing_a_summary_restriction_requires_an_explicit_new_pick() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = config();
+    c.models.get_mut("B").unwrap().priority = Some(1);
+    c.agent.fallbacks.compaction = Some(vec![]);
+    let mut rook = open(root.path(), c);
+    let id = rook.start_session("summary restriction").unwrap();
+    rook.select_model(
+        id,
+        &Pick { id: "initial".into(), expected_revision: 0, model: "A".into(), effort: None },
+    )
+    .unwrap();
+    rook.provider_for_turn(id, None).unwrap();
+    rook.config.agent.fallbacks.compaction = None;
+    assert!(rook.provider_for_turn(id, None).is_err());
+}
+
+#[tokio::test]
+async fn explicit_backup_resumes_after_a_committed_write_without_replaying_it() {
+    use serde_json::json;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, timeout};
+    let root = tempfile::tempdir().unwrap();
+    let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = config();
+    c.agent.fallbacks.explicit_only = true;
+    for (name, server) in [("A", &primary), ("B", &backup)] {
+        let route = c.models.get_mut(name).unwrap();
+        route.url = format!("http://{}/v1", server.local_addr().unwrap());
+        route.context_window = Some(32768);
+    }
+    c.models.get_mut("B").unwrap().priority = Some(1);
+    let serve = |listener: TcpListener, replies: Vec<serde_json::Value>| {
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for message in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_model_request(&mut socket).await;
+                let stream = request["stream"] == true;
+                let reason = if message.get("tool_calls").is_some() { "tool_calls" } else { "stop" };
+                let choice = if stream {
+                    json!({"index":0,"delta":message,"finish_reason":reason})
+                } else {
+                    json!({"index":0,"message":message,"finish_reason":reason})
+                };
+                let response = json!({"id":"resume","model":request["model"],"choices":[choice],
+                "usage":{"prompt_tokens":20,"completion_tokens":10}});
+                let (mime, body) = if stream {
+                    ("text/event-stream", format!("data: {response}\n\ndata: [DONE]\n\n"))
+                } else {
+                    ("application/json", response.to_string())
+                };
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(wire.as_bytes()).await.unwrap();
+                requests.push(request);
+            }
+            requests
+        })
+    };
+    let primary = serve(
+        primary,
+        vec![json!({"role":"assistant","tool_calls":[{"index":0,"id":"save","type":"function",
+        "function":{"name":"write_file","arguments":json!({"path":"saved.txt","content":"violet"}).to_string()}}]})],
+    );
+    let limit = Duration::from_secs(60);
+    let task = "Write violet once to saved.txt and confirm task HANDOFF_42";
+    let session;
+    let write;
+    {
+        let rook = open(root.path(), c.clone());
+        session = rook.start_session("strict fallback").unwrap();
+        let mut agent =
+            AgentLoop::new(&rook, Arc::from(rook.provider_for_turn(session, None).unwrap()), session);
+        agent.allow_everything_not_denied();
+        let result = timeout(limit, agent.run(task)).await.unwrap();
+        assert!(result.is_err() || result.unwrap().stopped != "end_turn");
+        assert_eq!(timeout(limit, primary).await.unwrap().unwrap()[0]["model"], "A");
+        assert_eq!(std::fs::read(root.path().join("saved.txt")).unwrap(), b"violet");
+        let view = rook.task_progress(session).unwrap().unwrap();
+        write = view.evidence.results[0].result_id;
+        assert_eq!(view.evidence.results[0].failed, Some(false));
+        assert!(timeout(Duration::from_millis(100), backup.accept()).await.is_err());
+        let through = rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+        rook.log(
+            session,
+            EventKind::Compaction,
+            "test",
+            &json!({"through_seq":through,"summary":"earlier"}).to_string(),
+        )
+        .unwrap();
+    }
+    c.agent.fallbacks.main = Some(vec!["B".into()]);
+    let backup = serve(
+        backup,
+        vec![
+            json!({"role":"assistant","content":"The requested change was recorded."}),
+            json!({"role":"assistant","content":r#"{"action":"finish"}"#}),
+        ],
+    );
+    let rook = open(root.path(), c);
+    let mut agent = AgentLoop::new(&rook, Arc::from(rook.provider_for_turn(session, None).unwrap()), session);
+    agent.allow_everything_not_denied();
+    let outcome = timeout(limit, agent.run("/continue")).await.unwrap().unwrap();
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    let requests = timeout(limit, backup).await.unwrap().unwrap();
+    assert!(requests.iter().all(|r| r["model"] == "B"));
+    let messages = requests[0]["messages"].to_string();
+    assert!(messages.contains("HANDOFF_42"));
+    assert!(messages.contains(&format!("#{write} file_change returned")));
+    let events = rook.store.events(session, 0, usize::MAX).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.record.kind == EventKind::ToolCall && e.record.label == "write_file")
+            .count(),
+        1
+    );
+    assert_eq!(std::fs::read(root.path().join("saved.txt")).unwrap(), b"violet");
 }

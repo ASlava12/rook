@@ -1,0 +1,32 @@
+name: rook_app
+description: Native Rook workspace and paired controller
+publish_to: none
+version: 0.27.1+5
+environment:
+  sdk: ^3.11.0
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.5.5
+  file_selector: ^1.1.0
+  qr_flutter: ^4.1.0
+  mobile_scanner: ^7.4.0
+  xterm: ^4.0.0
+  record: ^6.2.1
+  path: ^1.9.1
+  crypto: ^3.0.6
+  flutter_markdown_plus: ^1.2.0
+  desktop_drop: ^0.8.4
+  pdfrx: ^2.4.7
+  url_launcher: ^6.3.3
+dev_dependencies:
+  shared_preferences_platform_interface: ^2.4.2
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/outline.wasm
+    - assets/commits.wasm
+    - assets/lines.wasm

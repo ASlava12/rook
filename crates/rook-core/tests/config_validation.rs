@@ -495,3 +495,41 @@ fn acp_profile_environment_overrides_are_bounded_named_and_keep_secret_aliases_u
     let restored: Config = toml::from_str(&config.as_written().unwrap()).unwrap();
     assert_eq!(restored.acp_executor.profiles["owned"].env, config.acp_executor.profiles["owned"].env);
 }
+
+#[test]
+fn team_and_remote_settings_are_known_but_nested_typos_still_have_names() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("config.toml");
+    let source = r#"
+[agent]
+team_budget_usd=1.5
+[agent.team_roles.qa]
+model="review"
+max_steps=4
+max_tokens=30000
+tools=["read_file"]
+[remote_agents.worker_models]
+qa="review"
+[remote_agents.peers.desktop]
+url="http://127.0.0.1"
+route="qa"
+secret="vault"
+[inbound.routes.qa]
+workspace="/project"
+secret="vault"
+task="Review"
+"#;
+    std::fs::write(&path, source).unwrap();
+    assert_eq!(Config::ignored_in(&path), Vec::<String>::new());
+    std::fs::write(
+        &path,
+        source.replace("max_steps", "max_step").replace("task=", "taskk=").replace("url=", "url1="),
+    )
+    .unwrap();
+    assert_eq!(
+        Config::ignored_in(&path),
+        vec!["agent.team_roles.qa.max_step", "inbound.routes.qa.taskk", "remote_agents.peers.desktop.url1"]
+    );
+    let bad: Config = toml::from_str("[agent]\nteam_budget_usd=-1.0").unwrap();
+    assert!(bad.validation_errors().iter().any(|e| e.contains("team_budget_usd")));
+}

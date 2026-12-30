@@ -2533,6 +2533,31 @@ async fn agent_memory_tools_respect_project_scope() {
 }
 
 #[tokio::test]
+async fn phone_turn_omits_personal_memory_and_extension_context_without_changing_desktop() {
+    let _one = one_at_a_time().await;
+    let f = fixture();
+    let rook = hooked(&f, vec![hook(rook_core::hooks::Event::SessionStart, "echo desktop_hook_marker")]);
+    rook.remember(rook_core::Fact::new("deploy using private_memory_marker", rook_core::Scope::Global), None)
+        .unwrap();
+    // Check an ordinary turn on both sides, so an empty fixture or permanently
+    // disabled hooks cannot look like successful isolation.
+    for phone in [false, true, false] {
+        let session = rook.start_session("test").unwrap();
+        let provider = ScriptedProvider::new(vec![reply("ok")]);
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&rook, Arc::new(provider), session);
+        if phone {
+            agent.policy = Arc::new(rook_tools::policy::Policy::fixed_read_only());
+        }
+        agent.run("how do I deploy?").await.unwrap();
+        let requests = seen.lock().unwrap();
+        let sent: String = requests[0].messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(sent.contains("private_memory_marker"), !phone);
+        assert_eq!(sent.contains("desktop_hook_marker"), !phone);
+    }
+}
+
+#[tokio::test]
 async fn irrelevant_memory_stays_out_of_the_prompt() {
     let f = fixture();
     f.rook
@@ -10838,6 +10863,55 @@ fn git_fixture(root: &std::path::Path, args: &[&str]) {
 }
 
 #[tokio::test]
+async fn isolated_output_does_not_complete_a_corrected_parent_goal() {
+    let f = fixture();
+    git_fixture(f.workspace.path(), &["init", "-q"]);
+    git_fixture(f.workspace.path(), &["commit", "--allow-empty", "-qm", "baseline"]);
+    let session = f.rook.start_session("isolated output").unwrap();
+    let claim = "The file is ready in the main project.";
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call(
+            "delegate",
+            serde_json::json!({"task":"Prepare a candidate version of final.md","isolation":"worktree"}),
+        ),
+        call("write_file", serde_json::json!({"path":"final.md","content":"isolated version"})),
+        reply("Candidate written."),
+        reply(claim),
+        call("write_file", serde_json::json!({"path":"final.md","content":"integrated version"})),
+        reply("Integrated final.md."),
+        call("read_file", serde_json::json!({"path":"final.md"})),
+        reply("VERDICT: holds"),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    agent.allow_everything_not_denied();
+    agent.interjections.say("Instead, create final.md");
+    let outcome = agent.run("Create original.md").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+    assert_eq!(outcome.reply, "Integrated final.md.");
+    assert_eq!(outcome.tools_called.iter().filter(|n| n.as_str() == "delegate").count(), 1);
+    assert_eq!(outcome.delegated.len(), 2, "one worker and one goal checker");
+    let checker = rook_store::parse_session_id(&outcome.delegated[1]).unwrap();
+    let review = f.rook.transcript(checker, 0, 100, 4096).unwrap();
+    assert!(
+        review.iter().any(|e| e.kind == "tool-result"
+            && e.label == "read_file"
+            && e.body.contains("integrated version")),
+        "{review:?}"
+    );
+    assert!(outcome.open_questions.is_empty(), "{outcome:?}");
+    let id = rook_store::parse_session_id(&outcome.delegated[0]).unwrap();
+    let child = f.rook.store.get_session(id).unwrap().unwrap();
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&child.workspace).join("final.md")).unwrap(),
+        b"isolated version"
+    );
+    assert_eq!(std::fs::read(f.workspace.path().join("final.md")).unwrap(), b"integrated version");
+    assert!(!f.workspace.path().join("original.md").exists());
+    assert!(f.rook.transcript(session, 0, 100, 4096).unwrap().iter().any(|e| e.body == claim && e.internal));
+    assert!(provider.seen.lock().unwrap()[4].messages.iter().any(|m| m.content.contains("file #1")));
+}
+
+#[tokio::test]
 async fn an_isolated_delegate_keeps_edits_separate_and_parent_rewind_preserves_them() {
     let f = fixture();
     let target = f.workspace.path().join("notes.txt");
@@ -13873,6 +13947,73 @@ async fn completion_check_flags_false_write_after_step_limited_inspection() {
 }
 
 #[tokio::test]
+async fn corrected_file_request_is_checked_live_and_after_lossy_compaction() {
+    for resume in [false, true] {
+        let f = fixture();
+        let session = f.rook.start_session("corrected output").unwrap();
+        let task = "Create obsolete.md";
+        let claim = "Both files are ready.";
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            reply(claim),
+            call("write_file", serde_json::json!({"path":"current.md","content":"new"})),
+            reply("Saved current.md."),
+        ]));
+        let setup = |agent: &mut AgentLoop<'_>| {
+            agent.interjections.say("Use the revised filenames.");
+            rook_core::message_queue::submit(
+                &f.rook,
+                session,
+                rook_proto::work::Steer {
+                    id: "updated".into(),
+                    text: "Вместо этого создай файл current.md".into(),
+                },
+            )
+            .unwrap();
+        };
+        if resume {
+            let first = Arc::new(CompletionProvider::new(
+                vec![reply("Waiting for access.")],
+                vec![reply(r#"{"action":"blocked"}"#)],
+            ));
+            let mut agent = AgentLoop::new(&f.rook, first, session);
+            setup(&mut agent);
+            assert_eq!(agent.run(task).await.unwrap().stopped, "blocked");
+            let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+            f.rook
+                .log(
+                    session,
+                    rook_store::EventKind::Compaction,
+                    "test",
+                    &serde_json::json!({"through_seq":through,"summary":"earlier"}).to_string(),
+                )
+                .unwrap();
+        }
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.policy = Arc::new(
+            rook_tools::policy::Policy::compile(
+                rook_tools::policy::Stance::Assist,
+                &["current.md".into()],
+                &[],
+                &[],
+            )
+            .0,
+        );
+        if !resume {
+            setup(&mut agent);
+        }
+        let outcome = agent.run(if resume { "/continue" } else { task }).await.unwrap();
+        assert_eq!(outcome.stopped, "end_turn", "{outcome:?}");
+        assert_eq!(outcome.reply, "Saved current.md.", "resume={resume}");
+        assert_eq!(std::fs::read(f.workspace.path().join("current.md")).unwrap(), b"new");
+        assert!(!f.workspace.path().join("obsolete.md").exists());
+        assert_eq!(provider.seen.lock().unwrap().len(), 3);
+        assert!(
+            f.rook.transcript(session, 0, 100, 4096).unwrap().iter().any(|e| e.body == claim && e.internal)
+        );
+    }
+}
+
+#[tokio::test]
 async fn continued_request_preserves_accepted_steering_after_lossy_summary() {
     const A: &str = "USER_CORRECTION_A";
     const B: &str = "USER_CORRECTION_B";
@@ -14443,4 +14584,960 @@ async fn local_coder_reading_a_fact_cannot_delete_it_or_write_the_workspace() {
     let seen = seen.lock().unwrap();
     assert!(seen[1].tools.is_empty());
     assert!(seen.iter().all(|r| r.tools.iter().all(|t| !matches!(t.name.as_str(), "forget" | "write_file"))));
+}
+
+#[tokio::test]
+async fn phone_continuation_keeps_authority_across_restart_and_new_local_turn_excludes_mobile_history() {
+    use rook_store::EventKind;
+    let f = fixture();
+    let session = f.rook.start_session("handoff").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("PHONE_REPLY_901")]));
+    let mut phone = AgentLoop::new(&f.rook, provider, session);
+    phone.policy = Arc::new(rook_tools::policy::Policy::fixed_read_only());
+    phone.run("Inspect PHONE_REQUEST_901").await.unwrap();
+    drop(phone);
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through,"summary":"PHONE_SUMMARY_901"}).to_string(),
+        )
+        .unwrap();
+    assert!(f.rook.last_compaction(session).unwrap().1.is_some());
+    let Fixture { _store_dir, _skill_dir, workspace, rook } = f;
+    let config = rook.config.clone();
+    let env = rook.env().clone();
+    let skills = rook.skills().clone();
+    drop(rook);
+    let rook = Rook::from_parts(
+        Store::open(_store_dir.path()).unwrap(),
+        config,
+        env,
+        skills,
+        workspace.path().into(),
+    );
+    assert!(rook.store.replay_boundary(session).unwrap().phone);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"unsafe.txt","content":"wrong"})),
+        reply("PHONE_RESUME_901"),
+        reply("VERDICT: holds"),
+    ]));
+    let seen = provider.share();
+    let mut resumed = AgentLoop::new(&rook, provider, session);
+    resumed.allow_everything_not_denied();
+    resumed.run("/continue").await.unwrap();
+    assert!(!workspace.path().join("unsafe.txt").exists());
+    {
+        let requests = seen.lock().unwrap();
+        let initial = &requests[0];
+        assert!(initial.messages.iter().any(|m| m.content.contains("PHONE_SUMMARY_901")));
+        assert!(initial.messages.iter().any(|m| m.content.contains("PHONE_REQUEST_901")));
+        assert!(requests.iter().all(|r| r.tools.iter().all(|t| t.name != "write_file")));
+        assert!(
+            requests.iter().any(|r| r.messages.iter().any(|m| m.content.contains("phone read-only mode")))
+        );
+    }
+    assert!(rook.store.replay_boundary(session).unwrap().phone);
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"local.txt","content":"local"})),
+        reply("Saved local.txt."),
+        reply("VERDICT: holds"),
+    ]));
+    let seen = provider.share();
+    let mut desktop = AgentLoop::new(&rook, provider, session);
+    desktop.allow_everything_not_denied();
+    desktop.run("Write local.txt with contents local.").await.unwrap();
+    assert!(workspace.path().join("local.txt").exists());
+    let boundary = rook.store.replay_boundary(session).unwrap();
+    assert!(!boundary.phone && boundary.from > through);
+    assert_eq!(rook.last_compaction(session).unwrap(), (boundary.from, None));
+    let requests = seen.lock().unwrap();
+    assert!(requests[0].messages.iter().any(|m| m.content.contains("Write local.txt")));
+    for request in requests.iter() {
+        assert!(
+            request
+                .messages
+                .iter()
+                .all(|m| !m.content.contains("PHONE_") && !m.content.contains("unsafe.txt"))
+        );
+    }
+    let old = rook.store.events(session, 0, usize::MAX).unwrap();
+    assert!(old.iter().any(|e| e.record.label == rook_store::replay::PHONE));
+    let fork = rook.fork_session(session, boundary.from).unwrap();
+    assert!(rook.store.replay_boundary(fork.id).unwrap().phone);
+    let later = rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    rook.log(
+        session,
+        EventKind::Compaction,
+        "test",
+        &serde_json::json!({"through_seq":later,"summary":"LOCAL_SUMMARY"}).to_string(),
+    )
+    .unwrap();
+    assert!(rook.last_compaction(session).unwrap().1.unwrap().contains("LOCAL_SUMMARY"));
+}
+
+#[tokio::test]
+async fn continuation_preserves_write_and_failed_read_after_lossy_compaction() {
+    use rook_store::EventKind;
+    let f = fixture();
+    let session = f.rook.start_session("receipt scope").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"made.txt","content":"marker-01234"})),
+        call("read_file", serde_json::json!({"path":"missing.txt"})),
+        call("read_file", serde_json::json!({"path":"made.txt"})),
+        reply("Recorded the file."),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.allow_everything_not_denied();
+    agent.run("Write made.txt, then inspect missing.txt.").await.unwrap();
+    drop(agent);
+    let Fixture { _store_dir, _skill_dir, workspace, rook } = f;
+    let config = rook.config.clone();
+    let env = rook.env().clone();
+    let skills = rook.skills().clone();
+    drop(rook);
+    let rook = Rook::from_parts(
+        Store::open(_store_dir.path()).unwrap(),
+        config,
+        env,
+        skills,
+        workspace.path().into(),
+    );
+    let f = Fixture { _store_dir, _skill_dir, workspace, rook };
+    let events = f.rook.store.events(session, 0, usize::MAX).unwrap();
+    let id = |name: &str| {
+        events.iter().find(|e| e.record.kind == EventKind::ToolResult && e.record.label == name).unwrap().seq
+    };
+    let write = id("write_file");
+    let read = id("read_file");
+    let view = f.rook.task_progress(session).unwrap().unwrap();
+    assert!(view.evidence.results.iter().any(|e| e.result_id == write && e.failed == Some(false)));
+    assert!(view.evidence.results.iter().any(|e| e.result_id == read && e.failed == Some(true)));
+    let latest = events
+        .iter()
+        .rev()
+        .find(|e| e.record.kind == EventKind::ToolResult && e.record.label == "read_file")
+        .unwrap()
+        .seq;
+    assert!(latest > read);
+    assert_eq!(view.evidence.results.iter().map(|e| e.result_id).collect::<Vec<_>>(), [latest, read, write]);
+    assert_eq!(view.evidence.results[0].failed, Some(false));
+    let data = serde_json::to_string(&view.evidence).unwrap();
+    assert!(!data.contains("made.txt") && !data.contains("marker-01234"));
+    for _ in 0..300 {
+        f.rook.log(session, EventKind::AssistantMessage, "", "noise").unwrap();
+    }
+    let bounded = f.rook.task_progress(session).unwrap().unwrap().evidence;
+    assert!(bounded.partial);
+    assert!(bounded.results.iter().any(|e| e.result_id == write && e.failed == Some(false)));
+    assert!(bounded.results.iter().any(|e| e.result_id == read && e.failed == Some(true)));
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through,"summary":"earlier"}).to_string(),
+        )
+        .unwrap();
+    let provider =
+        Arc::new(ScriptedProvider::new(vec![reply("Recorded the file."), reply("VERDICT: holds")]));
+    let seen = provider.share();
+    let mut next = AgentLoop::new(&f.rook, provider, session);
+    next.allow_everything_not_denied();
+    next.run("/continue").await.unwrap();
+    {
+        let requests = seen.lock().unwrap();
+        for needle in [format!("#{write} file_change returned"), format!("#{read} inspection failed")] {
+            assert!(requests[0].messages.iter().any(|m| m.content.contains(&needle)), "{needle}");
+        }
+    }
+    let provider = Arc::new(ScriptedProvider::new(vec![reply("New answer.")]));
+    AgentLoop::new(&f.rook, provider, session).run("A separate question.").await.unwrap();
+    assert!(f.rook.task_progress(session).unwrap().unwrap().evidence.results.is_empty());
+}
+
+#[tokio::test]
+async fn checklist_kinds_survive_provider_failure_reopen_compaction_and_model_switch() {
+    use rook_core::execution::StepKind;
+    use serde_json::json;
+
+    let mut config = Config::default();
+    config.agent.turn_checklist = true;
+    let f = fixture_with(config);
+    let session = f.rook.start_session("handoff").unwrap();
+    let first = Arc::new(ScriptedProvider::new(vec![
+        call(
+            "plan",
+            json!({"steps":[
+                {"step":"keep the existing format","kind":"requirement"},
+                {"step":"file has a newline","kind":"assumption"},
+                {"step":"save notes"}
+            ]}),
+        ),
+        call("write_file", json!({"path":"notes.md","content":"violet\n"})),
+        call("plan", json!({"revision":1,"marks":[{"index":3,"done":true}]})),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, first, session);
+    agent.allow_everything_not_denied();
+    let failed = agent.run("Write violet once and verify the resulting notes").await;
+    assert!(failed.is_err() || failed.unwrap().stopped != "end_turn");
+    drop(agent);
+    assert_eq!(std::fs::read(f.workspace.path().join("notes.md")).unwrap(), b"violet\n");
+    let Fixture { _store_dir, _skill_dir, workspace, rook } = f;
+    let config = rook.config.clone();
+    let env = rook.env().clone();
+    let skills = rook.skills().clone();
+    drop(rook);
+    let rook = Rook::from_parts(
+        Store::open(_store_dir.path()).unwrap(),
+        config,
+        env,
+        skills,
+        workspace.path().into(),
+    );
+    let before = rook.task_progress(session).unwrap().unwrap();
+    assert_eq!(before.revision, 2);
+    assert_eq!(before.steps[0].kind, StepKind::Requirement);
+    assert_eq!(before.steps[1].kind, StepKind::Assumption);
+    assert_eq!(before.steps[2].kind, StepKind::Action);
+    assert!(before.steps[2].done);
+    for n in 0..12 {
+        rook.log(
+            session,
+            rook_store::EventKind::AssistantMessage,
+            "",
+            &format!("Finding {n}: {}", "a supported observation. ".repeat(110)),
+        )
+        .unwrap();
+    }
+    let summary = Arc::new(ScriptedProvider::new(vec![reply("Prior work.")]));
+    AgentLoop::new(&rook, summary, session).compact_now().await;
+    assert!(rook.last_compaction(session).unwrap().0 > 0);
+    let mut second = ScriptedProvider::new(vec![
+        call(
+            "plan",
+            json!({"revision":2,"steps":[
+                {"step":"keep the existing format","kind":"action"},
+                {"step":"file has a newline"},
+                {"step":"save notes","done":true}
+            ]}),
+        ),
+        call(
+            "plan",
+            json!({"revision":2,"steps":[
+                {"step":"keep the existing format"},
+                {"step":"file has a newline"},
+                {"step":"save notes","done":true},
+                {"step":"inspect file"}
+            ]}),
+        ),
+        call("read_file", json!({"path":"notes.md"})),
+        call(
+            "plan",
+            json!({"revision":3,"marks":[
+                {"index":1,"done":true},{"index":2,"done":true},{"index":4,"done":true}
+            ]}),
+        ),
+        reply("Verified the newline and format in notes.md."),
+    ]);
+    second.route = "scripted/replacement";
+    let requests = second.share();
+    let out = AgentLoop::new(&rook, Arc::new(second), session).run("/continue").await.unwrap();
+    let seen = requests.lock().unwrap();
+    let prompt = seen[0].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    for expected in ["Write violet once", "requirement steps: 1", "assumption steps: 2", "[x] save notes"] {
+        assert!(prompt.contains(expected), "missing {expected}");
+    }
+    assert!(seen[1].messages.iter().any(|m| m.content.contains("preserve each existing step kind")));
+    assert_eq!(out.stopped, "end_turn");
+    let after = rook.task_progress(session).unwrap().unwrap();
+    assert_eq!(after.revision, 4);
+    assert_eq!(after.steps[0].kind, StepKind::Requirement);
+    assert_eq!(after.steps[1].kind, StepKind::Assumption);
+    assert_eq!(after.steps[3].kind, StepKind::Action);
+    assert!(after.steps.iter().all(|s| s.done));
+    assert_eq!(after.evidence.goal_event, before.evidence.goal_event);
+    assert_eq!(after.evidence.results.iter().filter(|r| r.kind.name() == "file_change").count(), 1);
+    let next = Arc::new(ScriptedProvider::new(vec![reply("Another answer"), reply("No plan")]));
+    AgentLoop::new(&rook, next, session).run("Another request").await.unwrap();
+    assert!(rook.execution(session).unwrap()[0].checklist_kinds.is_empty());
+}
+
+#[tokio::test]
+async fn read_detour_offers_one_different_decision_then_restores_reading() {
+    use serde_json::json;
+    for (guard, alternating) in [(true, true), (true, false), (false, true)] {
+        let mut config = Config::default();
+        config.agent.turn_checklist = true;
+        config.agent.tool_cycle_guard = guard;
+        let f = fixture_with(config);
+        std::fs::write(f.workspace.path().join("input.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+        let session = f.rook.start_session("read strategy").unwrap();
+        let mut script = vec![call("plan", json!({"steps":[{"step":"save notes"}]}))];
+        let offsets: &[usize] = if alternating { &[0, 1, 2, 0, 1, 2] } else { &[0, 0, 0] };
+        for offset in offsets {
+            script.push(call("read_file", json!({"path":"input.txt","offset":offset,"limit":1})));
+        }
+        let pivot = script.len();
+        script.extend([
+            call("write_file", json!({"path":"notes.txt","content":"alpha"})),
+            call("read_file", json!({"path":"notes.txt"})),
+            call("plan", json!({"revision":1,"marks":[{"index":1,"done":true}]})),
+            reply("Saved and checked notes.txt."),
+        ]);
+        let mut provider = ScriptedProvider::new(script);
+        provider.window = 128_000;
+        let seen = provider.share();
+        let mut agent = AgentLoop::new(&f.rook, Arc::new(provider), session);
+        agent.allow_everything_not_denied();
+        let out = agent.run("Read input.txt and save the first word in notes.txt").await.unwrap();
+        assert_eq!(out.stopped, "end_turn", "{out:?}");
+        assert_eq!(std::fs::read(f.workspace.path().join("notes.txt")).unwrap(), b"alpha");
+        let seen = seen.lock().unwrap();
+        let offers = |i: usize, tool: &str| seen[i].tools.iter().any(|s| s.name == tool);
+        assert!(offers(pivot - 1, "read_file"));
+        assert_eq!(offers(pivot, "read_file"), !guard, "alternating={alternating}");
+        assert!(offers(pivot, "write_file"));
+        assert!(offers(pivot + 1, "read_file"));
+        assert_eq!(
+            seen[pivot]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Change strategy for open checklist item #1")),
+            guard
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsupported_write_overrides_finish_after_inspection_and_allows_a_real_fix() {
+    let f = fixture();
+    std::fs::write(f.workspace.path().join("input.txt"), "alpha").unwrap();
+    let session = f.rook.start_session("write guard").unwrap();
+    let provider = Arc::new(CompletionProvider::new(
+        vec![
+            call("read_file", serde_json::json!({"path":"input.txt"})),
+            reply("I wrote the file."),
+            call("write_file", serde_json::json!({"path":"actual.txt","content":"alpha"})),
+            reply("I created actual.txt."),
+        ],
+        vec![reply(r#"{"action":"finish"}"#); 2],
+    ));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    agent.allow_everything_not_denied();
+    let outcome = agent.run("Inspect input.txt and create actual.txt").await.unwrap();
+    assert_eq!(outcome.stopped, "end_turn");
+    assert_eq!(outcome.reply, "I created actual.txt.");
+    assert_eq!(std::fs::read(f.workspace.path().join("actual.txt")).unwrap(), b"alpha");
+    let transcript = f.rook.transcript(session, 0, 100, 4096).unwrap();
+    let draft = transcript.iter().find(|e| e.body == "I wrote the file.").unwrap();
+    assert!(draft.internal);
+    assert!(!transcript.iter().find(|e| e.body == outcome.reply).unwrap().internal);
+    let page = f
+        .rook
+        .transcript_page(
+            session,
+            &rook_core::transcript::PageRequest { from: Some(draft.seq), before: None, limit: Some(1) },
+        )
+        .unwrap();
+    assert!(page.items[0].internal);
+    assert!(f.rook.transcript_entry(session, draft.seq, 0).unwrap().entry.internal);
+    let requests = provider.work.seen.lock().unwrap();
+    assert!(requests[2].messages.iter().any(|m| m.content.contains("no corresponding action")));
+    assert!(!requests[2].messages.iter().any(|m| m.content.contains("I wrote the file.")));
+}
+
+#[tokio::test]
+async fn unsupported_write_retries_are_bounded_and_do_not_publish_the_draft() {
+    let f = fixture();
+    let session = f.rook.start_session("no actions").unwrap();
+    let provider = Arc::new(CompletionProvider::new(
+        vec![reply("Создал файл ответ.md."); 3],
+        vec![reply(r#"{"action":"finish"}"#); 3],
+    ));
+    let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+    let outcome = agent.run("Создай файл ответ.md").await.unwrap();
+    assert_eq!(outcome.stopped, "incomplete");
+    assert_eq!(provider.work.seen.lock().unwrap().len(), 3);
+    assert!(!outcome.reply.contains("Создал"));
+    assert!(f.rook.last_answer(session, false).is_err());
+    assert!(!f.workspace.path().join("ответ.md").exists());
+}
+
+#[tokio::test]
+async fn unsupported_write_is_hidden_even_when_classification_cannot_finish() {
+    for (verdicts, expected) in [
+        (vec![], "completion_unchecked"),
+        (vec![reply("maybe")], "completion_unchecked"),
+        (vec![reply(r#"{"action":"blocked"}"#)], "blocked"),
+    ] {
+        for stance in [
+            rook_tools::policy::Stance::Assist,
+            rook_tools::policy::Stance::Autonomous,
+            rook_tools::policy::Stance::ReadOnly,
+        ] {
+            let f = fixture();
+            let session = f.rook.start_session("unchecked write").unwrap();
+            let claim = "I created report.txt.";
+            let provider = Arc::new(CompletionProvider::new(vec![reply(claim)], verdicts.clone()));
+            let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+            agent.policy = Arc::new(rook_tools::policy::Policy::compile(stance, &[], &[], &[]).0);
+            let result = agent.run("Create report.txt").await.unwrap();
+            assert_eq!(result.stopped, expected);
+            assert!(!result.reply.contains(claim), "{result:?}");
+            assert!(result.reply.contains("not supported by the recorded actions"), "{result:?}");
+            assert_eq!(provider.work.seen.lock().unwrap().len(), 1);
+            assert!(!f.workspace.path().join("report.txt").exists());
+            assert!(f.rook.last_answer(session, false).is_err());
+            let transcript = f.rook.transcript(session, 0, 100, 4096).unwrap();
+            assert!(transcript.iter().find(|e| e.body == claim).unwrap().internal);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsupported_write_at_budget_limit_keeps_the_stop_reason_and_honest_reports() {
+    for (answer, hidden) in [("I created report.txt.", true), ("I cannot write to this directory.", false)] {
+        let f = fixture();
+        let session = f.rook.start_session("write budget").unwrap();
+        let provider = Arc::new(CompletionProvider::new(vec![reply(answer)], vec![]));
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.max_turn_tokens = 120;
+        let result = agent.run("Create report.txt").await.unwrap();
+        assert_eq!(result.stopped, "budget");
+        assert_eq!(result.reply == answer, !hidden, "{result:?}");
+        assert!(provider.checks.lock().unwrap().is_empty());
+        assert_eq!(provider.work.seen.lock().unwrap().len(), 1);
+        let transcript = f.rook.transcript(session, 0, 100, 4096).unwrap();
+        assert_eq!(transcript.iter().find(|e| e.body == answer).unwrap().internal, hidden);
+    }
+}
+
+#[tokio::test]
+async fn unsupported_write_is_not_published_by_a_step_limit_summary() {
+    let f = fixture();
+    std::fs::write(f.workspace.path().join("input.txt"), "alpha").unwrap();
+    let session = f.rook.start_session("step limit").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("read_file", serde_json::json!({"path":"input.txt"})),
+        reply("Created actual.txt."),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.max_steps = 1;
+    let outcome = agent.run("Create actual.txt from input.txt").await.unwrap();
+    assert_eq!(outcome.stopped, "max_steps");
+    assert!(!outcome.reply.contains("Created actual.txt."));
+    assert!(f.rook.last_answer(session, false).is_err());
+}
+
+#[tokio::test]
+async fn denied_write_cannot_be_reported_as_success_or_trigger_an_automatic_retry() {
+    for fixed in 0..3 {
+        let f = fixture();
+        let session = f.rook.start_session("denied write").unwrap();
+        let provider = Arc::new(CompletionProvider::new(
+            vec![
+                call("write_file", serde_json::json!({"path":"report.txt","content":"private"})),
+                reply("I wrote the file."),
+            ],
+            vec![],
+        ));
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.policy = Arc::new(if fixed == 1 {
+            rook_tools::policy::Policy::fixed_read_only()
+        } else if fixed == 2 {
+            rook_tools::policy::Policy::compile(
+                rook_tools::policy::Stance::Assist,
+                &[],
+                &[],
+                &["report.txt".into()],
+            )
+            .0
+        } else {
+            rook_tools::policy::Policy::compile(rook_tools::policy::Stance::ReadOnly, &[], &[], &[]).0
+        });
+        let result = agent.run("Create report.txt").await.unwrap();
+        assert_eq!(result.stopped, "blocked", "fixed={fixed}: {result:?}");
+        assert!(result.reply.contains("refused before execution"));
+        assert!(!f.workspace.path().join("report.txt").exists());
+        assert_eq!(provider.work.seen.lock().unwrap().len(), 2);
+        assert!(provider.checks.lock().unwrap().is_empty());
+        assert!(f.rook.last_answer(session, false).is_err());
+        let transcript = f.rook.transcript(session, 0, 100, 4096).unwrap();
+        let marker = transcript.iter().find(|e| e.label == "rook:write-denied:v1").unwrap();
+        assert!(marker.internal);
+        assert!(!marker.body.contains("report.txt"));
+        let resumed = Arc::new(CompletionProvider::new(vec![reply("Created report.txt.")], vec![]));
+        let result = AgentLoop::new(&f.rook, resumed.clone(), session).run("/continue").await.unwrap();
+        assert_eq!(result.stopped, "blocked", "{result:?}");
+        assert!(resumed.checks.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn delegated_file_requires_the_parent_workspace_result_before_finish() {
+    for completed in [false, true] {
+        let f = fixture();
+        let session = f.rook.start_session("delegation evidence").unwrap();
+        let second = call("write_file", serde_json::json!({"path":"second.txt","content":"two"}));
+        let claim = "Both files are ready.";
+        let mut steps = vec![
+            call("write_file", serde_json::json!({"path":"first.txt","content":"one"})),
+            call("delegate", serde_json::json!({"task":"Inspect first.txt, then save second.txt"})),
+            call("read_file", serde_json::json!({"path":"first.txt"})),
+        ];
+        if completed {
+            steps.push(second.clone());
+        }
+        steps.push(reply(if completed { "I saved second.txt." } else { "I only read first.txt." }));
+        steps.push(reply(claim));
+        if !completed {
+            steps.extend([second, reply("I finished the missing file.")]);
+        }
+        let provider = Arc::new(CompletionProvider::new(steps, vec![reply(r#"{"action":"finish"}"#); 3]));
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.policy = Arc::new(
+            rook_tools::policy::Policy::compile(
+                rook_tools::policy::Stance::Assist,
+                &["first.txt".into(), "second.txt".into()],
+                &[],
+                &[],
+            )
+            .0,
+        );
+        let result = agent.run("Create first.txt and second.txt").await.unwrap();
+        assert_eq!(result.delegated.len(), 1, "{result:?}");
+        assert_eq!(result.stopped, "end_turn", "{result:?}");
+        assert_eq!(result.reply, if completed { claim } else { "I finished the missing file." });
+        assert_eq!(std::fs::read(f.workspace.path().join("first.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(f.workspace.path().join("second.txt")).unwrap(), b"two");
+        let entries = f.rook.transcript(session, 0, 100, 4096).unwrap();
+        assert_eq!(entries.iter().find(|e| e.body == claim).unwrap().internal, !completed);
+        assert_eq!(result.tools_called.iter().filter(|n| n.as_str() == "delegate").count(), 1);
+        assert_eq!(
+            result.tools_called.iter().filter(|n| n.as_str() == "write_file").count(),
+            if completed { 1 } else { 2 }
+        );
+        if !completed {
+            let seen = provider.work.seen.lock().unwrap();
+            assert!(seen[5].messages.iter().any(|m| m.content.contains("file #2")));
+            assert!(!seen[5].messages.iter().any(|m| m.content == claim));
+        }
+    }
+}
+
+#[tokio::test]
+async fn child_file_refusal_blocks_parent_retry_and_survives_continue() {
+    for nested in [false, true] {
+        let f = fixture();
+        let session = f.rook.start_session("child refusal").unwrap();
+        let claim = "Both files are ready.";
+        let mut steps = vec![
+            call("write_file", serde_json::json!({"path":"report.txt","content":"verified"})),
+            call("delegate", serde_json::json!({"task":"Handle the restricted document"})),
+        ];
+        if nested {
+            steps.push(call("delegate", serde_json::json!({"task":"Try the restricted document"})));
+        }
+        steps.extend([
+            call("write_file", serde_json::json!({"path":"other.txt","content":"PRIVATE_CHILD_CONTENT"})),
+            reply("Access refused."),
+        ]);
+        if nested {
+            steps.push(reply("The child was refused."));
+        }
+        steps.push(reply(claim));
+        let expected = steps.len();
+        steps.push(reply("unexpected retry"));
+        let provider = Arc::new(ScriptedProvider::new(steps));
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.policy = Arc::new(
+            rook_tools::policy::Policy::compile(
+                rook_tools::policy::Stance::Assist,
+                &["report.txt".into()],
+                &[],
+                &["other.txt".into()],
+            )
+            .0,
+        );
+        let result = agent.run("Create report.txt and other.txt").await.unwrap();
+        assert_eq!(result.stopped, "blocked", "nested={nested} {result:?}");
+        assert_eq!(provider.seen.lock().unwrap().len(), expected);
+        assert!(result.reply.contains("file #2"));
+        let entries = f.rook.transcript(session, 0, 100, 4096).unwrap();
+        let markers = entries.iter().filter(|e| e.label == "rook:child-write-denied:v1").collect::<Vec<_>>();
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0].internal);
+        assert_eq!(markers[0].body, "1");
+        drop(agent);
+        let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+        f.rook
+            .log(
+                session,
+                rook_store::EventKind::Compaction,
+                "test",
+                &serde_json::json!({"through_seq":through,"summary":"earlier"}).to_string(),
+            )
+            .unwrap();
+        let next = Arc::new(ScriptedProvider::new(vec![
+            reply(claim),
+            reply(claim),
+            call("write_file", serde_json::json!({"path":"new.txt","content":"new"})),
+            reply("Done."),
+        ]));
+        let mut agent = AgentLoop::new(&f.rook, next.clone(), session);
+        agent.policy = Arc::new(
+            rook_tools::policy::Policy::compile(
+                rook_tools::policy::Stance::Assist,
+                &["new.txt".into()],
+                &[],
+                &["other.txt".into()],
+            )
+            .0,
+        );
+        let resumed = agent.run("/continue").await.unwrap();
+        assert_eq!(resumed.stopped, "blocked", "{resumed:?}");
+        assert_eq!(next.seen.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(f.workspace.path().join("report.txt")).unwrap(), b"verified");
+        assert!(!f.workspace.path().join("other.txt").exists());
+        let fresh = agent.run("Create new.txt").await.unwrap();
+        assert_eq!(fresh.stopped, "end_turn", "{fresh:?}");
+        assert_eq!(std::fs::read(f.workspace.path().join("new.txt")).unwrap(), b"new");
+    }
+}
+
+#[tokio::test]
+async fn mixed_file_refusal_prevents_retries_across_compaction_and_continue() {
+    let f = fixture();
+    let session = f.rook.start_session("mixed refusal").unwrap();
+    let claim = "Both files are ready.";
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"report.txt","content":"verified"})),
+        call("write_file", serde_json::json!({"path":"other.txt","content":"denied"})),
+        reply(claim),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.policy = Arc::new(
+        rook_tools::policy::Policy::compile(
+            rook_tools::policy::Stance::Assist,
+            &["report.txt".into()],
+            &[],
+            &["other.txt".into()],
+        )
+        .0,
+    );
+    let result = agent.run("Create report.txt and other.txt").await.unwrap();
+    assert_eq!(result.stopped, "blocked", "{result:?}");
+    assert!(result.reply.contains("file #2"));
+    drop(agent);
+    let through = f.rook.store.get_session(session).unwrap().unwrap().next_seq - 1;
+    f.rook
+        .log(
+            session,
+            rook_store::EventKind::Compaction,
+            "test",
+            &serde_json::json!({"through_seq":through,"summary":"earlier"}).to_string(),
+        )
+        .unwrap();
+    let next = Arc::new(ScriptedProvider::new(vec![reply(claim)]));
+    let result = AgentLoop::new(&f.rook, next, session).run("/continue").await.unwrap();
+    assert_eq!(result.stopped, "blocked", "{result:?}");
+    assert!(!result.reply.contains(claim));
+    assert_eq!(std::fs::read(f.workspace.path().join("report.txt")).unwrap(), b"verified");
+    assert!(!f.workspace.path().join("other.txt").exists());
+    assert!(f.rook.last_answer(session, false).is_err());
+}
+
+#[tokio::test]
+async fn denied_write_does_not_cancel_an_earlier_success_or_poison_a_new_request() {
+    let f = fixture();
+    let session = f.rook.start_session("mixed result").unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        call("write_file", serde_json::json!({"path":"report.txt","content":"verified"})),
+        call("write_file", serde_json::json!({"path":"other.txt","content":"denied"})),
+        reply("Created report.txt."),
+        reply("The answer is 42."),
+    ]));
+    let mut agent = AgentLoop::new(&f.rook, provider, session);
+    agent.policy = Arc::new(
+        rook_tools::policy::Policy::compile(
+            rook_tools::policy::Stance::Assist,
+            &["report.txt".into()],
+            &[],
+            &["other.txt".into()],
+        )
+        .0,
+    );
+    let result = agent.run("Create report.txt").await.unwrap();
+    assert_eq!(result.stopped, "end_turn", "{result:?}");
+    assert_eq!(std::fs::read(f.workspace.path().join("report.txt")).unwrap(), b"verified");
+    assert!(!f.workspace.path().join("other.txt").exists());
+    let next = agent.run("What is six times seven?").await.unwrap();
+    assert_eq!(next.reply, "The answer is 42.");
+}
+
+#[tokio::test]
+async fn edit_mismatch_rejects_false_success_and_accepts_a_verified_correction_even_after_resume() {
+    for resume in [false, true] {
+        let f = fixture();
+        let path = f.workspace.path().join("report.txt");
+        std::fs::write(&path, "alpha").unwrap();
+        let other = f.workspace.path().join("other.txt");
+        std::fs::write(&other, "different").unwrap();
+        let session = f.rook.start_session("unapplied edit").unwrap();
+        let mut steps = vec![call(
+            "edit_file",
+            serde_json::json!({"files":[
+                {"path":"report.txt","edits":[{"old":"alpha","new":"incorrect"}]},
+                {"path":"other.txt","edits":[{"old":"missing","new":"wrong"}]}
+            ]}),
+        )];
+        if resume {
+            steps.push(reply("The edit did not match."));
+        }
+        steps.extend([
+            reply("Updated report.txt."),
+            call("read_file", serde_json::json!({"path":"report.txt"})),
+            call(
+                "edit_file",
+                serde_json::json!({"path":"report.txt","edits":[{"old":"alpha","new":"correct"}]}),
+            ),
+            reply("Edited report.txt."),
+        ]);
+        let provider = Arc::new(CompletionProvider::new(steps, vec![reply(r#"{"action":"finish"}"#); 2]));
+        let mut agent = AgentLoop::new(&f.rook, provider.clone(), session);
+        agent.allow_everything_not_denied();
+        let task = "Edit report.txt";
+        let result = if resume {
+            agent.max_steps = 1;
+            assert_eq!(agent.run(task).await.unwrap().stopped, "max_steps");
+            assert_eq!(std::fs::read(&path).unwrap(), b"alpha");
+            let mut next = AgentLoop::new(&f.rook, provider.clone(), session);
+            next.allow_everything_not_denied();
+            next.run("/continue").await.unwrap()
+        } else {
+            agent.run(task).await.unwrap()
+        };
+        assert_eq!(result.reply, "Edited report.txt.", "resume={resume}: {result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"correct");
+        assert_eq!(std::fs::read(&other).unwrap(), b"different");
+        let transcript = f.rook.transcript(session, 0, 100, 4096).unwrap();
+        let marker = transcript.iter().find(|e| e.label == "rook:edit-unapplied:v1").unwrap();
+        assert!(marker.internal);
+        assert!(transcript.iter().find(|e| e.body == "Updated report.txt.").unwrap().internal);
+        assert!(!marker.body.contains("report.txt"));
+    }
+}
+
+#[tokio::test]
+async fn project_graph_fits_navigation_and_recall_to_the_active_window() {
+    for window in [16_384, 131_072] {
+        let mut config = Config::default();
+        config.agent.context_window = Some(window);
+        config.memory.enabled = true;
+        config.memory.context_budget_tokens = 6000;
+        let f = fixture_with(config);
+        for i in 0..8 {
+            std::fs::write(
+                f.workspace.path().join(format!("unit{i}.md")),
+                format!("header\nlocator {}\n", "detail ".repeat(20)),
+            )
+            .unwrap();
+        }
+        let mut pin = rook_core::memory::Fact::new(
+            format!("memory_probe {}", "item ".repeat(1600)),
+            rook_core::memory::Scope::Global,
+        );
+        pin.pinned = true;
+        f.rook.remember(pin, None).unwrap();
+        let session = f.rook.start_session("graph budget").unwrap();
+        let mut provider = ScriptedProvider::new(vec![
+            call("project_graph", serde_json::json!({"query":"locator"})),
+            call("project_graph", serde_json::json!({"query":"locator","budget_tokens":1024})),
+            reply("The matching files are unit0.md through unit7.md."),
+        ]);
+        provider.window = window;
+        let provider = Arc::new(provider);
+        let seen = provider.share();
+        AgentLoop::new(&f.rook, provider, session).run("Find locator in this project.").await.unwrap();
+        let requests = seen.lock().unwrap();
+        let large = window > 16_384;
+        assert_eq!(requests[0].messages.iter().any(|m| m.content.contains("memory_probe")), large);
+        let pages: Vec<_> =
+            requests.last().unwrap().messages.iter().filter(|m| m.role == Role::Tool).collect();
+        assert_eq!(pages.len(), 2);
+        for page in &pages {
+            assert!(page.content.contains("unit7.md:2"), "{}", page.content);
+        }
+        assert_eq!(pages[0].content.contains("detail"), large);
+        assert!(pages[1].content.contains("detail"));
+    }
+}
+
+#[tokio::test]
+async fn optional_recall_yields_to_the_actual_catalog_and_task_without_compacting() {
+    for native in [true, false] {
+        let mut config = Config::default();
+        let window = 32768;
+        config.agent.context_window = Some(window);
+        config.agent.native_tools = native;
+        config.agent.compact_at = 0.75;
+        config.memory.enabled = true;
+        config.memory.context_budget_tokens = 3000;
+        let f = fixture_with(config);
+        let ask = async |prompt: String| {
+            let session = f.rook.start_session("memory pressure").unwrap();
+            let mut provider = ScriptedProvider::new(vec![reply("ok")]);
+            provider.window = window;
+            let seen = provider.share();
+            let result = AgentLoop::new(&f.rook, Arc::new(provider), session).run(&prompt).await.unwrap();
+            assert_eq!(result.compactions, 0);
+            let mut requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let request = requests.pop().unwrap();
+            let saved = f.rook.context_usage(session, None).unwrap().last_request.unwrap();
+            let counts = saved.catalog.allocation.unwrap();
+            assert_eq!(
+                saved.catalog.used_tokens,
+                counts.instructions
+                    + counts.task
+                    + counts.schemas
+                    + counts.history
+                    + counts.results
+                    + counts.memory
+                    + counts.overhead
+            );
+            assert!(counts.instructions > 0 && counts.schemas > 0 && counts.task >= prompt.len() / 4);
+            assert_eq!(counts.results, 0);
+            assert_eq!(counts.history, 0);
+            assert_eq!(
+                counts.targets.history
+                    + counts.targets.results
+                    + counts.targets.memory
+                    + counts.instructions
+                    + counts.task
+                    + counts.schemas
+                    + counts.overhead
+                    + counts.reserve_output,
+                window
+            );
+            let allocation = saved.catalog.recall_budget.unwrap();
+            assert!(allocation.allowance <= counts.targets.memory);
+            assert_eq!(counts.memory > 0, allocation.included > 0);
+            assert_eq!(allocation.window, window);
+            assert_eq!(allocation.native_schemas > 0, native);
+            assert!(allocation.included <= allocation.allowance);
+            assert!(
+                allocation.messages + allocation.native_schemas + allocation.overhead + allocation.included
+                    < allocation.threshold
+            );
+            assert_eq!(
+                allocation.included > 0,
+                request.messages.iter().any(|m| m.content.contains("small_pin"))
+            );
+            request
+        };
+        let baseline = ask("Task start. Task end.".into()).await;
+        assert_eq!(!baseline.tools.is_empty(), native);
+        let schemas = if native { serde_json::to_vec(&baseline.tools).unwrap().len().div_ceil(4) } else { 0 };
+        let occupied = schemas
+            + baseline
+                .messages
+                .iter()
+                .map(|m| (serde_json::to_vec(&m.content).unwrap().len() - 2).div_ceil(4) + 4)
+                .sum::<usize>();
+        let threshold = rook_core::context::ContextBudget::new(window, 0.75).threshold();
+        let padding = threshold.checked_sub(occupied + 500).unwrap();
+        for text in [format!("large_pin {}", "word ".repeat(1200)), "small_pin".to_owned()] {
+            let mut fact = rook_core::Fact::new(text, rook_core::Scope::Global);
+            fact.pinned = true;
+            f.rook.remember(fact, None).unwrap();
+        }
+        let task = format!("Task start. {}Task end.", "abcd".repeat(padding));
+        let tight = ask(task.clone()).await;
+        assert_eq!(tight.tools.len(), baseline.tools.len());
+        let contains = |r: &Request, needle: &str| r.messages.iter().any(|m| m.content.contains(needle));
+        assert!(contains(&tight, &task));
+        assert!(contains(&tight, "small_pin"), "native={native}, occupied={occupied}");
+        assert!(!contains(&tight, "large_pin"), "native={native}, occupied={occupied}");
+        let roomy = ask("Task start. Task end.".into()).await;
+        assert!(contains(&roomy, "large_pin") && contains(&roomy, "small_pin"));
+    }
+}
+
+#[tokio::test]
+async fn provider_window_refusal_reselects_memory_without_compaction() {
+    let mut config = Config::default();
+    config.memory.enabled = true;
+    config.memory.context_budget_tokens = 4096;
+    let f = fixture_with(config);
+    let mut fact = rook_core::Fact::new(
+        format!("pin_before_refusal {}", "text ".repeat(1100)),
+        rook_core::Scope::Global,
+    );
+    fact.pinned = true;
+    f.rook.remember(fact, None).unwrap();
+    let session = f.rook.start_session("window retry").unwrap();
+    let provider = Arc::new(RefusesOnce { refused: Mutex::new(false), seen: Default::default() });
+    let seen = provider.seen.clone();
+    let task = "Retain the exact task across the refusal.";
+    let result = AgentLoop::new(&f.rook, provider, session).run(task).await.unwrap();
+    assert_eq!(result.compactions, 0);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (index, request) in requests.iter().enumerate() {
+        assert!(request.messages.iter().any(|m| m.content.contains(task)));
+        assert_eq!(request.messages.iter().any(|m| m.content.contains("pin_before_refusal")), index == 0);
+    }
+    let saved = f.rook.context_usage(session, None).unwrap().last_request.unwrap();
+    let allocation = saved.catalog.recall_budget.unwrap();
+    assert_eq!(allocation.window, 8192);
+    assert_eq!(allocation.included, 0);
+    assert_eq!(allocation.reserve_output, 1024);
+    assert!(allocation.allowance <= allocation.threshold / 7);
+}
+
+#[tokio::test]
+async fn automatic_compaction_keeps_recent_code_beyond_the_dialogue_tail() {
+    use rook_store::EventKind;
+    let mut config = Config::default();
+    config.agent.max_replayed_result_tokens = 0;
+    config.agent.context_window = Some(32768);
+    config.agent.compact_at = 0.75;
+    let f = fixture_with(config);
+    let session = long_session(&f, 130);
+    f.rook.log(session, EventKind::UserMessage, "", "Review the parser.").unwrap();
+    f.rook.log(session, EventKind::ToolCall, "read_file", r#"{"path":"parser.rs"}"#).unwrap();
+    let code = format!("fn parse() {{ /* {} RECENT_CODE_END */ }}", "abcd".repeat(7300));
+    let seq = f.rook.log(session, EventKind::ToolResult, "read_file", &code).unwrap();
+    f.rook.log(session, EventKind::AssistantMessage, "scripted", "I inspected the parser.").unwrap();
+    let mut provider = ScriptedProvider::new(vec![reply("Earlier questions were answered."), reply("done")]);
+    provider.window = 32768;
+    let seen = provider.share();
+    let task = "Explain how the parser handles the last item.";
+    let result = AgentLoop::new(&f.rook, Arc::new(provider), session).run(task).await.unwrap();
+    assert_eq!(result.compactions, 1);
+    let requests = seen.lock().unwrap();
+    let work = requests.last().unwrap();
+    let saved = f.rook.context_usage(session, None).unwrap().last_request.unwrap();
+    let counts = saved.catalog.allocation.unwrap();
+    assert!(counts.results >= 7300 && counts.history > 0 && counts.task > 0);
+    assert_eq!(
+        saved.catalog.used_tokens,
+        counts.instructions
+            + counts.task
+            + counts.schemas
+            + counts.history
+            + counts.results
+            + counts.memory
+            + counts.overhead
+    );
+    let from = f.rook.last_compaction(session).unwrap().0;
+    assert!(from > 0 && from < seq, "replay starts at {from}, code at {seq}");
+    let kept = work.messages.iter().find(|m| m.role == Role::Tool && m.content.contains(&code)).unwrap();
+    assert!(kept.tool_call_id.is_some());
+    assert!(work.messages.iter().any(|m| m.role == Role::User && m.content.contains(task)));
 }

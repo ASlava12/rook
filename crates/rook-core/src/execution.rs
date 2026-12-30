@@ -1,5 +1,7 @@
 //! Durable receipts distinguish an interrupted request from a known tool result.
 //! Nothing here retries an operation. A missing receipt is a reason to inspect.
+mod evidence;
+pub use evidence::{ResultKind, TaskEvidence, TaskResult};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -65,6 +67,9 @@ pub struct Execution {
     pub checklist: Option<String>,
     #[serde(default)]
     pub checklist_revision: u64,
+    /// Indexed separately to preserve checklist text and mark offsets for older readers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checklist_kinds: Vec<StepKind>,
     pub completed_operations: u64,
     pub last_result_seq: Option<u64>,
     pub pending: Option<Operation>,
@@ -302,35 +307,58 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
 }
 
 /// A fork changes the transcript, not whether an external side effect happened.
-pub(crate) fn inherit(rook: &Rook, parent: u128, child: u128) -> Result<()> {
+pub(crate) fn fork_receipt(rook: &Rook, parent: u128, child: u128) -> Result<Option<(String, Vec<u8>)>> {
     let _active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let states = rook.execution(parent)?;
+    // An ordinary fork leaves the delegation tree. Never let it escape a
+    // sibling's recovery gate or copy unrelated arguments into the branch.
+    let root = rook.delegation_root(parent)?;
+    let subtree = rook.delegated_ids(parent)?;
+    if root != parent {
+        for id in rook.delegated_ids(root)?.difference(&subtree) {
+            let Some(state) = load(&rook.store, *id)? else { continue };
+            if !state.unknown.is_empty() {
+                return Err(CoreError::RecoveryConflict(
+                    "review interrupted operations in the delegation family before forking this subtask"
+                        .into(),
+                ));
+            }
+            // The new branch cannot see a later interruption in a sibling.
+            // A live read cannot leave a side effect to reconcile.
+            if state.pending.iter().chain(&state.background).any(|op| op.may_have_effects) {
+                return Err(CoreError::RecoveryConflict(
+                    "wait for related operations to finish before forking this subtask".into(),
+                ));
+            }
+        }
+    }
+    // Keep only unresolved operations. A large delegation tree may have
+    // many completed or running receipts but only a handful of effects.
     let mut unknown = Vec::new();
-    for mut state in states {
+    for id in subtree {
+        let Some(mut state) = load(&rook.store, id)? else { continue };
         interrupt(&mut state, true);
         for operation in state.unknown {
             if !unknown.iter().any(|p: &Operation| p.id == operation.id) {
+                if unknown.len() >= MAX_PENDING + 1 {
+                    return Err(CoreError::RecoveryConflict(
+                        "too many unknown operations to fork; review the source session first".into(),
+                    ));
+                }
                 unknown.push(operation);
             }
         }
     }
     if unknown.is_empty() {
-        rook.store.update_session(child, |meta| meta.tags.retain(|tag| tag != "rook:execution"))?;
-        return Ok(());
+        return Ok(None);
     }
-    if unknown.len() > MAX_PENDING + 1 {
-        return Err(CoreError::Other(
-            "too many unknown operations to fork; review the source session first".into(),
-        ));
-    }
-    let mut state = Execution {
+    let state = Execution {
         version: 1,
         session: rook_store::format_session_id(child),
         turn: ulid::Ulid::generate().to_string(),
         owner: OWNER.clone(),
         pid: std::process::id(),
         started_at: rook_store::now_unix(),
-        updated_at: 0,
+        updated_at: rook_store::now_unix(),
         status: "interrupted".into(),
         task: "fork inherits unknown side effects from the source execution".into(),
         start_seq: 0,
@@ -340,6 +368,7 @@ pub(crate) fn inherit(rook: &Rook, parent: u128, child: u128) -> Result<()> {
         objective: None,
         checklist: None,
         checklist_revision: 0,
+        checklist_kinds: Vec::new(),
         completed_operations: 0,
         last_result_seq: None,
         pending: None,
@@ -347,7 +376,35 @@ pub(crate) fn inherit(rook: &Rook, parent: u128, child: u128) -> Result<()> {
         unknown,
         stop_receipts: Vec::new(),
     };
-    save(&rook.store, child, &mut state)
+    Ok(Some((key(child), crate::persistence::encode(&state)?)))
+}
+
+const EFFECT_RECEIPT: &str = "managed effect receipt";
+
+/// Restore confirmed actions from this unfinished stage, independent of
+/// provider call IDs, visible transcript and compaction boundaries.
+pub(crate) fn stage_effects(rook: &Rook, session: u128, start: u64) -> Result<BTreeMap<String, u64>> {
+    let mut effects = BTreeMap::new();
+    let mut cursor = start;
+    loop {
+        let page = rook.store.events(session, cursor, 256)?;
+        if page.is_empty() {
+            break;
+        }
+        for event in page {
+            cursor = event.seq + 1;
+            if event.record.kind != EventKind::Note || event.record.label != EFFECT_RECEIPT {
+                continue;
+            }
+            let bytes = rook.store.get_limited(&event.record.body, 128, 256)?;
+            let (identity, result): (String, u64) = serde_json::from_slice(&bytes)?;
+            if !(start..event.seq).contains(&result) || identity.len() != 64 {
+                return Err(CoreError::Other("Invalid managed effect receipt".into()));
+            }
+            effects.insert(identity, result);
+        }
+    }
+    Ok(effects)
 }
 
 /// One guard per active turn; cancelling its future leaves an interrupted receipt.
@@ -365,7 +422,12 @@ pub(crate) struct ContinuedRequest {
     /// Verified original user event. Only an explicit continuation inherits it.
     pub first_seq: u64,
     pub last_tool_result: Option<u64>,
+    pub evidence: TaskEvidence,
+    pub remote: crate::remote_agents::RecentReceipts,
     pub activity: crate::completion::Activity,
+    /// A successful operation can make aggregate activity unknown. A previous
+    /// refusal still matters when another requested file is missing.
+    pub refused_change: bool,
     pub first_update: Option<u64>,
     pub before: u64,
     pub task: String,
@@ -433,6 +495,11 @@ impl Journal {
             objective: previous.as_ref().filter(|_| continuation.is_some()).and_then(|state| {
                 state.objective.clone().or_else(|| state.prompt.as_ref().map(|p| (p.seq, p.body.clone())))
             }),
+            checklist_kinds: previous
+                .as_ref()
+                .filter(|_| continuation.is_some())
+                .map(|s| s.checklist_kinds.clone())
+                .unwrap_or_default(),
             checklist_revision: previous
                 .as_ref()
                 .filter(|_| continuation.is_some())
@@ -537,6 +604,7 @@ impl Journal {
             objective: None,
             checklist: None,
             checklist_revision: 0,
+            checklist_kinds: Vec::new(),
             completed_operations: 0,
             last_result_seq: None,
             pending: None,
@@ -588,6 +656,7 @@ impl Journal {
     pub(crate) fn change_checklist(
         &self,
         revision: Option<u64>,
+        kinds: Option<&[Option<StepKind>]>,
         change: impl FnOnce(Option<&str>) -> std::result::Result<String, String>,
     ) -> Result<(u64, String)> {
         let mut saved = None;
@@ -599,6 +668,21 @@ impl Journal {
                 ));
             }
             let plan = change(state.checklist.as_deref()).map_err(CoreError::Other)?;
+            if let Some(kinds) = kinds {
+                let old = state.checklist.as_deref().unwrap_or_default().lines().count();
+                if kinds.len() != plan.lines().count() || kinds.len() < old {
+                    return Err(CoreError::Other("checklist length mismatch".into()));
+                }
+                let mut next = Vec::with_capacity(kinds.len());
+                for (i, requested) in kinds.iter().enumerate() {
+                    let prior = state.checklist_kinds.get(i).copied().unwrap_or_default();
+                    if i < old && requested.is_some_and(|k| k != prior) {
+                        return Err(CoreError::Other("preserve each existing step kind".into()));
+                    }
+                    next.push(requested.unwrap_or(prior));
+                }
+                state.checklist_kinds = next;
+            }
             state.replace_checklist(plan.clone())?;
             saved = Some((state.checklist_revision, plan));
             Ok(())
@@ -607,9 +691,24 @@ impl Journal {
     }
 
     pub(crate) fn checklist(&self) -> Result<Option<String>> {
-        Ok(load(&self.store, self.session)?
-            .filter(|s| s.turn == self.turn)
-            .and_then(|s| s.checklist.map(|plan| format!("revision {}\n{plan}", s.checklist_revision))))
+        Ok(load(&self.store, self.session)?.filter(|s| s.turn == self.turn).and_then(|s| {
+            s.checklist.map(|plan| {
+                let mut text = format!("revision {}\n{plan}", s.checklist_revision);
+                for kind in [StepKind::Requirement, StepKind::Assumption] {
+                    let indices = s
+                        .checklist_kinds
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, k)| **k == kind)
+                        .map(|(i, _)| (i + 1).to_string())
+                        .collect::<Vec<_>>();
+                    if !indices.is_empty() {
+                        text.push_str(&format!("\n{} steps: {}", kind.name(), indices.join(", ")));
+                    }
+                }
+                text
+            })
+        }))
     }
 
     pub(crate) fn original_request(&self, replay_from: Option<u64>) -> Result<Option<ContinuedRequest>> {
@@ -656,7 +755,12 @@ impl Journal {
         // Never reconstruct corrections from a model summary or queue drafts.
         let mut before = cutoff;
         let mut last_tool_result = None;
+        let mut evidence = evidence::Collector::default();
         let mut activity = crate::completion::Activity::NoAction;
+        let mut denied = BTreeSet::new();
+        let mut refused_change = false;
+        let mut unapplied = BTreeSet::new();
+        let mut remote = crate::remote_agents::RecentReceipts::default();
         let mut corrections = Vec::new();
         let mut remaining = 4096usize;
         let mut excerpt = false;
@@ -672,6 +776,7 @@ impl Journal {
             let Some(first) = page.first() else { break };
             before = first.seq;
             for entry in page.into_iter().rev() {
+                evidence.observe(&self.store, &entry);
                 // Current-turn activity is already tracked by the live loop.
                 // Its results must not become evidence of prior work.
                 if entry.seq >= state.start_seq && entry.record.kind != EventKind::UserMessage {
@@ -680,8 +785,62 @@ impl Journal {
                 // Reuse the metadata scan. Account for an interrupted call
                 // without a result as well as automatically saved output.
                 match entry.record.kind {
+                    EventKind::Note if entry.record.label == crate::remote_agents::OBSERVATION => {
+                        remote.observe(&self.store, &entry);
+                    }
+                    EventKind::Note if entry.record.label == crate::completion::CHILD_DENIAL_NOTE => {
+                        refused_change = true;
+                    }
+                    EventKind::Note if entry.record.label == crate::completion::DENIAL_NOTE => {
+                        // Only Rook's own receipt may disqualify an attempted write.
+                        // Missing or malformed markers leave activity unknown.
+                        if denied.len() <= 64
+                            && let Ok(bytes) = self.store.get_limited(&entry.record.body, 64, 1024)
+                            && let Ok((call, result)) = serde_json::from_slice::<(Option<u64>, u64)>(&bytes)
+                            && result < entry.seq
+                            && call.is_none_or(|id| id < result)
+                        {
+                            denied.extend(call);
+                            denied.insert(result);
+                        }
+                    }
+                    EventKind::Note if entry.record.label == crate::completion::UNAPPLIED_NOTE => {
+                        // Only the preimage checkpoint of this exact failed batch
+                        // can be ignored. Other checkpoints still imply possible writes.
+                        if unapplied.len() <= 64
+                            && let Ok(bytes) = self.store.get_limited(&entry.record.body, 96, 1024)
+                            && let Ok((call, result, checkpoint)) =
+                                serde_json::from_slice::<(u64, u64, Option<u64>)>(&bytes)
+                            && call < result
+                            && result < entry.seq
+                            && checkpoint.is_none_or(|id| call < id && id < result)
+                        {
+                            unapplied.extend([call, result]);
+                            unapplied.extend(checkpoint);
+                        }
+                    }
+                    EventKind::ToolCall | EventKind::ToolResult | EventKind::Checkpoint
+                        if entry.record.label == "edit_file" && unapplied.remove(&entry.seq) =>
+                    {
+                        use crate::completion::Activity;
+                        if !matches!(activity, Activity::Unknown | Activity::DeniedWrite) {
+                            activity = Activity::UnappliedEdit;
+                        }
+                    }
                     EventKind::ToolCall | EventKind::ToolResult => {
-                        activity = activity.observe(&entry.record.label);
+                        if denied.remove(&entry.seq)
+                            && matches!(
+                                entry.record.label.as_str(),
+                                "write_file" | "edit_file" | "move_file" | "delete_file"
+                            )
+                        {
+                            refused_change = true;
+                            if activity != crate::completion::Activity::Unknown {
+                                activity = crate::completion::Activity::DeniedWrite;
+                            }
+                        } else {
+                            activity = activity.observe(&entry.record.label);
+                        }
                     }
                     EventKind::Checkpoint => activity = crate::completion::Activity::Unknown,
                     EventKind::Note if entry.record.label == "output" => {
@@ -736,7 +895,10 @@ impl Journal {
         Ok(Some(ContinuedRequest {
             first_seq: seq,
             last_tool_result,
+            evidence: evidence.finish(&state.session, seq, &state.unknown, cutoff),
+            remote,
             activity,
+            refused_change,
             first_update,
             before: cutoff,
             task: text,
@@ -753,7 +915,7 @@ impl Journal {
             .ok_or_else(|| CoreError::Other("reserved execution disappeared".into()))?;
         let Some(prompt) = state.prompt else { return Ok(None) };
         if prompt.body != rook_store::ObjectId::of(body.as_bytes()).to_string()
-            || !prompt.label.is_empty()
+            || !matches!(prompt.label.as_str(), "" | rook_store::replay::PHONE | rook_store::replay::LOCAL)
             || prompt.context.is_none()
         {
             return Err(CoreError::Other("saved follow-up admission is incompatible; inspect session recovery before continuing explicitly".into()));
@@ -908,7 +1070,8 @@ impl Journal {
         effects: bool,
         background: bool,
         jobs: Option<&rook_tools::jobs::Jobs>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let mut call_seq = 0;
         self.update(|state| {
             refresh(&self.store, &self.output_dir, self.session, state, jobs)?;
             if effects && !state.unknown.is_empty() {
@@ -929,6 +1092,7 @@ impl Journal {
                 self.session,
                 NewEvent::new(kind, Kind::Message, arguments.as_bytes()).label(tool),
             )?;
+            call_seq = seq;
             state.pending = Some(Operation {
                 session: state.session.clone(),
                 id: ulid::Ulid::generate().to_string(),
@@ -941,7 +1105,8 @@ impl Journal {
                 registry: None,
             });
             Ok(())
-        })
+        })?;
+        Ok(call_seq)
     }
 
     pub(crate) fn retain_unknown(&self) -> Result<()> {
@@ -971,7 +1136,7 @@ impl Journal {
         new_job: Option<&str>,
         phase: Option<(&Rook, &str, &str)>,
     ) -> Result<u64> {
-        self.complete_with_companion(result, jobs, new_job, phase, None)
+        self.complete_with_companion(result, jobs, new_job, phase, None, None)
     }
 
     /// A deferred stage has no external tool effect: its result, closed
@@ -1023,6 +1188,7 @@ impl Journal {
         new_job: Option<&str>,
         phase: Option<(&Rook, &str, &str)>,
         companion: Option<(&str, &[u8])>,
+        managed_effect: Option<&str>,
     ) -> Result<u64> {
         let mut result_seq = 0;
         self.update_with_companion(companion, |state| {
@@ -1050,6 +1216,15 @@ impl Journal {
                     NewEvent::new(result_kind, Kind::Message, result.as_bytes()).label(&operation.tool),
                 )?,
             };
+            // Persist before clearing pending. A crash in this gap still
+            // requires review through the existing unknown-effect gate.
+            if let Some(identity) = managed_effect {
+                let body = serde_json::to_vec(&(identity, seq))?;
+                self.store.append_event(
+                    self.session,
+                    NewEvent::new(EventKind::Note, Kind::Message, &body).label(EFFECT_RECEIPT),
+                )?;
+            }
             state.last_result_seq = Some(seq);
             result_seq = seq;
             state.completed_operations += 1;
@@ -1340,12 +1515,85 @@ pub struct TaskProgress {
     pub status: String,
     pub revision: u64,
     pub steps: Vec<TaskStep>,
+    #[serde(default)]
+    pub evidence: TaskEvidence,
 }
+impl TaskProgress {
+    /// An absent recovery flag from a legacy daemon is not clearance.
+    pub fn review_state(&self) -> &'static str {
+        if self.status == "needs_review"
+            || self.evidence.review_required == Some(true)
+            || !self.evidence.uncertain_calls.is_empty()
+        {
+            "required"
+        } else if self.evidence.review_required == Some(false) {
+            "none_recorded"
+        } else {
+            "unavailable"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepKind {
+    #[default]
+    Action,
+    Requirement,
+    Assumption,
+}
+
+impl StepKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::Requirement => "requirement",
+            Self::Assumption => "assumption",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TaskStep {
+    #[serde(default)]
+    pub kind: StepKind,
     pub index: usize,
     pub step: String,
     pub done: bool,
+}
+
+/// A local inspection page omits unrelated prompts, plans and completed work.
+#[derive(Debug, Serialize)]
+pub struct ReviewPage {
+    pub root: String,
+    pub owners: Vec<ReviewOwner>,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReviewOwner {
+    pub session: String,
+    pub workspace: String,
+    pub status: String,
+    pub unknown: Vec<Operation>,
+}
+
+/// Follow only delegation edges. Ordinary forks own separate receipts.
+/// A cycle or excessive depth cannot safely identify a recovery boundary.
+pub fn recovery_root<E: From<CoreError>>(
+    session: u128,
+    mut metadata: impl FnMut(u128) -> std::result::Result<rook_store::SessionMeta, E>,
+) -> std::result::Result<u128, E> {
+    let mut root = session;
+    let mut visited = BTreeSet::new();
+    while visited.len() < MAX_FAMILY && visited.insert(root) {
+        let meta = metadata(root)?;
+        match meta.parent {
+            Some(parent) if meta.tags.iter().any(|tag| tag == "subtask") => root = parent,
+            _ => return Ok(root),
+        }
+    }
+    Err(CoreError::Other("cyclic or overly deep delegated session tree".into()).into())
 }
 
 impl Rook {
@@ -1365,6 +1613,7 @@ impl Rook {
             || state.pending.is_some()
             || !state.background.is_empty()
             || !state.unknown.is_empty()
+            || self.related_review_required(session)?
         {
             return Err(CoreError::Other(
                 "task changed or is not idle and incomplete. Read task_progress again".into(),
@@ -1379,10 +1628,17 @@ impl Rook {
     }
 
     pub fn task_progress(&self, session: u128) -> Result<Option<TaskProgress>> {
-        if self.store.get_session(session)?.is_none() {
-            return Err(CoreError::NoSession(rook_store::format_session_id(session)));
-        }
+        let meta = self
+            .store
+            .get_session(session)?
+            .ok_or_else(|| CoreError::NoSession(rook_store::format_session_id(session)))?;
         let Some(state) = load(&self.store, session)? else { return Ok(None) };
+        let mut evidence = evidence::snapshot(&self.store, session, &state, meta.next_seq)?;
+        // Project only the write gate. Never copy a related session's IDs,
+        // arguments or results into this task's observer-visible evidence.
+        if state.unknown.is_empty() {
+            evidence.review_required = Some(self.related_review_required(session)?);
+        }
         let mut steps = Vec::new();
         if let Some(plan) = state.checklist {
             for line in plan.lines() {
@@ -1393,10 +1649,16 @@ impl Rook {
                 } else {
                     return Err(CoreError::Other("invalid checklist line".into()));
                 };
-                steps.push(TaskStep { index: steps.len() + 1, step: step.into(), done });
+                steps.push(TaskStep {
+                    kind: state.checklist_kinds.get(steps.len()).copied().unwrap_or_default(),
+                    index: steps.len() + 1,
+                    step: step.into(),
+                    done,
+                });
             }
         }
         Ok(Some(TaskProgress {
+            evidence,
             turn: state.turn,
             status: state.status,
             revision: state.checklist_revision,
@@ -1486,7 +1748,9 @@ impl Rook {
                         .entries
                         .push(CachedCheck { result: None, witness: witness_hash(&self.workspace, card)? });
                     crate::persistence::save_json(&self.store, &key, &cache)?;
-                    journal.begin("harness:evaluation", &serde_json::to_string(check)?, true, false, jobs)
+                    journal
+                        .begin("harness:evaluation", &serde_json::to_string(check)?, true, false, jobs)
+                        .map(|_| ())
                 }
                 crate::evaluation::CheckProgress::Completed(scored) => {
                     if let Some(entry) = cache.entries.last_mut() {
@@ -1518,25 +1782,89 @@ impl Rook {
         Ok((turn == state.turn).then_some(outcome))
     }
 
-    /// Latest execution receipts for this session and its delegated descendants.
-    pub fn execution(&self, session: u128) -> Result<Vec<Execution>> {
-        let all = self.store.list_sessions()?;
-        if !all.iter().any(|m| m.id == session) {
+    fn delegation_root(&self, session: u128) -> Result<u128> {
+        recovery_root(session, |id| {
+            self.store.get_session(id)?.ok_or_else(|| CoreError::NoSession(rook_store::format_session_id(id)))
+        })
+    }
+
+    fn delegated_ids(&self, session: u128) -> Result<BTreeSet<u128>> {
+        let mut children = BTreeMap::<u128, Vec<u128>>::new();
+        let mut found = false;
+        for meta in self.store.list_sessions()? {
+            found |= meta.id == session;
+            if let Some(parent) = meta.parent
+                && meta.tags.iter().any(|t| t == "subtask")
+            {
+                children.entry(parent).or_default().push(meta.id);
+            }
+        }
+        if !found {
             return Err(CoreError::NoSession(rook_store::format_session_id(session)));
         }
         let mut family = BTreeSet::from([session]);
         let mut queue = vec![session];
         while let Some(parent) = queue.pop() {
-            for child in
-                all.iter().filter(|m| m.parent == Some(parent) && m.tags.iter().any(|t| t == "subtask"))
-            {
-                if family.insert(child.id) {
-                    queue.push(child.id);
+            for child in children.remove(&parent).unwrap_or_default() {
+                if family.insert(child) {
+                    queue.push(child);
                 }
             }
         }
+        Ok(family)
+    }
+
+    /// Expose only the presence of a write barrier to a scoped chat viewer.
+    /// A related operation may belong to another session or workspace.
+    pub fn requires_local_review(&self, session: u128) -> Result<bool> {
+        Ok(load(&self.store, session)?.is_some_and(|s| !s.unknown.is_empty())
+            || self.related_review_required(session)?)
+    }
+
+    // Stop at the first blocker without retaining the other sessions' receipts.
+    fn related_review_required(&self, session: u128) -> Result<bool> {
+        for id in self.delegated_ids(self.delegation_root(session)?)? {
+            if id != session && load(&self.store, id)?.is_some_and(|s| !s.unknown.is_empty()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Local inspection uses the same boundary as the execution gate. Page
+    /// by owner, so acknowledging one entry cannot shift later pages.
+    pub fn review_page(&self, session: u128, after: Option<u128>) -> Result<ReviewPage> {
+        let root = self.delegation_root(session)?;
+        let mut page =
+            ReviewPage { root: rook_store::format_session_id(root), owners: Vec::new(), next: None };
+        for id in self.delegated_ids(root)? {
+            if after.is_some_and(|cursor| id <= cursor) {
+                continue;
+            }
+            let Some(state) = load(&self.store, id)? else { continue };
+            if state.unknown.is_empty() {
+                continue;
+            }
+            if page.owners.len() == 8 {
+                page.next = page.owners.last().map(|o| o.session.clone());
+                break;
+            }
+            let owner = rook_store::format_session_id(id);
+            let meta = self.store.get_session(id)?.ok_or_else(|| CoreError::NoSession(owner.clone()))?;
+            page.owners.push(ReviewOwner {
+                session: owner,
+                workspace: rook_tools::elide_middle(&meta.workspace, 4096),
+                status: state.status,
+                unknown: state.unknown,
+            });
+        }
+        Ok(page)
+    }
+
+    /// Latest execution receipts for this session and its delegated descendants.
+    pub fn execution(&self, session: u128) -> Result<Vec<Execution>> {
         let mut receipts = Vec::new();
-        for id in family {
+        for id in self.delegated_ids(session)? {
             if let Some(state) = load(&self.store, id)?
                 && (id == session
                     || state.status == "running"
@@ -1559,18 +1887,18 @@ impl Rook {
     /// A user records their inspection; this never claims the operation succeeded.
     pub fn acknowledge_operation(&self, session: u128, operation: &str, note: &str) -> Result<()> {
         if note.trim().is_empty() || note.len() > 4096 {
-            return Err(CoreError::Other("record an inspection note of 1..4096 bytes".into()));
+            return Err(CoreError::InvalidInspectionNote);
         }
         let _active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = load(&self.store, session)?
-            .ok_or_else(|| CoreError::Other("no execution receipt for this session".into()))?;
+            .ok_or_else(|| CoreError::RecoveryConflict("no execution receipt for this session".into()))?;
         if state.status == "running" {
-            return Err(CoreError::Other(
+            return Err(CoreError::RecoveryConflict(
                 "stop the active turn before acknowledging an unknown operation".into(),
             ));
         }
         let Some(at) = state.unknown.iter().position(|p| p.id == operation) else {
-            return Err(CoreError::Other(
+            return Err(CoreError::RecoveryConflict(
                 "that operation no longer needs acknowledgement; refresh the recovery report".into(),
             ));
         };
@@ -1585,18 +1913,7 @@ impl Rook {
 
     pub(crate) fn recovery_block(&self, session: u128) -> Result<Option<String>> {
         // A resumed child also inherits unresolved work in its ancestor's family.
-        let mut root = session;
-        for _ in 0..MAX_FAMILY {
-            let Some(meta) = self.store.get_session(root)? else { break };
-            if !meta.tags.iter().any(|t| t == "subtask") {
-                break;
-            }
-            match meta.parent {
-                Some(parent) => root = parent,
-                None => break,
-            }
-        }
-        let states = self.execution(root)?;
+        let states = self.execution(self.delegation_root(session)?)?;
         let unknown: Vec<_> = states
             .iter()
             .filter(|s| !s.unknown.is_empty())
@@ -1618,6 +1935,222 @@ mod tests {
             rook_skills::SkillIndex::default(),
             dir.into(),
         )
+    }
+
+    #[test]
+    fn task_review_matches_the_delegation_gate_and_hides_other_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rook = engine(dir.path());
+        rook.config.agent.turn_checklist = true;
+        let root = rook.start_session("parent").unwrap();
+        let branch = |parent, delegated| {
+            let child = rook.start_session("private delegate").unwrap();
+            rook.store
+                .update_session(child, |meta| {
+                    meta.parent = Some(parent);
+                    if delegated {
+                        meta.tags.push("subtask".into());
+                    }
+                })
+                .unwrap();
+            child
+        };
+        let child = branch(root, true);
+        let sibling = branch(root, true);
+        let nested = branch(child, true);
+        let fork = branch(root, false);
+        for id in [root, child, sibling, fork] {
+            let journal = Journal::start(&rook, id, None, false).unwrap();
+            journal.admit_prompt(&rook, "local", "local", "", None, None).unwrap();
+            journal.change_checklist(None, None, |_| Ok("- [ ] verify".into())).unwrap();
+            journal.finish("incomplete", None).unwrap();
+        }
+        let before = rook.task_progress(root).unwrap().unwrap();
+        let writer = Journal::start(&rook, nested, None, false).unwrap();
+        writer.admit_prompt(&rook, "private", "private task", "", None, None).unwrap();
+        writer.begin("write_file", r#"{"path":"private.txt"}"#, true, false, None).unwrap();
+        drop(writer);
+        drop(rook);
+        let mut rook = engine(dir.path());
+        rook.config.agent.turn_checklist = true;
+        for id in [root, child, sibling, fork] {
+            let snapshot = rook.task_progress(id).unwrap().unwrap();
+            let blocked = id != fork;
+            assert_eq!(snapshot.review_state() == "required", blocked);
+            assert_eq!(rook.recovery_block(id).unwrap().is_some(), blocked);
+            assert_eq!(rook.requires_local_review(id).unwrap(), blocked);
+            assert!(snapshot.evidence.uncertain_calls.is_empty());
+            let json = serde_json::to_string(&snapshot).unwrap();
+            assert!(!json.contains("private") && !json.contains(&rook_store::format_session_id(nested)));
+        }
+        let page = rook.review_page(sibling, None).unwrap();
+        assert_eq!(page.root, rook_store::format_session_id(root));
+        assert_eq!(page.owners.len(), 1);
+        assert_eq!(page.owners[0].session, rook_store::format_session_id(nested));
+        assert!(rook.review_page(fork, None).unwrap().owners.is_empty());
+        let count = rook.store.list_sessions().unwrap().len();
+        assert!(matches!(rook.fork_session(sibling, 0), Err(CoreError::RecoveryConflict(_))));
+        assert_eq!(rook.store.list_sessions().unwrap().len(), count);
+        let copy = rook.fork_session(child, 0).unwrap();
+        assert!(!copy.tags.iter().any(|tag| tag == "subtask"));
+        assert!(copy.tags.iter().any(|tag| tag == "rook:execution"));
+        let inherited = rook.review_page(copy.id, None).unwrap();
+        assert_eq!(inherited.owners[0].session, rook_store::format_session_id(copy.id));
+        assert_eq!(inherited.owners[0].unknown[0].session, rook_store::format_session_id(nested));
+        let edit = || TaskEdit {
+            turn: before.turn.clone(),
+            revision: before.revision,
+            marks: vec![Mark { index: 1, done: true }],
+        };
+        assert!(rook.edit_incomplete_tasks(root, edit()).is_err());
+        let op = load(&rook.store, nested).unwrap().unwrap().unknown[0].id.clone();
+        assert!(rook.acknowledge_operation(root, &op, "wrong session").is_err());
+        assert!(rook.requires_local_review(nested).unwrap());
+        rook.acknowledge_operation(nested, &op, "file inspected").unwrap();
+        for id in [root, child, sibling, nested, fork] {
+            assert!(!rook.requires_local_review(id).unwrap());
+        }
+        assert_eq!(rook.task_progress(root).unwrap().unwrap().review_state(), "none_recorded");
+        assert!(rook.requires_local_review(copy.id).unwrap());
+        assert!(rook.fork_session(sibling, 0).is_ok());
+        assert_eq!(rook.edit_incomplete_tasks(root, edit()).unwrap(), before.revision + 1);
+    }
+
+    #[test]
+    fn fork_waits_for_related_effects_but_not_reads_or_unrelated_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = engine(dir.path());
+        let root = rook.start_session("parent").unwrap();
+        let sibling = rook.fork_for_subtask(root, "sibling").unwrap();
+        let child = rook.fork_for_subtask(root, "child").unwrap();
+        let nested = rook.fork_for_subtask(child, "nested").unwrap();
+        let other = rook.start_session("unrelated").unwrap();
+        let refuse = || {
+            let count = rook.store.list_sessions().unwrap().len();
+            let error = rook.fork_session(nested, 0).unwrap_err();
+            assert!(matches!(error, CoreError::RecoveryConflict(_)));
+            assert!(!error.to_string().contains("private"));
+            assert_eq!(rook.store.list_sessions().unwrap().len(), count);
+        };
+        let writer = Journal::start(&rook, sibling, None, false).unwrap();
+        writer.admit_prompt(&rook, "local", "private", "", None, None).unwrap();
+        writer.begin("read_file", "private", false, false, None).unwrap();
+        assert!(rook.fork_session(nested, 0).is_ok());
+        writer.complete("ok", None, None).unwrap();
+        writer.begin("run_command", "private", true, false, None).unwrap();
+        refuse();
+        assert!(rook.fork_session(other, 0).is_ok());
+        let snapshot = rook.fork_session(root, 0).unwrap();
+        assert!(rook.requires_local_review(snapshot.id).unwrap());
+        writer.complete("ok", None, None).unwrap();
+        assert!(rook.fork_session(nested, 0).is_ok());
+        assert!(rook.requires_local_review(snapshot.id).unwrap());
+        let job = writer.background("harness:job", "private").unwrap();
+        writer.finish("end_turn", None).unwrap();
+        refuse();
+        job.finish("ok").unwrap();
+        assert!(rook.fork_session(nested, 0).is_ok());
+        let parent = Journal::start(&rook, root, None, false).unwrap();
+        parent.admit_prompt(&rook, "local", "private", "", None, None).unwrap();
+        let job = parent.background("harness:job", "private").unwrap();
+        refuse();
+        drop(job);
+        drop(parent);
+        refuse();
+        let operation = rook.review_page(nested, None).unwrap().owners[0].unknown[0].id.clone();
+        rook.acknowledge_operation(root, &operation, "observed once").unwrap();
+        assert!(rook.fork_session(nested, 0).is_ok());
+    }
+
+    #[test]
+    fn review_pages_survive_acknowledgement_and_exclude_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = engine(dir.path());
+        let root = rook.start_session("parent").unwrap();
+        for _ in 0..9 {
+            let id = rook.start_session("subtask").unwrap();
+            rook.store
+                .update_session(id, |m| {
+                    m.parent = Some(root);
+                    m.tags.push("subtask".into());
+                })
+                .unwrap();
+            let writer = Journal::start(&rook, id, None, false).unwrap();
+            writer.admit_prompt(&rook, "local", "private prompt", "", None, None).unwrap();
+            writer.begin("write_file", "{}", true, false, None).unwrap();
+        }
+        let page = rook.review_page(root, None).unwrap();
+        assert_eq!(page.owners.len(), 8);
+        assert!(!serde_json::to_string(&page).unwrap().contains("private prompt"));
+        let cursor = rook_store::parse_session_id(page.next.as_deref().unwrap()).unwrap();
+        let last = page.owners.last().unwrap();
+        rook.acknowledge_operation(cursor, &last.unknown[0].id, "checked").unwrap();
+        let rest = rook.review_page(root, Some(cursor)).unwrap();
+        assert_eq!(rest.owners.len(), 1);
+        assert!(rest.next.is_none());
+        assert!(!page.owners.iter().any(|item| item.session == rest.owners[0].session));
+    }
+
+    #[test]
+    fn fork_stays_guarded_if_copying_bookmarks_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = engine(dir.path());
+        let root = rook.start_session("parent").unwrap();
+        let writer = Journal::start(&rook, root, None, false).unwrap();
+        writer.admit_prompt(&rook, "local", "goal", "", None, None).unwrap();
+        writer.begin("write_file", "{}", true, false, None).unwrap();
+        drop(writer);
+        rook.store.kv_set(&format!("bookmarks/{root:032x}"), b"invalid").unwrap();
+        assert!(rook.fork_session(root, 0).is_err());
+        drop(rook);
+        let rook = engine(dir.path());
+        let copy = rook.store.list_sessions().unwrap().into_iter().find(|m| m.parent == Some(root)).unwrap();
+        assert!(rook.requires_local_review(copy.id).unwrap());
+        assert!(copy.tags.iter().any(|tag| tag == "rook:execution"));
+    }
+
+    #[test]
+    fn task_review_rejects_cyclic_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = engine(dir.path());
+        let id = rook.start_session("cycle").unwrap();
+        rook.store
+            .update_session(id, |m| {
+                m.parent = Some(id);
+                m.tags.push("subtask".into());
+            })
+            .unwrap();
+        assert!(rook.recovery_block(id).is_err());
+    }
+
+    #[test]
+    fn task_review_outlives_the_goal_without_exposing_its_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let rook = engine(dir.path());
+        let session = rook.start_session("review").unwrap();
+        let first = Journal::start(&rook, session, None, false).unwrap();
+        first.admit_prompt(&rook, "first", "private request", "", None, None).unwrap();
+        first.begin("write_file", r#"{"path":"private.txt"}"#, true, false, None).unwrap();
+        drop(first);
+        let prior = rook.task_progress(session).unwrap().unwrap();
+        assert_eq!(prior.review_state(), "required");
+        assert_eq!(prior.evidence.uncertain_calls.len(), 1);
+        drop(rook);
+        let rook = engine(dir.path());
+        let next = Journal::start(&rook, session, None, false).unwrap();
+        assert_eq!(rook.task_progress(session).unwrap().unwrap().review_state(), "required");
+        next.admit_prompt(&rook, "next", "other task", "", None, None).unwrap();
+        let view = rook.task_progress(session).unwrap().unwrap();
+        assert_ne!(view.evidence.goal_event, prior.evidence.goal_event);
+        assert!(view.evidence.uncertain_calls.is_empty());
+        assert_eq!(view.review_state(), "required");
+        assert!(view.evidence.reminder().unwrap().contains("operator review"));
+        assert!(!serde_json::to_string(&view).unwrap().contains("private"));
+        assert!(next.begin("write_file", "{}", true, false, None).is_err());
+        drop(next);
+        let op = load(&rook.store, session).unwrap().unwrap().unknown[0].id.clone();
+        rook.acknowledge_operation(session, &op, "file inspected").unwrap();
+        assert_eq!(rook.task_progress(session).unwrap().unwrap().review_state(), "none_recorded");
     }
 
     #[test]

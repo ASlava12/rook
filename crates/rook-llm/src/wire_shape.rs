@@ -193,3 +193,80 @@ impl Part<'_> {
             || matches!(self.kind, Some("image" | "input_image" | "image_url"))
     }
 }
+
+impl Request {
+    /// Final preflight after provider-specific escaping, tools and replay encoding.
+    /// Reqwest JSON bodies are buffered Bytes. Cloning the builder shares that
+    /// buffer and leaves the exact inspected request available for transmission.
+    pub(crate) fn checked_body(
+        &self,
+        provider: &dyn crate::Provider,
+        encode: impl Fn(&Self) -> crate::Result<reqwest::RequestBuilder>,
+    ) -> crate::Result<reqwest::RequestBuilder> {
+        use crate::LlmError;
+        // A raw adapter's built-in guess is not an authoritative ceiling.
+        // The agent passes its active budget, even for an estimated window.
+        let limit = self.context_limit.into_iter().chain(provider.known_context_window()).min();
+        // Encode the automatic limit before measuring it. Replacing a literal
+        // zero afterwards could grow the JSON and exceed a tight window.
+        if self.max_output_tokens == 0 {
+            let mut automatic = self.clone();
+            automatic.max_output_tokens = 16_384;
+            automatic.context_limit = Some(limit.unwrap_or_else(|| provider.context_window()));
+            return automatic.checked_body(provider, encode);
+        }
+        let Some(window) = limit else { return encode(self) };
+        let (encoded, visual) =
+            self.messages.iter().flat_map(|m| &m.images).fold((0usize, 0usize), |(bytes, tokens), image| {
+                (bytes.saturating_add(image.data.len()), tokens.saturating_add(image.estimated_tokens()))
+            });
+        let measure = |builder: &reqwest::RequestBuilder| -> crate::Result<usize> {
+            let built = builder
+                .try_clone()
+                .and_then(|b| b.build().ok())
+                .ok_or_else(|| LlmError::Other("cannot inspect model request before sending".into()))?;
+            let body = built
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or_else(|| LlmError::Other("model request has no buffered JSON body".into()))?;
+            Ok(body
+                .len()
+                .saturating_sub(encoded)
+                .div_ceil(crate::BYTES_A_TOKEN_ROUGHLY)
+                .saturating_add(visual))
+        };
+        let builder = encode(self)?;
+        let used = measure(&builder)?;
+        let room = window.saturating_sub(used);
+        if room == 0 {
+            return Err(LlmError::ContextOverflow { used, window });
+        }
+        if self.max_output_tokens as usize <= room {
+            return Ok(builder);
+        }
+        drop(builder);
+        // Re-run the encoder so derived fields (notably Gemini thinkingBudget)
+        // follow the smaller ceiling. Never edit user JSON or discard history.
+        let mut adjusted = self.clone();
+        adjusted.max_output_tokens = room as u32;
+        if self.effort.is_some()
+            && let Some(control) = &self.model_capabilities.reasoning_override
+            && control.control == Some(crate::reasoning::Control::GoogleBudget)
+            && control
+                .budget_min
+                .unwrap_or(512)
+                .saturating_add(crate::reasoning::GOOGLE_VISIBLE_OUTPUT_RESERVE)
+                > adjusted.max_output_tokens
+        {
+            return Err(LlmError::Other(
+                "serialized request leaves too little room for the configured thinking budget".into(),
+            ));
+        }
+        let builder = encode(&adjusted)?;
+        let used = measure(&builder)?.saturating_add(adjusted.max_output_tokens as usize);
+        if used > window {
+            return Err(LlmError::ContextOverflow { used, window });
+        }
+        Ok(builder)
+    }
+}

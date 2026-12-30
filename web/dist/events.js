@@ -10,7 +10,7 @@ export function eventsPanel() {
   const request = async action => {
     if (busy) return;
     if ((action.action === 'forget' || action.action === 'cancel') &&
-      !confirm(action.action === 'forget' ? 'Forget this resolved receipt? A redelivery with the same ID may then create a new task. The source session remains.' : 'Cancel this pending delivery before it starts a task?')) return;
+      !confirm(action.action === 'forget' ? 'Forget this resolved receipt? Webhook IDs can be reused. Peer and agent API delivery IDs stay retired. The source session remains.' : 'Cancel this pending delivery before it starts a task?')) return;
     busy = true; const generation = ++epoch;
     render(el('p', {}, 'Reading event receipts…'));
     try {

@@ -71,6 +71,101 @@ puts them under the user role. The shape also gives the output-token limit in
 the body. Adapter differences such as merging system messages can change the
 counts. The records contain counts and settings only.
 
+## Input allocation
+
+Open the context meter in Flutter Desktop, use TUI `/context` or run
+`rook --json session context ID`. New records include
+`last_request.catalog.allocation`. Older records can omit this object.
+The following estimates add up to `catalog.used_tokens`.
+
+| Field | What it counts |
+| --- | --- |
+| `instructions` | System instructions and project sources |
+| `schemas` | Native tool definitions and the catalog embedded in the prompt, counted once |
+| `task` | Current request, live context notes and follow-up guidance |
+| `memory` | Increase after inserting recalled facts |
+| `results` | Tool outputs, including code, and evidence supplied to the goal checker |
+| `history` | Earlier dialogue and prepared assistant messages |
+| `overhead` | Remaining framing, rounding, wrappers and provider calibration |
+
+Rook groups messages by role and position before folding them into a prompt.
+Text uses an estimate of four bytes per token. Images have separate estimates.
+The final provider payload can add encoding costs. Use the provider's usage
+record to check measured consumption.
+
+For each request, Rook subtracts `reserve_output`, instructions, schemas,
+task and overhead from `window`. The remaining space funds `targets` in the
+ratio 3 to 12 to 4 for memory, results and history. The configured recall cap
+can reduce the memory share to zero. Results get three quarters of the space
+left after the capped share, plus any rounding remainder. History gets the rest.
+The targets guide selection and automatic compaction. Crossing a target alone
+does not truncate the current task or a tool exchange.
+
+For example, set `models.<alias>.compaction.reserve_output` to 6,000 for a
+32,000-token window. With 2,000 tokens each for instructions and schemas,
+3,000 for the task and zero overhead, 19,000 remain. With a memory cap of at
+least 3,000 the targets are 3,000 for recall, 12,000 for results and 4,000 for
+history. With recall disabled they become 0, 14,250 and 4,750 respectively.
+
+## Inspecting automatic memory
+
+Use `rook session context ID`, TUI `/context` or the context meter in Flutter
+Desktop. In `rook --json session context ID` the saved decision is
+`last_request.catalog.recall_budget`. An older record or a request that
+skipped automatic recall can omit it. The snapshot describes the attempted
+request even if the configured model has since changed.
+
+All values are token estimates. Rook reserves output before setting the
+compaction threshold. It charges the assembled messages, native schemas and
+the larger of observed input overhead and estimated message quoting overhead.
+Prompt-encoded schemas are already in the messages. Memory can take at most
+its capped target, one seventh of the threshold and the remaining room
+below that threshold, whichever is smallest. Selection counts both JSON
+encodings of a quoted fact. `included` measures the selected source after
+escaping. The snapshot contains counts only.
+
+A smaller model window or a growing tool result can displace a large pinned
+fact while smaller facts still fit. Explicit recall remains available under
+the active tool policy.
+
+## Recent evidence after compaction
+
+Automatic compaction recalculates the shares at the compaction boundary.
+The recent dialogue target includes the current task and the history share,
+up to one third of the threshold left after native tool definitions.
+Rook can keep a longer continuous stretch
+of history when that stretch includes tool results, such as a file just read.
+Before expanding, Rook deducts fixed instructions, project sources, current
+context notes, response constraints and observed overhead. The extra space is bounded
+by the results share. The expanded target uses at most three quarters of the remaining space. This leaves room
+for a summary and continuity information. Dialogue alone cannot expand the
+target, and a large file beyond the target cannot displace intervening turns.
+
+These are retention targets. Unseen instructions, unread results and complete
+tool exchanges have their own boundary checks. The usual per-result replay
+limit still applies. An explicit `models.<alias>.compaction.keep_recent_tokens`
+or manual compaction bypasses this expansion. Original results remain in the
+journal and can be retrieved with `read_result`.
+
+## Provider limits
+
+The output limit in `wire_request.shape.max_output_tokens` can be smaller
+than the canonical limit. Before HTTP transmission the Chat Completions,
+Responses, Anthropic and Google adapters measure the encoded JSON against
+the active window. The estimate uses four bytes per token, with image
+dimensions charged separately in place of base64 bytes. JSON escaping, tool
+schemas and replay fields count towards that estimate. If the reply no longer
+fits, Rook encodes a smaller output ceiling and checks the resulting body
+again. A prompt that leaves no room fails locally. A local rejection has
+no HTTP handoff. Provider tokenizers and chat templates can produce different
+counts, so use the provider's usage record for accounting.
+
+The agent supplies its current window, including any learned reduction.
+A smaller known endpoint limit wins. For direct library clients, set
+`Request.context_limit` when the endpoint has no confirmed window. A raw
+adapter's unconfirmed default alone does not override an explicit positive
+generation limit. The host-only field is excluded from serialization.
+
 Each retry and fallback gets its own evidence. A failed or interrupted attempt
 can have wire facts without any response. If there is no ending or the adapter
 never prepared an HTTP body, wire facts are unavailable. Older records omit

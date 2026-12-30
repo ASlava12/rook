@@ -187,11 +187,23 @@ impl Observer {
 
 impl rook_llm::AttemptObserver for Observer {
     fn start(&self, dispatch: Option<&Dispatch>) -> rook_llm::Result<Box<dyn rook_llm::Attempt>> {
+        self.start_generation(dispatch, 0, 0)
+    }
+    fn start_generation(
+        &self,
+        dispatch: Option<&Dispatch>,
+        window: usize,
+        output: u32,
+    ) -> rook_llm::Result<Box<dyn rook_llm::Attempt>> {
         let dispatch = dispatch.and_then(|d| {
             crate::model_route::identity(&d.provider, &self.vault)?;
             crate::model_route::identity(&d.model, &self.vault)?;
             Dispatch::bounded(&d.provider, &d.model, d.input_includes_cache)
         });
+        crate::remote_agents::worker::authorize(dispatch.as_ref())?;
+        let ticket = crate::team_budget::current()
+            .map(|b| b.reserve(&self.prices, dispatch.as_ref(), window, output))
+            .transpose()?;
         let id = rook_store::format_session_id(rook_store::new_session_id());
         let trace = crate::correlation::operation(&self.store, self.session, &id);
         let record = Record {
@@ -214,6 +226,7 @@ impl rook_llm::AttemptObserver for Observer {
         // A failed admission prevents the leaf from opening its HTTP request.
         record.save(&self.store, self.session)?;
         Ok(Box::new(Active {
+            ticket,
             store: self.store.clone(),
             session: self.session,
             vault: self.vault.clone(),
@@ -228,6 +241,7 @@ impl rook_llm::AttemptObserver for Observer {
 }
 
 struct Active {
+    ticket: Option<crate::team_budget::Ticket>,
     store: Arc<Store>,
     session: u128,
     vault: Arc<Vault>,
@@ -294,6 +308,9 @@ impl rook_llm::Attempt for Active {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         self.record.cost = self.prices.estimate(self.record.dispatch.as_ref(), facts);
+        if let Some(mut ticket) = self.ticket.take() {
+            ticket.finish(self.record.cost.as_ref());
+        }
         self.record.request_shape = facts.request_shape;
         self.record.wire_request = facts.wire_request;
         self.record.observed_usage = facts.observed_usage;

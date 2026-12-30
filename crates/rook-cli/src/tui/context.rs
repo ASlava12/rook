@@ -192,6 +192,12 @@ fn describe(usage: &ContextUsage) -> String {
         "Provider {} · {} tools · {} schemas · ~{} tokens used",
         request.provider_id, request.delivery, request.detail, request.used_tokens
     );
+    if let Some(allocation) = &request.allocation {
+        let _ = writeln!(text, "{}", crate::fmt::input_allocation(allocation));
+    }
+    if let Some(budget) = &request.recall_budget {
+        let _ = writeln!(text, "{}", crate::fmt::recall_budget(budget));
+    }
     let _ = writeln!(text, "Offered tools ({} total):", request.tool_count);
     for tool in &request.tools {
         let _ = writeln!(text, "  {} · ~{} schema tokens", tool.name, tool.estimated_tokens);
@@ -270,6 +276,11 @@ mod tests {
         let session = rook.start_session("context panel").unwrap();
         let note = serde_json::json!({
             "provider_id":"scripted/test", "delivery":"native", "detail":"stub",
+            "allocation":{"window":32000,"reserve_output":6000,"instructions":40,"schemas":20,
+                          "task":30,"overhead":10,"memory":70,"results":25,"history":15,
+                          "targets":{"memory":500,"results":19050,"history":6350}},
+            "recall_budget":{"window":32000,"reserve_output":6000,"threshold":19500,
+                             "messages":110,"native_schemas":20,"overhead":10,"allowance":500,"included":70},
             "used_tokens":210, "tool_count":1, "omitted_tools":0,
             "tools":[{"name":"mcp_tools","estimated_tokens":20}],
             "mcp":{"discovered":1,"advertised":0,"deferred":1,
@@ -292,6 +303,10 @@ mod tests {
         pane.open(&source, 1, Some(session), None);
         wait(&mut pane, &source, session);
         assert!(pane.text.contains("Last request attempt · event #0 · historical snapshot"));
+        assert!(pane.text.contains("Automatic memory ~70 of 500 tokens"));
+        assert!(pane.text.contains("Memory 70 · results 25 · history 15"));
+        assert!(pane.text.contains("Soft targets · memory 500 · results 19050 · history 6350"));
+        assert!(pane.text.contains("110 message tokens · 20 native schema tokens · 10 overhead"));
         assert!(pane.text.contains("camera__shot"));
         assert!(pane.text.contains("1 deferred via mcp_tools / mcp_call"));
         assert!(pane.text.contains("skill · camera · loaded · project/SKILL.md"));
@@ -343,6 +358,8 @@ mod tests {
         wait(&mut pane, &source, session);
         assert!(pane.text.contains("Last request attempt · event #2 · historical snapshot"));
         assert!(pane.text.contains("scripted/next"));
+        assert!(!pane.text.contains("Automatic memory"));
+        assert!(!pane.text.contains("Soft targets"));
         assert!(!pane.text.contains("camera__shot"));
         assert_eq!(pane.summary(1, Some(session)), None);
     }

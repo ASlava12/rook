@@ -1,0 +1,26 @@
+[workspace]
+[package]
+name = "rook-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[features]
+emulator-direct = []
+[lib]
+crate-type = ["cdylib","rlib"]
+[dependencies]
+iroh = {version = "=0.98.2",default-features=false,features=["tls-ring","address-lookup-pkarr-dht"]}
+tokio = {version="1",features=["rt-multi-thread","macros","net","io-util","io-std","time","sync"]}
+anyhow = "1"
+mainline="6.2"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc="0.2"
+[target.'cfg(windows)'.dependencies]
+stunclient={version="0.4.2",default-features=false}
+windows-sys={version="0.61",features=["Win32_Security_Cryptography","Win32_Foundation"]}
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context="0.1.1"
+[profile.release]
+debug=0
+opt-level=1

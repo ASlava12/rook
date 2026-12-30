@@ -4,6 +4,7 @@ pub mod devices;
 pub mod discovery;
 pub mod pairing;
 mod transport;
+pub(crate) mod worker;
 use crate::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +23,9 @@ pub struct Settings {
     pub routes: std::collections::BTreeSet<String>,
     /// Explicit additional consent to bearer HTTP API and MCP access.
     pub api_routes: std::collections::BTreeSet<String>,
+    /// Optional receiving route -> local model alias. Never taken from a request.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_models: BTreeMap<String, String>,
     pub max_peers: usize,
     pub max_tracked_tasks: usize,
     pub request_bytes: usize,
@@ -36,6 +40,7 @@ impl Default for Settings {
             peers: BTreeMap::new(),
             routes: Default::default(),
             api_routes: Default::default(),
+            worker_models: Default::default(),
             max_peers: 16,
             max_tracked_tasks: 32,
             request_bytes: 32768,
@@ -117,6 +122,16 @@ impl Settings {
                 "remote_agents.routes must contain at most max_peers bounded inbound route names".into(),
             );
         }
+        if self.worker_models.iter().any(|(route, alias)| {
+            !self.routes.contains(route)
+                || alias.trim() != alias
+                || alias.is_empty()
+                || alias.len() > 256
+                || alias.chars().any(char::is_control)
+        }) {
+            errors
+                .push("remote_agents.worker_models requires enabled routes and bounded model aliases".into());
+        }
         if !self.api_routes.is_subset(&self.routes) {
             errors.push(
                 "remote_agents.api_routes must be a subset of explicitly enabled remote_agents.routes".into(),
@@ -146,6 +161,10 @@ pub(crate) enum Operation {
     Submit {
         text: String,
     },
+    FundedSubmit {
+        text: String,
+        budget_nano_usd: u64,
+    },
     Status {
         id: String,
     },
@@ -170,14 +189,112 @@ pub(crate) struct Envelope {
     pub sender: String,
     pub operation: Operation,
 }
+pub(crate) const OBSERVATION: &str = "rook:remote-observation:v1";
+
+/// Only protocol fields from an admitted reply. Never include a worker's
+/// preview, instructions, or credentials in continuation instructions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observation {
+    peer: String,
+    id: String,
+    status: Option<rook_proto::work::Status>,
+    pending: bool,
+}
+
+impl Observation {
+    fn from_reply(operation: &Operation, peer: &str, value: &Value) -> Option<Self> {
+        let status = match operation {
+            Operation::Submit { .. } | Operation::FundedSubmit { .. } => None,
+            Operation::Status { .. } => serde_json::from_value(value["work"]["status"].clone()).ok(),
+            Operation::Result { .. } => serde_json::from_value(value["status"].clone()).ok(),
+            _ => return None,
+        };
+        Some(Self {
+            peer: peer.into(),
+            id: value["id"].as_str()?.into(),
+            status,
+            pending: status.is_none() && value["state"] == "pending",
+        })
+    }
+}
+
+/// Newest first within the caller's frozen journal range. Repeated polls
+/// consume the read budget but never displace another receipt in the sample.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecentReceipts {
+    rows: Vec<Observation>,
+    reads: usize,
+}
+
+impl RecentReceipts {
+    pub(crate) fn observe(&mut self, store: &rook_store::Store, event: &rook_store::Event) {
+        if self.reads >= 32 || self.rows.len() >= 4 {
+            return;
+        }
+        self.reads += 1;
+        let Ok(bytes) = store.get_limited(&event.record.body, 256, 1024) else { return };
+        let rows = &mut self.rows;
+        if let Ok(row) = serde_json::from_slice::<Observation>(&bytes)
+            && name(&row.peer)
+            && rook_store::parse_session_id(&row.id)
+                .is_some_and(|id| rook_store::format_session_id(id) == row.id)
+            && !rows.iter().any(|r| r.peer == row.peer && r.id == row.id)
+        {
+            rows.push(row);
+        }
+    }
+
+    pub(crate) fn stopped_summary(&self) -> Option<String> {
+        use rook_proto::work::Status;
+        self.rows
+            .iter()
+            .any(|row| {
+                matches!(
+                    row.status,
+                    Some(Status::Blocked | Status::Cancelled | Status::Limited | Status::Paused)
+                )
+            })
+            .then(|| self.reminder())
+            .flatten()
+    }
+
+    pub(crate) fn reminder(&self) -> Option<String> {
+        let rows = &self.rows;
+        if rows.is_empty() {
+            return None;
+        }
+        let summary = rows
+            .iter()
+            .map(|r| {
+                let state = r
+                    .status
+                    .map(|s| json!(s).as_str().unwrap_or("unknown").to_string())
+                    .unwrap_or_else(|| if r.pending { "pending".into() } else { "unknown".into() });
+                format!("peer={} id={} status={state}", r.peer, r.id)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(format!(
+            "Remote task receipts (sample, last known): {summary}. Check current status before reporting success. Submission or a draft reply does not establish completion. Do not resubmit to check progress."
+        ))
+    }
+}
+
 impl Operation {
     pub(crate) fn writes(&self) -> bool {
-        matches!(self, Self::Submit { .. } | Self::Message { .. } | Self::Cancel { .. })
+        matches!(
+            self,
+            Self::Submit { .. } | Self::FundedSubmit { .. } | Self::Message { .. } | Self::Cancel { .. }
+        )
     }
     pub(crate) fn validate(&self) -> Result<()> {
         let (id, text) = match self {
             Self::Info => (None, None),
-            Self::Submit { text } => (None, Some(text)),
+            Self::FundedSubmit { budget_nano_usd, .. } if *budget_nano_usd > crate::team_budget::MAX_NANO => {
+                return Err(bad("remote allocation exceeds maximum"));
+            }
+            Self::Submit { text } | Self::FundedSubmit { text, .. } => (None, Some(text)),
             Self::Message { id, text } => (Some(id), Some(text)),
             Self::Status { id } | Self::Result { id, .. } | Self::Cancel { id } => (Some(id), None),
         };
@@ -195,6 +312,11 @@ impl Operation {
     }
 
     fn admit_response(&self, value: &Value, route: &str, delivery: &str) -> Result<()> {
+        if let Self::FundedSubmit { budget_nano_usd, .. } = self
+            && value["budget_nano_usd"].as_u64() != Some(*budget_nano_usd)
+        {
+            return Err(bad("worker did not confirm the remote allocation"));
+        }
         let correct_id = |id: &str| value["id"].as_str() == Some(id);
         let valid = match self {
             Self::Info => {
@@ -202,7 +324,7 @@ impl Operation {
                     && value["route"] == route
                     && value["capabilities"].is_array()
             }
-            Self::Submit { .. } => {
+            Self::Submit { .. } | Self::FundedSubmit { .. } => {
                 value["id"].as_str().and_then(rook_store::parse_session_id).is_some()
                     && value["route"] == route
                     && value["delivery"] == delivery
@@ -226,6 +348,7 @@ impl Operation {
                 let total = value["total_bytes"].as_u64().and_then(|n| usize::try_from(n).ok());
                 let digest = value["source"].as_str();
                 correct_id(id)
+                    && serde_json::from_value::<rook_proto::work::Status>(value["status"].clone()).is_ok()
                     && value["offset"] == json!(offset)
                     && digest.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                     && source.as_ref().is_none_or(|source| Some(source.as_str()) == digest)
@@ -234,7 +357,7 @@ impl Operation {
                             && offset.checked_add(text.len()).is_some_and(|end| {
                                 end <= total
                                     && if end < total {
-                                        value["next_offset"] == json!(end)
+                                        end > *offset && value["next_offset"] == json!(end)
                                     } else {
                                         value["next_offset"].is_null()
                                     }
@@ -319,7 +442,10 @@ impl crate::Rook {
         let secret = vault
             .value(&peer.secret)
             .ok_or_else(|| bad("configured remote agent credential is unavailable"))?;
-        if let Operation::Submit { text } | Operation::Message { text, .. } = &mut operation {
+        if let Operation::Submit { text }
+        | Operation::FundedSubmit { text, .. }
+        | Operation::Message { text, .. } = &mut operation
+        {
             *text = vault.redact(text);
         }
         operation.validate()?;
@@ -360,11 +486,38 @@ impl crate::Rook {
         {
             Ok(value) => {
                 operation.admit_response(&value, &peer.route, &delivery)?;
-                Ok(json!({"peer":peer_name,"delivery":delivery,"response":value}))
+                let mut envelope = json!({"peer":peer_name,"delivery":delivery,"response":value});
+                if let Some(row) = Observation::from_reply(&operation, peer_name, &value) {
+                    envelope["worker_completed"] =
+                        json!(row.status == Some(rook_proto::work::Status::Completed));
+                    self.log(session, rook_store::EventKind::Note, OBSERVATION, &serde_json::to_string(&row)?)
+                        .map_err(|_| bad("remote reply received but its receipt could not be saved; inspect the original delivery before retrying"))?;
+                }
+                Ok(envelope)
             }
             Err(error) => Err(bad(format!(
                 "remote peer {peer_name}: {error}; delivery={delivery}. A write may already be accepted; retry only the same peer, request name and arguments, then inspect its status"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[test]
+    fn result_page_requires_known_status_and_forward_progress() {
+        let id = rook_store::format_session_id(123);
+        let op = Operation::Result { id: id.clone(), offset: 0, source: None };
+        let mut reply =
+            json!({"id":id,"offset":0,"source":"a".repeat(64),"total_bytes":1,"text":"a","next_offset":null});
+        assert!(op.admit_response(&reply, "route", "delivery").is_err());
+        reply["status"] = json!("finished_maybe");
+        assert!(op.admit_response(&reply, "route", "delivery").is_err());
+        reply["status"] = json!("completed");
+        op.admit_response(&reply, "route", "delivery").unwrap();
+        reply["text"] = json!("");
+        reply["next_offset"] = json!(0);
+        assert!(op.admit_response(&reply, "route", "delivery").is_err());
     }
 }

@@ -1,4 +1,3 @@
-#![cfg(unix)]
 use rook_core::{Config, Rook, Vault, agent::policy_for, mcp_apps::Request};
 use serde_json::json;
 fn setup(root: &std::path::Path) -> Rook {
@@ -9,7 +8,7 @@ fn setup(root: &std::path::Path) -> Rook {
     config.mcp_connections.apps_enabled = true;
     config.mcp.push(rook_mcp::ServerConfig {
         name: "fixture".into(),
-        command: "python3".into(),
+        command: if cfg!(windows) { "python" } else { "python3" }.into(),
         args: vec![
             format!("{}/tests/fixtures/mcp_apps.py", env!("CARGO_MANIFEST_DIR")),
             root.join("calls").display().to_string(),
@@ -165,6 +164,7 @@ async fn disabled_apps_and_denied_tools_do_not_get_implicit_ui_permission() {
     manager.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn explicit_app_consent_cannot_bypass_a_pre_tool_hook() {
     let root = tempfile::tempdir().unwrap();
@@ -215,4 +215,56 @@ async fn explicit_app_consent_cannot_bypass_a_pre_tool_hook() {
     );
     assert!(!root.path().join("calls").exists());
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_form_only_prepares_its_chosen_tool_on_exact_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let rook = setup(root.path());
+    let owner = rook.start_session("forms").unwrap();
+    let manager = rook.connect_mcp().await;
+    let policy = policy_for(&rook.config);
+    let vault = Vault::empty();
+    let send = |req| rook.mcp_app_request(owner, &manager, &policy, &vault, req);
+    let page = send(Request::Forms { offset: 0 }).await.unwrap();
+    let first = &page["items"][0];
+    let rev = first["catalog_generation"].as_u64().unwrap();
+    let bind = |r| Request::BindForm {
+        server: "fixture".into(),
+        tool: "count".into(),
+        generation: first["generation"].as_u64().unwrap(),
+        catalog_generation: r,
+    };
+    assert!(send(bind(rev + 1)).await.is_err());
+    let form = send(bind(rev)).await.unwrap();
+    assert!(form.get("html").is_none());
+    assert_eq!(form["fields"], json!([{"name":"label","kind":"string","required":true}]));
+    let app = form["app"].as_str().unwrap().to_string();
+    let prepare =
+        |name: &str, args| Request::Prepare { app: app.clone(), tool: name.into(), arguments: args };
+    assert!(send(prepare("other", json!({}))).await.unwrap_err().to_string().contains("selected tool"));
+    assert!(send(prepare("count", json!({}))).await.is_err());
+    let pending = send(prepare("count", json!({"label":"hello"}))).await.unwrap();
+    assert!(!root.path().join("calls").exists());
+    let confirm = || Request::Confirm {
+        app: app.clone(),
+        nonce: pending["nonce"].as_str().unwrap().into(),
+        approved: true,
+    };
+    assert_eq!(send(confirm()).await.unwrap()["isError"], false);
+    assert!(send(confirm()).await.is_err());
+    let mut restricted = Config::default();
+    restricted.sandbox.deny.push("fixture".into());
+    let again = send(prepare("count", json!({"label":"revoked"}))).await.unwrap();
+    let revoked =
+        Request::Confirm { app: app.clone(), nonce: again["nonce"].as_str().unwrap().into(), approved: true };
+    assert!(
+        rook.mcp_app_request(owner, &manager, &policy_for(&restricted), &vault, revoked)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("denied")
+    );
+    manager.shutdown().await;
+    assert_eq!(std::fs::read_to_string(root.path().join("calls")).unwrap().lines().count(), 1);
 }

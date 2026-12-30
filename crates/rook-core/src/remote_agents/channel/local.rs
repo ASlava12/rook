@@ -1,10 +1,24 @@
-//! Windows operator identity. Only the DPAPI ciphertext reaches disk.
+//! Windows uses DPAPI. Linux requires private, owner-only credential files.
 use super::*;
-use rook_contain::{files::RecoveryFiles, user_protection};
+use rook_contain::files::RecoveryFiles;
+#[cfg(windows)]
+use rook_contain::user_protection;
 use std::path::Path;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
 const FILE: &str = "identity.dpapi";
+#[cfg(target_os = "linux")]
+const FILE: &str = "identity.key";
+
+#[cfg(target_os = "linux")]
+fn private_home(home: &Path) -> io::Result<()> {
+    let meta = home.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(denied());
+    }
+    rook_contain::files::require_private(&meta)
+}
 const MAGIC: &[u8] = b"rook-controller-v1\0";
 const LIMIT_BYTES: usize = 16384;
 
@@ -22,6 +36,8 @@ impl Identity {
 
 fn initialize(home: &Path) -> io::Result<Identity> {
     crate::paths::private_dir(home)?;
+    #[cfg(target_os = "linux")]
+    private_home(home)?;
     let dir = RecoveryFiles::open(home, Path::new("controllers"), true)?;
     let path = Path::new(FILE);
     if !dir.exists(path)? {
@@ -34,7 +50,10 @@ fn initialize(home: &Path) -> io::Result<Identity> {
         bytes.extend_from_slice(&u16::try_from(cert.len()).map_err(|_| denied())?.to_be_bytes());
         bytes.extend_from_slice(cert);
         bytes.extend_from_slice(&key);
+        #[cfg(windows)]
         let protected = user_protection::protect(&bytes)?;
+        #[cfg(target_os = "linux")]
+        let protected = bytes;
         if protected.len() > LIMIT_BYTES {
             return Err(denied());
         }
@@ -45,9 +64,29 @@ fn initialize(home: &Path) -> io::Result<Identity> {
 }
 
 fn load(home: &Path) -> io::Result<Identity> {
+    #[cfg(target_os = "linux")]
+    private_home(home)?;
     let dir = RecoveryFiles::open(home, Path::new("controllers"), false)?;
+    #[cfg(windows)]
     let encrypted = dir.read(Path::new(FILE), LIMIT_BYTES)?;
+    #[cfg(windows)]
     let bytes = user_protection::unprotect(&encrypted)?;
+    #[cfg(target_os = "linux")]
+    let bytes = {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let file = dir.open_regular(Path::new(FILE))?;
+        let meta = file.metadata()?;
+        rook_contain::files::require_private(&meta)?;
+        if meta.nlink() != 1 || meta.len() > LIMIT_BYTES as u64 {
+            return Err(denied());
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT_BYTES + 1));
+        file.take(LIMIT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > LIMIT_BYTES {
+            return Err(denied());
+        }
+        bytes
+    };
     let payload = bytes.strip_prefix(MAGIC).ok_or_else(denied)?;
     let (size, body) = payload.split_first_chunk::<2>().ok_or_else(denied)?;
     let (cert, secret) = body.split_at_checked(u16::from_be_bytes(*size) as usize).ok_or_else(denied)?;
@@ -69,10 +108,44 @@ mod tests {
     use super::*;
     use crate::remote_agents::devices::tests::{configure, registry};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_shared_replaced_or_truncated_credentials_without_rotating() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        let parent = tempfile::tempdir().unwrap();
+        let home = parent.path().join("operator");
+        let pin = initialize(&home).unwrap().pin();
+        let path = home.join("controllers").join(FILE);
+        let alternate = home.join("alias");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(initialize(&home).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&path, &alternate).unwrap();
+        assert!(load(&home).is_err());
+        fs::remove_file(&alternate).unwrap();
+        fs::rename(&path, &alternate).unwrap();
+        symlink(&alternate, &path).unwrap();
+        assert!(load(&home).is_err());
+        fs::rename(&alternate, &path).unwrap();
+        assert_eq!(load(&home).unwrap().pin(), pin);
+        fs::write(&path, b"broken").unwrap();
+        assert!(initialize(&home).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"broken");
+    }
+
     #[tokio::test]
     async fn stored_identity_can_pair_then_authenticate_after_reload() {
         let home = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        for dir in [&home, &other] {
+            use std::{fs, os::unix::fs::PermissionsExt};
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let reg = registry(home.path());
         configure(&reg, home.path());
         let host = initialize(home.path()).unwrap();

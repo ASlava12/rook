@@ -18,7 +18,19 @@ safe boundary; `/continue` resumes. Session switching and closing the TUI leave
 the daemon working. Restart recovers runnable goals; paused goals stay paused.
 In `--alone` mode `/goal` sets metadata only.
 
+When a managed task resumes an interrupted stage after a provider failure or restart, Rook checks recorded effects before running a tool again. A matching tool name and normalized arguments identify a completed operation even if the model assigns a new call ID. Inspect the previous result before proceeding. A different command can still cause the same effect. If a crash left the outcome unknown, review it before retrying.
+
 ## Tasks schedule future sessions
+
+Running tasks in separate workspaces share the daemon's capacity. Each run has its own instructions, permissions and budgets. A signed event targeting a workspace with unfinished work remains pending until that workspace is available.
+
+A request already in flight can use more tokens or time than remain. The local agent loop accounts for the provider's reported usage before proceeding. If the run has exhausted its allowance, it skips the requested tool calls and the extra wrap-up request. It also checks between calls in a batch. Completed operations remain in effect.
+
+A schedule can request a local report with `"local_report":"errors24h"`, `"stance":"readonly"` and a goal of `/errors_24h "service.log"` (the path is one JSON string). The report type is stored with the calendar entry and checked against the session generation. An ordinary goal containing the same text does not select local execution. The daemon calls `read_file` with `summary=errors_24h` through the usual tool policy and records its result. No model is asked to rewrite or grade this fixed report. Unsupported input blocks the launch. Additional instructions require a new schedule. This is a fixed report for RFC3339 LEVEL CODE logs, with no arbitrary tool selection. See the [Flutter guide](../app/README.md#автоматизации) for limits.
+
+In Flutter Desktop, expand a schedule and choose the document icon beside a completed launch to read its saved report. The arrow opens the conversation. The local administrative endpoint `GET /api/tasks/{id}/reports/{session}` returns the retained task ID, session ID, launch time and masked reply. Reports are available after the scheduler archives the completed run. A missing snapshot, mismatched schedule or deleted launch returns HTTP 404. Removing the schedule removes its reports. Android uses its separately authorized controller connection.
+
+Run `cargo test --locked -p rookd --test controller calendar_report_after_restart -- --exact --ignored --nocapture` on Windows or Linux for the real-clock check. It uses a temporary operator profile, isolated project and loopback endpoints. The client disconnects before a one-time UTC trigger. The test compares the desktop and controller responses before and after removing the input file and restarting the daemon. Physical phone delivery and Android background scheduling require separate checks.
 
 Press **F4**, or Ctrl-P → **tasks**, in `rook tui`. Tasks define when to start;
 sessions hold the conversation, tools, approvals, result and verification.
@@ -77,10 +89,23 @@ Configuration/workspace errors disable the schedule and show a reason. A
 schedule cannot guarantee exactly-once external effects: interrupted operations
 still use the execution journal and may require recovery acknowledgement.
 
+Each new reservation records a session ID and a goal generation. The scheduler
+checks both before changing a goal or retiring its record. Starting a new
+goal in a previously scheduled chat does not transfer schedule permissions.
+Legacy completed records without a generation cannot claim a later goal.
+
+Scheduled `readonly` and `assist` permissions stay fixed through a run and
+recovery. In scheduled `assist` work, each non-read-only action requires a
+decision. Configured denials still apply. An allow rule or a bulk grant cannot
+authorize the next change. Ordinary interactive chats retain their own policy.
+
 ## API and optional CLI
 
 `GET/POST /api/tasks` lists/creates schedules, `POST /api/tasks/{id}/control`
-accepts `"enable"`, `"disable"`, `"run_now"`, or `"cancel_run"`; `DELETE /api/tasks/{id}` removes
+accepts `"enable"`, `"disable"`, `"run_now"` or `"cancel_run"`. The last form targets
+the latest run at processing time. Interactive clients should send
+`{"cancel_session":"<displayed session ULID>"}`. A stale selection is rejected
+under the scheduler lock. Refresh before confirming again. `DELETE /api/tasks/{id}` removes
 a schedule. Creation requires a client-generated ULID and `spec` matching
 `rook-proto::schedule::Spec`. Reusing the same ID and spec is idempotent;
 conflicting settings are rejected. Run-now is an explicit new launch request,

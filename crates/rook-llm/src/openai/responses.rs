@@ -28,9 +28,14 @@ impl Responses {
 
     async fn send(&self, request: &Request, stream: bool, bytes: usize) -> Result<reqwest::Response> {
         let config = &self.inner.config;
-        let body = wire_request(&self.inner.model, &self.context_key, request, stream)?;
-        let mut builder =
-            self.inner.http.post(format!("{}/responses", config.base_url.trim_end_matches('/'))).json(&body);
+        let mut builder = request.checked_body(self, |request| {
+            let body = wire_request(&self.inner.model, &self.context_key, request, stream)?;
+            Ok(self
+                .inner
+                .http
+                .post(format!("{}/responses", config.base_url.trim_end_matches('/')))
+                .json(&body))
+        })?;
         if let Some(key) = &config.api_key {
             builder = builder.bearer_auth(key);
         }

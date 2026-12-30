@@ -1,5 +1,7 @@
 //! Bounded, local source navigation. Edges retain the source line that gives them evidence.
 
+mod browser;
+pub use browser::Browse;
 mod embedding;
 mod parse;
 
@@ -141,6 +143,7 @@ struct Query {
     direction: Direction,
     depth: Option<usize>,
     limit: Option<usize>,
+    budget_tokens: Option<usize>,
     offset: usize,
 }
 
@@ -159,6 +162,7 @@ impl Tool for ProjectGraph {
                 "path":{"type":"string","description":"Optional index scope."},
                 "query":{"type":"string"},"node":{"type":"string"},"to":{"type":"string"},
                 "direction":{"type":"string","enum":["both","imports","dependents"]},
+                "budget_tokens":{"type":"integer","minimum":32,"maximum":1024,"description":"Estimated output cap. Small pages can omit excerpts."},
                 "depth":{"type":"integer"},"limit":{"type":"integer"},"offset":{"type":"integer"}
             },"additionalProperties":false}),
         }
@@ -196,6 +200,11 @@ impl Tool for ProjectGraph {
         }
         let query: Query =
             serde_json::from_value(args.clone()).map_err(|error| invalid(error.to_string()))?;
+        let token_limit = query.budget_tokens.unwrap_or(1024);
+        if !(32..=1024).contains(&token_limit) {
+            return Err(invalid("budget_tokens must be 32..1024"));
+        }
+        let budget = ctx.max_output_bytes.min(token_limit * 4);
         let action =
             query.action.unwrap_or(if query.query.is_some() { Action::Search } else { Action::Overview });
         let root = ctx.resolve(".")?;
@@ -211,6 +220,8 @@ impl Tool for ProjectGraph {
             .await?;
         let limit = query.limit.unwrap_or(10).clamp(1, 20);
         let mut mode = None;
+        let mut locations = Vec::new();
+        let mut missed = 0;
         let rows = match action {
             Action::Overview | Action::Refresh => index.overview(),
             Action::Search | Action::SemanticSearch => {
@@ -232,12 +243,15 @@ impl Tool for ProjectGraph {
                         .filter(|_| ctx.isolation.network && !ctx.isolation.network_policy.enabled)
                     {
                         Some(backend) => match backend
-                            .search(&self.cache.vectors, &index, text, ctx.secrets.as_deref())
+                            .search(&self.cache.vectors, &index, &hits, text, ctx.secrets.as_deref())
                             .await
                         {
                             Ok(dense) => {
+                                missed = dense.failed;
                                 hits = merge_hits(hits, dense.hits);
-                                mode = Some(if dense.partial {
+                                mode = Some(if missed > 0 {
+                                    "hybrid, some embeddings failed"
+                                } else if dense.partial {
                                     "hybrid, bounded semantic coverage"
                                 } else {
                                     "hybrid"
@@ -251,7 +265,9 @@ impl Tool for ProjectGraph {
                 hits.into_iter()
                     .map(|hit| {
                         let file = &index.files[hit.file];
-                        format!("{}:{} {} {}", display(&file.path), hit.line, hit.label, hit.excerpt)
+                        let location = format!("{}:{}", display(&file.path), hit.line);
+                        locations.push(location.clone());
+                        format!("{location} {} {}", hit.label, hit.excerpt)
                     })
                     .collect()
             }
@@ -280,7 +296,22 @@ impl Tool for ProjectGraph {
             head.push_str(&format!(" · {mode}"));
         }
         self.advertise_navigation.store(true, Ordering::Relaxed);
-        Ok(render(head, rows, query.offset, limit, ctx.max_output_bytes.min(4096))
+        let mut page = render(&head, &rows, query.offset, limit, budget);
+        if page.truncated && !locations.is_empty() {
+            // Prefer a complete page of locations when excerpts would crowd
+            // out evidence. Do not lose excerpts for limit-only pagination.
+            let count = locations.len().saturating_sub(query.offset).min(limit);
+            if page.meta["returned"].as_u64().unwrap_or_default() < count as u64 {
+                let compact = render(&head, &locations, query.offset, limit, budget);
+                if compact.meta["returned"].as_u64() > page.meta["returned"].as_u64() {
+                    page = compact.with("locations_only", true);
+                }
+            }
+        }
+        let estimated = page.content.len().div_ceil(4);
+        Ok(page
+            .with("estimated_tokens", estimated as u64)
+            .with("failed_passages", missed as u64)
             .with("files_indexed", index.files.len() as u64)
             .with("links_indexed", index.edge_count as u64)
             .with("partial_index", index.partial))
@@ -322,14 +353,16 @@ fn prefix(text: &str, max: usize) -> &str {
     text.get(..end).unwrap_or_default()
 }
 
-fn render(head: String, rows: Vec<String>, offset: usize, limit: usize, budget: usize) -> ToolOutcome {
-    let mut content = head;
+fn render(head: &str, rows: &[String], offset: usize, limit: usize, budget: usize) -> ToolOutcome {
+    let mut content = head.to_owned();
     if rows.is_empty() {
         content.push_str("\nNo matching evidence in this index.");
     }
     let mut next = offset.min(rows.len());
     for row in rows.iter().skip(offset).take(limit) {
-        if content.len() + row.len() + 56 > budget {
+        let footer =
+            if next + 1 < rows.len() { format!("\nMore results: offset {}.", next + 1).len() } else { 0 };
+        if content.len() + 1 + row.len() + footer > budget {
             break;
         }
         content.push('\n');
@@ -344,7 +377,7 @@ fn render(head: String, rows: Vec<String>, offset: usize, limit: usize, budget: 
     }
     let mut outcome = ToolOutcome::ok(prefix(&content, budget).to_owned());
     outcome.truncated = truncated || content.len() > budget;
-    outcome
+    outcome.with("returned", next.saturating_sub(offset) as u64)
 }
 
 #[derive(Clone, Copy)]
@@ -375,6 +408,7 @@ struct File {
     path: PathBuf,
     symbols: Vec<Symbol>,
     chunks: Vec<Chunk>,
+    includes: Vec<(PathBuf, usize)>,
 }
 
 struct Index {
@@ -448,7 +482,16 @@ impl Index {
                 continue;
             }
             bytes += text.len();
-            files.push(File { path: relative.to_path_buf(), symbols: Vec::new(), chunks: chunks(&text) });
+            let mut file = File {
+                path: relative.to_path_buf(),
+                symbols: Vec::new(),
+                chunks: chunks(&text),
+                includes: Vec::new(),
+            };
+            if matches!(relative.extension().and_then(|e| e.to_str()), Some("c" | "h")) {
+                parse::c_items(&mut file, &text);
+            }
+            files.push(file);
         }
         let lookup = files.iter().enumerate().map(|(index, file)| (file.path.clone(), index)).collect();
         let mut outgoing = Vec::with_capacity(files.len());
@@ -469,12 +512,16 @@ impl Index {
         Self { files, lookup, outgoing, incoming, edge_count, partial }
     }
 
-    fn overview(&self) -> Vec<String> {
+    fn overview_order(&self) -> impl Iterator<Item = usize> {
         let mut order: Vec<_> = self.files.iter().enumerate().collect();
         order.sort_by_key(|(id, file)| (std::cmp::Reverse(self.incoming[*id].len()), &file.path));
-        order
-            .into_iter()
-            .map(|(id, file)| {
+        order.into_iter().map(|(id, _)| id)
+    }
+
+    fn overview(&self) -> Vec<String> {
+        self.overview_order()
+            .map(|id| {
+                let file = &self.files[id];
                 format!(
                     "{} · {} deps / {} dependents / {} declarations",
                     display(&file.path),
@@ -576,22 +623,46 @@ impl Index {
             .filter(|word| !word.is_empty())
             .take(16)
             .collect();
+        // Keep only query frequencies, never a vocabulary of the workspace.
+        let terms: std::collections::BTreeSet<_> = tokens(&phrase).take(16).collect();
+        let terms: Vec<_> = terms.into_iter().collect();
+        let mut df = [0usize; 16];
+        let mut total = 0;
         let mut hits = Vec::new();
         for (id, file) in self.files.iter().enumerate() {
             let path = display(&file.path).to_lowercase();
+            let mut tf = [0usize; 16];
+            let mut length = 0;
+            let mut count = |value: &str| {
+                for token in tokens(value) {
+                    length += 1usize;
+                    if let Ok(i) = terms.binary_search(&token) {
+                        tf[i] += 1;
+                    }
+                }
+            };
+            count(&path);
             let rate = |value: &str| {
-                let value = value.to_lowercase();
                 let overlap = words.iter().filter(|&&word| value.contains(word)).count();
                 overlap.saturating_mul(2) + usize::from(value.contains(&phrase)) * 16
             };
             let path_score = rate(&path).saturating_mul(3);
-            let mut best =
-                Hit { file: id, line: 1, score: path_score, excerpt: String::new(), label: "[path]" };
+            let mut best = Hit {
+                exact: false,
+                coverage: 0.0,
+                file: id,
+                line: 1,
+                score: path_score,
+                excerpt: String::new(),
+                label: "[path]",
+            };
             for symbol in &file.symbols {
-                let score =
-                    rate(&symbol.name) * 2 + usize::from(symbol.name.eq_ignore_ascii_case(query)) * 64;
+                let score = rate(&symbol.name.to_lowercase()) * 2
+                    + usize::from(symbol.name.eq_ignore_ascii_case(query)) * 64;
                 if score > 0 && score + path_score > best.score {
                     best = Hit {
+                        exact: false,
+                        coverage: 0.0,
                         file: id,
                         line: symbol.line,
                         score: score + path_score,
@@ -602,9 +673,13 @@ impl Index {
             }
             for chunk in &file.chunks {
                 for (offset, line) in chunk.text.lines().enumerate() {
-                    let score = rate(line);
+                    let lower = line.to_lowercase();
+                    count(&lower);
+                    let score = rate(&lower);
                     if score > 0 && score + path_score > best.score {
                         best = Hit {
+                            exact: false,
+                            coverage: 0.0,
                             file: id,
                             line: chunk.first + offset,
                             score: score + path_score,
@@ -614,13 +689,43 @@ impl Index {
                     }
                 }
             }
+            total += length;
+            for (docs, freq) in df.iter_mut().zip(tf) {
+                *docs += usize::from(freq > 0);
+            }
             if best.score > 0 {
-                hits.push(best);
+                let exact = path == phrase || file.symbols.iter().any(|s| s.name.eq_ignore_ascii_case(query));
+                hits.push((best, tf, length, exact));
             }
         }
-        hits.sort_by_key(|hit| (std::cmp::Reverse(hit.score), hit.file));
-        hits
+        let n = self.files.len() as f64;
+        let avg = total.max(1) as f64 / n.max(1.0);
+        let idf = df.map(|docs| ((n + 1.0) / (docs as f64 + 0.5)).ln());
+        let mut ranked = Vec::with_capacity(hits.len());
+        for (mut hit, tf, length, exact) in hits {
+            let norm = 1.2 * (0.25 + 0.75 * length as f64 / avg);
+            let bm25: f64 = tf
+                .iter()
+                .zip(idf)
+                .map(|(&freq, weight)| {
+                    let f = freq as f64;
+                    weight * f * 2.2 / (f + norm)
+                })
+                .sum();
+            let rank = bm25 + (hit.score as f64).ln_1p() * 0.2;
+            hit.exact = exact;
+            hit.coverage = tf.iter().filter(|&&n| n > 0).count() as f64 / terms.len().max(1) as f64;
+            ranked.push((rank, hit));
+        }
+        ranked.sort_by(|(a, x), (b, y)| {
+            y.exact.cmp(&x.exact).then_with(|| b.total_cmp(a)).then(x.file.cmp(&y.file))
+        });
+        ranked.into_iter().map(|(_, hit)| hit).collect()
     }
+}
+
+fn tokens(value: &str) -> impl Iterator<Item = &str> {
+    value.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty())
 }
 
 fn chunks(text: &str) -> Vec<Chunk> {
@@ -645,6 +750,8 @@ fn chunks(text: &str) -> Vec<Chunk> {
 }
 
 struct Hit {
+    exact: bool,
+    coverage: f64,
     file: usize,
     line: usize,
     score: usize,
@@ -653,29 +760,33 @@ struct Hit {
 }
 
 fn merge_hits(lexical: Vec<Hit>, semantic: Vec<Hit>) -> Vec<Hit> {
-    // Exact paths and declarations keep priority. Other lexical and semantic
-    // results share a page, with duplicate files retaining the first evidence.
-    let mut seen = std::collections::BTreeSet::new();
-    let mut merged = Vec::new();
-    let mut lexical = lexical.into_iter().peekable();
-    while lexical.peek().is_some_and(|hit| hit.score >= 48) {
-        if let Some(hit) = lexical.next() {
-            seen.insert(hit.file);
-            merged.push(hit);
-        }
-    }
-    let mut semantic = semantic.into_iter();
-    loop {
-        let lexical_hit = lexical.next();
-        let semantic_hit = semantic.next();
-        if lexical_hit.is_none() && semantic_hit.is_none() {
-            break;
-        }
-        for hit in [semantic_hit, lexical_hit].into_iter().flatten() {
-            if seen.insert(hit.file) {
-                merged.push(hit);
+    // Reciprocal rank fusion avoids comparing cosine and BM25 scores directly.
+    // Prefer lexical evidence for a shared file, especially declaration lines.
+    let mut ranked = BTreeMap::new();
+    for (dense, list) in [(true, semantic), (false, lexical)] {
+        for (i, hit) in list.into_iter().enumerate() {
+            // A shared preposition or substring alone must not double the
+            // score of an otherwise weak semantic result.
+            let weight = if dense || hit.exact { 1.0 } else { hit.coverage.powi(4) };
+            let score = weight / (61.0 + i as f64);
+            match ranked.entry(hit.file) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((score, i, hit));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let (sum, rank, evidence) = slot.get_mut();
+                    *sum += score;
+                    *rank = (*rank).min(i);
+                    if weight == 1.0 {
+                        *evidence = hit;
+                    }
+                }
             }
         }
     }
-    merged
+    let mut rows: Vec<_> = ranked.into_values().collect();
+    rows.sort_by(|(a, i, x), (b, j, y)| {
+        y.exact.cmp(&x.exact).then_with(|| b.total_cmp(a)).then(i.cmp(j)).then(x.file.cmp(&y.file))
+    });
+    rows.into_iter().map(|(_, _, hit)| hit).collect()
 }

@@ -299,6 +299,7 @@ pub(super) struct GoalReview<'a> {
 }
 
 pub(super) struct GoalEvidence {
+    stopped_remote: Option<String>,
     pub(super) instructions: Option<super::request_reader::ReviewInstructions>,
     scope: &'static str,
     guidance: String,
@@ -364,7 +365,7 @@ impl<'a> AgentLoop<'a> {
             return ("verification deferred: bounded turn exhausted its allowance".into(), None);
         }
         let review = GoalReview { goal, turn: None, latest: None, reply: None };
-        let (report, verdict) = self.goal_check(review, outcome, progress).await;
+        let (report, verdict, _) = self.goal_check(review, outcome, progress).await;
         (report, verdict.map(str::to_owned))
     }
 
@@ -590,8 +591,58 @@ impl<'a> AgentLoop<'a> {
             Ok(crate::completion::Action::Finish) => outcome.stopped = "end_turn".into(),
             Ok(crate::completion::Action::Blocked) => outcome.stopped = "blocked".into(),
             // Only a valid continuation decision may admit another work iteration.
+            Ok(crate::completion::Action::DeniedWrite) => {
+                outcome.stopped = "blocked".into();
+                outcome.reply = crate::completion::DENIED_WRITE.into();
+            }
+            Ok(crate::completion::Action::UnsupportedWrite) => {
+                outcome.stopped = "incomplete".into();
+                outcome.reply = crate::completion::WRITE_UNVERIFIED.into();
+            }
             Ok(crate::completion::Action::Continue) => outcome.stopped = "incomplete".into(),
             Err(note) => outcome.open_questions.push(note),
+        }
+    }
+
+    pub(super) fn completion_activity(
+        &self,
+        task: &str,
+        outcome: &TurnOutcome,
+    ) -> crate::completion::Activity {
+        // No action in this turn says nothing about work from an earlier
+        // iteration or files that the output contract will save itself.
+        if self.managed_work.is_none()
+            && !super::carrying_on(task)
+            && task != super::CARRY_ON
+            && self.options.output.is_none()
+            && outcome.delegated.is_empty()
+            && self.wrote_paths.lock().is_ok_and(|paths| paths.is_empty())
+        {
+            let prior = self
+                .continued_request
+                .as_ref()
+                .map_or(crate::completion::Activity::NoAction, |request| request.activity);
+            let denied = *self.denied_writes.lock().unwrap_or_else(|e| e.into_inner());
+            let missed = self.unapplied_edits.load(std::sync::atomic::Ordering::Relaxed);
+            if (denied.is_some() || missed > 0)
+                && prior != crate::completion::Activity::Unknown
+                && outcome.tools_called.iter().filter(|name| CHANGES_FILES.contains(&name.as_str())).count()
+                    == denied.unwrap_or(0) + missed
+            {
+                let initial = if denied.is_some() || prior == crate::completion::Activity::DeniedWrite {
+                    crate::completion::Activity::DeniedWrite
+                } else {
+                    crate::completion::Activity::UnappliedEdit
+                };
+                return outcome
+                    .tools_called
+                    .iter()
+                    .filter(|name| !CHANGES_FILES.contains(&name.as_str()))
+                    .fold(initial, |activity, call| activity.observe(call));
+            }
+            outcome.tools_called.iter().fold(prior, |activity, call| activity.observe(call))
+        } else {
+            crate::completion::Activity::Unknown
         }
     }
 
@@ -618,31 +669,21 @@ impl<'a> AgentLoop<'a> {
         if let Some(by) = self.by {
             patience = patience.min(by.saturating_duration_since(std::time::Instant::now()));
         }
+        let activity = self.completion_activity(task, outcome);
+        if activity == crate::completion::Activity::DeniedWrite
+            && activity.contradicts_write(task, latest, reply)
+        {
+            return Ok(crate::completion::Action::DeniedWrite);
+        }
         let (completed, started) = saying_it_waits(
             tokio::time::timeout(patience, async {
                 if refresh_window && self.provider.live_context_window() {
                     self.refresh_live_budget().await;
                 }
                 let window = self.budget.window;
-                // No action in this turn says nothing about work from an earlier
-                // iteration or files that the output contract will save itself.
-                let activity = if self.managed_work.is_none()
-                    && !super::carrying_on(task)
-                    && task != super::CARRY_ON
-                    && self.options.output.is_none()
-                    && outcome.delegated.is_empty()
-                    && self.wrote_paths.lock().is_ok_and(|paths| paths.is_empty())
-                {
-                    let prior = self
-                        .continued_request
-                        .as_ref()
-                        .map_or(crate::completion::Activity::NoAction, |request| request.activity);
-                    outcome.tools_called.iter().fold(prior, |activity, call| activity.observe(call))
-                } else {
-                    crate::completion::Activity::Unknown
-                };
                 let mut request =
                     crate::completion::request(task, latest, reply, window, output_limit, activity);
+                request.context_limit = Some(window);
                 request.max_output_tokens = super::budget::cap_output(
                     window,
                     super::budget::measure(&request.messages),
@@ -693,9 +734,13 @@ impl<'a> AgentLoop<'a> {
             .usage(response.usage.input_tokens, response.usage.output_tokens),
         )
         .map_err(|e| e.to_string())?;
-        crate::completion::verdict(response).ok_or_else(|| {
+        let verdict = crate::completion::verdict(response).ok_or_else(|| {
             "completion check returned no valid verdict; task completion is unknown".to_owned()
-        })
+        })?;
+        if verdict == crate::completion::Action::Finish && activity.contradicts_write(task, latest, reply) {
+            return Ok(crate::completion::Action::UnsupportedWrite);
+        }
+        Ok(verdict)
     }
 
     /// Whether the goal is met, asked of a checker before an autonomous turn
@@ -710,7 +755,7 @@ impl<'a> AgentLoop<'a> {
         review: GoalReview<'_>,
         outcome: &mut TurnOutcome,
         on_progress: &mut impl FnMut(Progress<'_>),
-    ) -> (String, Option<&'static str>) {
+    ) -> (String, Option<&'static str>, Option<String>) {
         // What it wrote, because a checker looks at the workspace *after* the
         // turn and cannot see what it was like before. One judged a file that
         // now compiles and answered `fails`: the file was fine, so "there was
@@ -758,6 +803,7 @@ impl<'a> AgentLoop<'a> {
                         "Could not recover the checked instructions: {}",
                         self.vault.redact(&error.to_string())
                     ),
+                    None,
                     None,
                 );
             }
@@ -816,6 +862,11 @@ impl<'a> AgentLoop<'a> {
                     " Inspect the last earlier tool result with session_recall {{\"session\":\"{parent}\",\"around\":{seq}}}."
                 ));
             }
+            if self.budget.window >= 8192
+                && let Some(reminder) = request.evidence.reminder()
+            {
+                criteria.push_str(&format!("\n{reminder}"));
+            }
             if request.excerpt {
                 criteria.push_str(" Earlier corrections may be omitted. Review the saved user instructions from the task start.");
             }
@@ -855,7 +906,9 @@ impl<'a> AgentLoop<'a> {
              For `fails`, identify the discrepancy and the evidence that shows it.\n{written}\n\n\
              For earlier evidence use session_recall {{\"session\":\"{parent}\",\"around\":{first}}}."
         );
-        self.check(&claim, "", Some(history), outcome, on_progress).await
+        let stopped_remote = history.stopped_remote.take();
+        let (report, verdict) = self.check(&claim, "", Some(history), outcome, on_progress).await;
+        (report, verdict, stopped_remote)
     }
 
     /// This turn, compressed, for the checker to read beside the workspace.
@@ -890,6 +943,15 @@ impl<'a> AgentLoop<'a> {
         let mut excerpt = super::checker_history::read(self.rook, self.session, first);
         let entries = &excerpt.entries;
         let coverage = excerpt.notice(self.session, first);
+        // The continuation snapshot predates this turn's polling and results.
+        // Use the checker's own frozen history for both new and resumed work.
+        let remote = if self.budget.window >= 8192 {
+            excerpt.remote.reminder().map(|summary| format!(
+                "\n\n{summary} Check each required deliverable separately. A completed worker cannot establish another worker's result or the parent goal."
+            )).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let browser_evidence = entries
             .iter()
             .rev()
@@ -923,9 +985,10 @@ impl<'a> AgentLoop<'a> {
              their sources. Tool results record what the tools observed. The agent's prose needs \
              supporting evidence. dispatch_failed records a tool dispatch outcome only. A successful \
              dispatch does not prove a background job finished. Missing status is unknown. A failed \
-             dispatch may have partial effects.{browser_evidence}{coverage}"
+             dispatch may have partial effects.{browser_evidence}{remote}{coverage}"
         );
         GoalEvidence {
+            stopped_remote: excerpt.remote.stopped_summary().map(|summary| self.vault.redact(&summary)),
             instructions: None,
             scope: if first < self.began_at_seq {
                 "continued task; recorded evidence"

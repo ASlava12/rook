@@ -45,10 +45,17 @@ compaction_timeout_secs = 60
 # compaction_output_tokens = 4096
 
 [agent.fallbacks]
+explicit_only = true
 main = ["backup"]
 compaction = []
 errand = ["local", "backup"]
 ```
+
+When `explicit_only` is enabled, omitted lists act like empty lists. With
+the default value of false, each omitted list inherits global priorities.
+A named delegation uses only the requested source. A saved model choice
+also covers auxiliary routes. Changing a reachable summary or errand
+endpoint can require selecting the model again before the next turn.
 
 Each list contains at most 16 unique configured source names. The selected purpose's primary precedes its backups. Unavailable optional credentials do not prompt for secrets or authorize a different route. A user may decline or ignore any pending question or private credential request; absence is never consent.
 

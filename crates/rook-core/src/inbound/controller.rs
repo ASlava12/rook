@@ -2,7 +2,7 @@
 //! workspace nor the route credential crosses that channel.
 use super::*;
 use crate::remote_agents::{
-    channel::request::{Accepted, Query, ResultPage, Submission, TaskAction, TaskView},
+    channel::request::{Accepted, Lookup, LookupReply, Query, ResultPage, Submission, TaskAction, TaskView},
     signature,
 };
 /// One already masked reply per live controller channel. Authorization,
@@ -47,11 +47,87 @@ impl Rook {
             Delivery { route, id: &delivery, timestamp: &timestamp, signature: &signed, body: &body },
             &vault,
             ingress,
+            None,
         )?;
         Ok(Accepted {
             receipt: value["id"].as_str().ok_or_else(|| bad("missing receipt"))?.to_owned(),
             duplicate: value["duplicate"] == true,
         })
+    }
+
+    pub(crate) fn lookup_controller_receipt(
+        &self,
+        route: &str,
+        id: &str,
+        lookup: Lookup,
+    ) -> Result<LookupReply> {
+        let Lookup { request_id, expires_at } = lookup;
+        if request_id.len() != 32
+            || !request_id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || expires_at == 0
+        {
+            return Err(bad("invalid controller lookup"));
+        }
+        let mut registration = [0; 16];
+        hex::decode_to_slice(id, &mut registration).map_err(|_| bad("invalid controller registration"))?;
+        let _changes = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = Registry::operator();
+        let _guard = registry.lock().map_err(|e| bad(e.to_string()))?;
+        registry.validate_task(&registration, route, &self.config).map_err(|e| bad(e.to_string()))?;
+        let (_, book) = read(self)?;
+        let delivery = format!("controller:{id}:{request_id}");
+        let saved = book.receipts.iter().find(|r| {
+            r.route == route
+                && r.delivery == delivery
+                && r.ingress == Some(Ingress::Controller { registration, expires_at })
+        });
+        if let Some(receipt) = saved {
+            self.receipt_route(receipt)?;
+        }
+        Ok(LookupReply { request_id, expires_at, receipt: saved.map(|r| r.id.clone()) })
+    }
+
+    /// One bounded receipt-book read for the Android dashboard. Never include a
+    /// task body, result or session ID. Missing and foreign receipts look alike.
+    pub(crate) fn controller_overview(
+        &self,
+        route: &str,
+        id: &str,
+        receipts: &[String],
+    ) -> Result<Vec<TaskView>> {
+        use rook_proto::work::Status;
+        let mut registration = [0; 16];
+        hex::decode_to_slice(id, &mut registration).map_err(|_| bad("invalid registration"))?;
+        let _changes = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let registry = Registry::operator();
+        let _guard = registry.lock().map_err(|e| bad(e.to_string()))?;
+        registry.validate_task(&registration, route, &self.config).map_err(|e| bad(e.to_string()))?;
+        let (_, book) = read(self)?;
+        let mut views = Vec::new();
+        for receipt in receipts {
+            let Some(saved) = book.receipts.iter().find(|r| r.route == route && r.id == *receipt
+                && matches!(r.ingress, Some(Ingress::Controller { registration: owner, .. }) if owner == registration))
+            else { continue };
+            if self.receipt_route(saved).is_err() {
+                continue;
+            }
+            let mut view =
+                TaskView { receipt: receipt.clone(), status: None, iterations: 0, tokens: 0, page: None };
+            if let Some(identity) = &saved.run {
+                let Ok(bytes) = managed::header_bytes(self, &identity.id) else { continue };
+                let Ok(header) = serde_json::from_slice::<managed::Saved>(&bytes) else { continue };
+                if header.run.identity() != *identity {
+                    continue;
+                }
+                view.status = Some(header.run.status);
+                view.iterations = header.run.iterations;
+                view.tokens = header.run.tokens;
+            } else if saved.state == "cancelled" {
+                view.status = Some(Status::Cancelled);
+            }
+            views.push(view);
+        }
+        Ok(views)
     }
 
     pub(crate) fn controller_task(

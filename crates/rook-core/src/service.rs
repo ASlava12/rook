@@ -171,6 +171,11 @@ impl Drop for Writing<'_> {
 }
 
 impl Rook {
+    /// Share the project index with the local desktop without holding an engine lock during I/O.
+    pub fn graph_cache(&self) -> Arc<rook_tools::project_graph::Cache> {
+        self.project_graph.clone()
+    }
+
     /// Inspect recorded physical model calls within one frozen event range.
     pub fn model_calls(
         &self,
@@ -1123,8 +1128,13 @@ impl Rook {
         &self,
         session: u128,
     ) -> Result<(u64, Option<serde_json::Value>, Option<u64>)> {
+        // Mobile summaries can quote requests made with narrower permissions.
+        // Once a fresh local request is admitted, never use an older summary.
+        let floor = self.store.replay_boundary(session)?.from;
         if let Some(seq) = self.read_mark(COMPACTED, session)?
+            && seq >= floor
             && let Some((from, record)) = self.compaction_at(session, seq)?
+            && from > floor
         {
             return Ok((from, Some(record), Some(seq)));
         }
@@ -1133,11 +1143,15 @@ impl Rook {
         let mut before = u64::MAX;
         loop {
             let page = self.store.events_before(session, before, 128)?;
-            let Some(first) = page.first() else { return Ok((0, None, None)) };
+            let Some(first) = page.first() else { return Ok((floor, None, None)) };
             before = first.seq;
             for event in page.iter().rev() {
+                if event.seq < floor {
+                    return Ok((floor, None, None));
+                }
                 if event.record.kind == EventKind::Compaction
                     && let Some((from, record)) = self.compaction_body(event)
+                    && from > floor
                 {
                     self.set_mark(COMPACTED, session, event.seq)?;
                     return Ok((from, Some(record), Some(event.seq)));
@@ -1218,6 +1232,7 @@ impl Rook {
                 image_note: crate::tool_images::companion(self, &e)?.map(|image| image.seq),
             });
         }
+        crate::transcript::mark_drafts(self, session, &mut out, u64::MAX);
         Ok(out)
     }
 
@@ -2191,24 +2206,25 @@ impl Rook {
         // Fix the boundary before copying: a live parent may append between
         // this read and the store transaction, including beyond a future `at`.
         let at = at.min(meta.next_seq);
-        let mut forked = self.store.fork_session(
+        let child = rook_store::new_session_id();
+        let receipt = crate::execution::fork_receipt(self, session, child)?;
+        let forked = self.store.fork_session_with(
             session,
-            rook_store::new_session_id(),
+            child,
             at,
             &format!("{} @{at}", meta.title),
+            |tags| {
+                tags.retain(|tag| !matches!(tag.as_str(), "subtask" | "rook:work" | "rook:execution"));
+                if receipt.is_some() {
+                    tags.push("rook:execution".into());
+                }
+            },
+            receipt.as_ref().map(|(key, value)| (key.as_str(), value.as_slice())),
         )?;
         self.set_mark(FORK_AT, forked.id, at)?;
         crate::branches::inherit(self, session, forked.id, at)?;
         crate::results::inherit(self, session, forked.id)?;
-        crate::execution::inherit(self, session, forked.id)?;
         crate::phase_routing::inherit(self, session, forked.id, at)?;
-        // Forking a delegated conversation is a separate branch, not a new
-        // delegation whose edits the ancestor's rewind owns.
-        if let Some(current) = self.store.get_session(forked.id)? {
-            forked.tags = current.tags;
-        }
-        forked.tags.retain(|tag| tag != "subtask" && tag != "rook:work");
-        self.store.update_session(forked.id, |meta| meta.tags = forked.tags.clone())?;
         Ok(forked)
     }
 
