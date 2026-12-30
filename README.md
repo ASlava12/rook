@@ -1,6 +1,6 @@
 # Rook
 
-[Flutter preview for Windows and Android](app/README.md) · Native desktop chat, terminal and direct phone pairing.
+[Rook 0.27.2](docs/releases/0.27.2.md): periodic patch release
 
 [Rook 0.27.1](docs/releases/0.27.1.md): periodic patch release
 

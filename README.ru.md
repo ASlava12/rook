@@ -1,6 +1,6 @@
 # Rook
 
-[План до 1.0](docs/roadmap-1.0.md) · [Риски P2P](docs/p2p-risk.md)
+[Изменения 0.27.2](docs/releases/0.27.2.md): очередной выпуск исправлений
 
 [Rook на Flutter для Windows и Android](app/README.md) · Чат, терминал и прямое подключение телефона.
 
